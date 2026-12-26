@@ -1153,6 +1153,28 @@ class ManagedImportStore:
                 )
             return project_id, deepcopy(state)
 
+    def runtime_catalog_for_project(self, project_id: str) -> list[dict[str, Any]]:
+        """Indexed metadata for display only, not ownership or execution proof.
+
+        Never select or deserialize state_json just to list sprint IDs. The
+        selected runtime still goes through runtime_state's full validation.
+        """
+        if not self.database_path.exists():
+            return []
+        self._ensure_initialized()
+        with closing(self._connect()) as connection:
+            rows = connection.execute(
+                """
+                SELECT sprint_id,status FROM managed_sprints
+                WHERE project_id=? ORDER BY fencing_token DESC,sprint_id
+                """,
+                (project_id,),
+            ).fetchall()
+            if rows:
+                control, _ = self._load_control(connection, project_id)
+                self._validate_control_snapshot(connection, project_id, control)
+            return [{"sprint_id": row["sprint_id"], "status": row["status"]} for row in rows]
+
     def runtime_states_for_project(
         self, project_id: str
     ) -> tuple[dict[str, Any], ...]:

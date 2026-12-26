@@ -5,9 +5,11 @@ import asyncio
 from copy import deepcopy
 import hashlib
 import hmac
+import os
 from pathlib import Path
 import secrets
 import time
+import threading
 
 from fastapi import HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
@@ -16,6 +18,7 @@ from . import scope_workflow as flow
 from . import scope_runtime_adapters as adapters
 from .execution_observability import project_execution
 from .execution_read_cache import ExecutionReadGate, HistoricalProjectionCache
+from .native_registry_index import NativeRegistryIndex, NativeRegistryIndexError, SCANNER_ENV
 from .decision_notifications import EmailConfig, NotificationError, binding_matches, is_expired, known_secret_values
 from .decision_notification_runtime import DecisionNotificationService, notification_snapshot
 from .legacy_scope_control import (
@@ -29,6 +32,19 @@ def register_scope_api(host):
     app = host.app
     execution_reads = ExecutionReadGate()
     historical_projection_cache = HistoricalProjectionCache()
+    native_catalog_index = None
+    native_catalog_lock = threading.Lock()
+    native_catalog_executable = os.environ.get(SCANNER_ENV, "").strip()
+
+    def indexed_legacy_catalog():
+        nonlocal native_catalog_index
+        # The source JSON remains authoritative. Never fall back to a huge
+        # full-file read on an explicitly enabled native-path failure.
+        with native_catalog_lock:
+            if native_catalog_index is None:
+                native_catalog_index = NativeRegistryIndex(native_catalog_executable)
+                app.state.native_registry_index = native_catalog_index
+            return native_catalog_index.catalog(host.git_config_path, host.sprint_history_path)
     sessions: dict[str, dict] = {}
     cookie_name = "nginx_qa_operator"
 
@@ -449,10 +465,19 @@ def register_scope_api(host):
         return await mutate(project_id, sprint_id, "decide", request, request_id)
 
     async def read_snapshot(project_id, sprint_id):
-        runtime = await asyncio.to_thread(managed, project_id, sprint_id)
+        runtime = host.managed_continuity_runtime
         if runtime:
-            state = await asyncio.to_thread(runtime.scope_snapshot, project_id, sprint_id)
-            return {"project_id": project_id, "sprint_id": sprint_id, "execution": state}, state
+            exact_read = getattr(runtime.store, "runtime_state", None)
+            if callable(exact_read):
+                # Read only the requested runtime and keep its existing
+                # schema/control/fence validation. Mutation routing below
+                # intentionally retains the original ownership path.
+                state = await asyncio.to_thread(exact_read, project_id, sprint_id)
+            else:
+                found = await asyncio.to_thread(managed, project_id, sprint_id)
+                state = await asyncio.to_thread(found.scope_snapshot, project_id, sprint_id) if found else None
+            if state is not None:
+                return {"project_id": project_id, "sprint_id": sprint_id, "execution": state}, state
         _, _, history = await host.project_sprint_history_snapshot(project_id)
         if history and history.get("current_sprint_id") == sprint_id:
             # Execution views use recent_activity and the immutable audit,
@@ -666,20 +691,32 @@ def register_scope_api(host):
 
     @app.get("/api/v1/execution-catalog")
     async def execution_catalog():
-        config = await host.read_git_config()
-        history = await asyncio.to_thread(host.read_sprint_history_file)
-        projects = []
-        for key, entry in config.get(host.PROJECTS_KEY, {}).items():
-            project_id = str(entry.get("project_phone") or "")
-            if not project_id:
-                continue
-            archive = history.get("projects", {}).get(key, {})
-            sprints = [{"sprint_id": r.get("id"), "title": r.get("title"), "status": r.get("status")} for r in archive.get("sprints", [])]
-            runtime = host.managed_continuity_runtime
-            if runtime:
-                states = await asyncio.to_thread(runtime.store.runtime_states_for_project, project_id)
-                sprints += [{"sprint_id": s.get("sprint_id"), "title": s.get("sprint_id"), "status": s.get("status")} for s in states]
-            projects.append({"project_id": project_id, "name": entry.get("project_name") or project_id, "sprints": sprints})
+        if native_catalog_executable:
+            try:
+                projects = await asyncio.to_thread(indexed_legacy_catalog)
+            except NativeRegistryIndexError as exc:
+                raise HTTPException(503, {"error": "NATIVE_REGISTRY_INDEX_UNAVAILABLE"}) from exc
+        else:
+            config = await host.read_git_config()
+            history = await asyncio.to_thread(host.read_sprint_history_file)
+            projects = []
+            for key, entry in config.get(host.PROJECTS_KEY, {}).items():
+                project_id = str(entry.get("project_phone") or "")
+                if not project_id:
+                    continue
+                archive = history.get("projects", {}).get(key, {})
+                sprints = [{"sprint_id": r.get("id"), "title": r.get("title"), "status": r.get("status")} for r in archive.get("sprints", [])]
+                projects.append({"project_id": project_id, "name": entry.get("project_name") or project_id, "sprints": sprints})
+        runtime = host.managed_continuity_runtime
+        if runtime:
+            metadata_reader = getattr(runtime.store, "runtime_catalog_for_project", None)
+            reader = metadata_reader if callable(metadata_reader) else runtime.store.runtime_states_for_project
+            for entry in projects:
+                states = await asyncio.to_thread(reader, entry["project_id"])
+                entry["sprints"].extend(
+                    {"sprint_id": s.get("sprint_id"), "title": s.get("sprint_id"), "status": s.get("status")}
+                    for s in states
+                )
         return {"projects": projects}
 
     assets = Path(__file__).parent / "static"
