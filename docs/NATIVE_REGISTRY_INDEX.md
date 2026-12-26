@@ -125,3 +125,10 @@ were not measured in this session.
    evidence. Never delete or overwrite live legacy files as part of this phase.
 
 The above remaining work is not claimed complete or authorized for rollout.
+
+## Follow-up write path
+
+See [Transactional registry and execution checkpoints](TRANSACTIONAL_REGISTRY.md)
+for the opt-in SQLite authority and checkpoint layout. The read-only phase
+described above remains the default unless an offline migration is explicitly
+activated.

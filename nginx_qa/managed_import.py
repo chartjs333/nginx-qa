@@ -27,6 +27,9 @@ import threading
 from typing import Any, Callable, Iterator, Mapping, Sequence
 from uuid import uuid4
 
+from .checkpoint_store import (append_managed, externalize_managed, hydrate_managed,
+                               install_managed_schema, managed_tip, validate_managed_anchor)
+
 from .branch_leases import (
     BranchHeads,
     BranchLease,
@@ -672,6 +675,7 @@ class ManagedImportStore:
                 )
                 connection.execute("BEGIN IMMEDIATE")
                 try:
+                    install_managed_schema(connection)
                     duplicate_active = connection.execute(
                         """
                         SELECT project_id FROM managed_sprints
@@ -1080,11 +1084,12 @@ class ManagedImportStore:
             evidence={"runtime_invariant_issues": list(issues)},
         )
 
-    def runtime_state(self, project_id: str, sprint_id: str) -> dict[str, Any] | None:
+    def runtime_state(self, project_id: str, sprint_id: str, *, include_checkpoints: bool = True) -> dict[str, Any] | None:
         if not self.database_path.exists():
             return None
         self._ensure_initialized()
         with closing(self._connect()) as connection:
+            connection.execute("BEGIN")
             row = connection.execute(
                 """
                 SELECT project_id, sprint_id, status, fencing_token, state_json
@@ -1108,6 +1113,10 @@ class ManagedImportStore:
                 raise RuntimeError(
                     "managed sprint runtime invariant failed: " + ",".join(issues)
                 )
+            if include_checkpoints:
+                value = hydrate_managed(connection, project_id, sprint_id, value)
+            else:
+                validate_managed_anchor(connection, project_id, sprint_id, value)
             return deepcopy(value)
 
     def runtime_state_by_sprint(
@@ -1124,6 +1133,7 @@ class ManagedImportStore:
             return None
         self._ensure_initialized()
         with closing(self._connect()) as connection:
+            connection.execute("BEGIN")
             rows = connection.execute(
                 """
                 SELECT project_id, sprint_id, status, fencing_token, state_json
@@ -1151,7 +1161,7 @@ class ManagedImportStore:
                     "managed sprint runtime invariant failed: "
                     + ",".join(issues or ("RUNTIME_STATE_NOT_OBJECT",))
                 )
-            return project_id, deepcopy(state)
+            return project_id, deepcopy(hydrate_managed(connection, project_id, str(row["sprint_id"]), state))
 
     def runtime_catalog_for_project(self, project_id: str) -> list[dict[str, Any]]:
         """Indexed metadata for display only, not ownership or execution proof.
@@ -1191,6 +1201,7 @@ class ManagedImportStore:
             return ()
         self._ensure_initialized()
         with closing(self._connect()) as connection:
+            connection.execute("BEGIN")
             control, _ = self._load_control(connection, project_id)
             self._validate_control_snapshot(connection, project_id, control)
             rows = connection.execute(
@@ -1216,7 +1227,7 @@ class ManagedImportStore:
                         "managed sprint runtime invariant failed: "
                         + ",".join(issues or ("RUNTIME_STATE_NOT_OBJECT",))
                     )
-                states.append(deepcopy(state))
+                states.append(deepcopy(hydrate_managed(connection, project_id, str(row["sprint_id"]), state)))
             return tuple(states)
 
     def runtime_binding_snapshots_for_project(
@@ -1860,6 +1871,7 @@ class ManagedImportStore:
             return None
         self._ensure_initialized()
         with closing(self._connect()) as connection:
+            connection.execute("BEGIN")
             control, _ = self._load_control(connection, project_id)
             self._validate_control_snapshot(connection, project_id, control)
             active_sprint_id = control.get("active_sprint_id")
@@ -1887,7 +1899,7 @@ class ManagedImportStore:
                     "managed sprint runtime invariant failed: "
                     + ",".join(issues or ("RUNTIME_STATE_NOT_OBJECT",))
                 )
-            return deepcopy(state)
+            return deepcopy(hydrate_managed(connection, project_id, active_sprint_id, state))
 
     def mutate_runtime_state(
         self,
@@ -1896,6 +1908,7 @@ class ManagedImportStore:
         mutator: Callable[[dict[str, Any], sqlite3.Connection], Any],
         *,
         require_active: bool = True,
+        include_checkpoints: bool = True,
     ) -> tuple[dict[str, Any], Any]:
         """Apply one validated continuity mutation under ``BEGIN IMMEDIATE``.
 
@@ -1934,6 +1947,12 @@ class ManagedImportStore:
             if require_active and current.get("status") != "active":
                 raise RuntimeError("managed sprint is not active")
 
+            # Opt-in for previously inline runtimes. Once externalized, the
+            # durable ledger remains authoritative even if the flag is unset.
+            external = (managed_tip(connection, project_id, sprint_id) is not None
+                        or os.environ.get("NGINX_QA_SQLITE_CHECKPOINTS") == "1")
+            if external:
+                externalize_managed(connection, project_id, sprint_id, current)
             candidate = deepcopy(current)
             result = mutator(candidate, connection)
             if candidate != current:
@@ -1948,10 +1967,15 @@ class ManagedImportStore:
                 after_execution = {k: v for k, v in candidate.items() if k not in {"scope_workflow", "execution_audit"}}
                 if before_execution != after_execution:
                     candidate["execution_revision"] = max(int(current.get("execution_revision") or 0) + 1, int(candidate.get("execution_revision") or 0))
-                append_execution_checkpoint(candidate.setdefault("execution_audit", {}),
-                    {"project_id": project_id, "sprint_id": sprint_id, "execution": candidate},
-                    recorded_at=str(candidate.get("updated_at") or datetime.now(timezone.utc).isoformat()),
-                    scope_requests=request_list(candidate)["requests"])
+                recorded_at = str(candidate.get("updated_at") or datetime.now(timezone.utc).isoformat())
+                requests = request_list(candidate)["requests"]
+                if external:
+                    append_managed(connection, project_id, sprint_id, candidate,
+                                   recorded_at=recorded_at, scope_requests=requests)
+                else:
+                    append_execution_checkpoint(candidate.setdefault("execution_audit", {}),
+                        {"project_id": project_id, "sprint_id": sprint_id, "execution": candidate},
+                        recorded_at=recorded_at, scope_requests=requests)
             schema_issues = _runtime_state_schema_errors(
                 candidate,
                 issue_code="RUNTIME_STATE_SCHEMA_INVALID",
@@ -2006,7 +2030,8 @@ class ManagedImportStore:
                     "managed sprint runtime index mutation is invalid: "
                     + ",".join(updated_issues)
                 )
-            return deepcopy(candidate), deepcopy(result)
+            returned = hydrate_managed(connection, project_id, sprint_id, candidate) if external and include_checkpoints else candidate
+            return deepcopy(returned), deepcopy(result)
 
     def enqueue_managed_queue_item(
         self,
@@ -2172,7 +2197,7 @@ class ManagedImportStore:
                         "managed sprint runtime invariant failed: "
                         + ",".join(issues or ("RUNTIME_STATE_NOT_OBJECT",))
                     )
-                states.append(deepcopy(state))
+                states.append(deepcopy(hydrate_managed(connection, project_id, str(row["sprint_id"]), state)))
             connection.commit()
             return tuple(states)
 

@@ -691,7 +691,14 @@ def register_scope_api(host):
 
     @app.get("/api/v1/execution-catalog")
     async def execution_catalog():
-        if native_catalog_executable:
+        authority_reader = getattr(host, "read_authoritative_catalog", None)
+        try:
+            authoritative = await asyncio.to_thread(authority_reader) if callable(authority_reader) else None
+        except (RuntimeError, OSError, ValueError) as exc:
+            raise HTTPException(503, {"error": "REGISTRY_AUTHORITY_UNAVAILABLE"}) from exc
+        if authoritative is not None:
+            projects = authoritative
+        elif native_catalog_executable:
             try:
                 projects = await asyncio.to_thread(indexed_legacy_catalog)
             except NativeRegistryIndexError as exc:

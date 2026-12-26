@@ -461,6 +461,14 @@ class ManagedContinuityRuntime:
         with self._sprint_lock(sprint_id):
             return self.store.mutate_runtime_state(project_id, sprint_id, mutate)
 
+    def _runtime_compact(self, project_id, sprint_id):
+        return self.store.runtime_state(project_id, sprint_id, include_checkpoints=False)
+
+    def _mutate_compact(self, project_id, sprint_id, mutator, **kwargs):
+        """Discarded internal state result need not hydrate immutable history."""
+        return self.store.mutate_runtime_state(
+            project_id, sprint_id, mutator, include_checkpoints=False, **kwargs)
+
     @staticmethod
     def _require_scope(state: Mapping[str, Any], assignment_id: str, payload: Mapping[str, Any], supplied_role_token: str, correlation_id: str) -> None:
         try:
@@ -675,7 +683,7 @@ class ManagedContinuityRuntime:
 
         with self._sprint_lock(binding.sprint_id):
             self.drain_outbox(binding.project_id, binding.sprint_id)
-        state = self.store.runtime_state(binding.project_id, binding.sprint_id)
+        state = self._runtime_compact(binding.project_id, binding.sprint_id)
         if state is None:
             raise RuntimeError("managed sprint runtime disappeared")
         matches = [
@@ -1351,7 +1359,7 @@ class ManagedContinuityRuntime:
         supplied_role_token: str = "",
     ) -> ManagedContinuityResult:
         with self._sprint_lock(binding.sprint_id):
-            latest = self.store.runtime_state(binding.project_id, binding.sprint_id)
+            latest = self._runtime_compact(binding.project_id, binding.sprint_id)
             if latest is None:
                 raise RuntimeError("managed sprint runtime disappeared")
             current = _records_by(latest, "assignments", "assignment_id").get(
@@ -1622,7 +1630,7 @@ class ManagedContinuityRuntime:
                         )
                     return response
 
-                _state, response = self.store.mutate_runtime_state(
+                _state, response = self._mutate_compact(
                     binding.project_id, binding.sprint_id, mutate
                 )
         except ManagedContinuityError as exc:
@@ -1762,7 +1770,7 @@ class ManagedContinuityRuntime:
                 state["status"] = terminal_status
             return response
 
-        _state, response = self.store.mutate_runtime_state(
+        _state, response = self._mutate_compact(
             binding.project_id, binding.sprint_id, mutate
         )
         self._fault(
@@ -1786,7 +1794,7 @@ class ManagedContinuityRuntime:
     ) -> None:
         """Freeze a legacy/staged rework recovery that already exceeds its cap."""
 
-        snapshot = self.store.runtime_state(project_id, sprint_id)
+        snapshot = self._runtime_compact(project_id, sprint_id)
         if snapshot is None:
             raise RuntimeError("managed sprint runtime disappeared")
         snapshot_recovery = _records_by(
@@ -1881,7 +1889,7 @@ class ManagedContinuityRuntime:
             if terminal_status is not None:
                 state["status"] = terminal_status
 
-        self.store.mutate_runtime_state(project_id, sprint_id, mutate)
+        self._mutate_compact(project_id, sprint_id, mutate)
         raise ManagedContinuityError(
             "REWORK_LIMIT_EXCEEDED", 409, correlation_id
         )
@@ -1891,7 +1899,7 @@ class ManagedContinuityRuntime:
 
         delivered = 0
         while True:
-            state = self.store.runtime_state(project_id, sprint_id)
+            state = self._runtime_compact(project_id, sprint_id)
             if state is None:
                 raise RuntimeError("managed sprint runtime disappeared")
             # A successor assignment and its outbox record commit before the
@@ -1947,7 +1955,7 @@ class ManagedContinuityRuntime:
                 )
                 return True
 
-            _state, changed = self.store.mutate_runtime_state(
+            _state, changed = self._mutate_compact(
                 project_id,
                 sprint_id,
                 mark,
@@ -2032,7 +2040,7 @@ class ManagedContinuityRuntime:
                 increment_existing_blocker=False,
             )
 
-        self.store.mutate_runtime_state(
+        self._mutate_compact(
             project_id, sprint_id, mutate, require_active=False
         )
 
@@ -2050,7 +2058,7 @@ class ManagedContinuityRuntime:
     def _stop_assignment_processes(
         self, project_id: str, sprint_id: str, assignment_id: str
     ) -> None:
-        state = self.store.runtime_state(project_id, sprint_id)
+        state = self._runtime_compact(project_id, sprint_id)
         if state is None:
             raise RuntimeError("managed sprint runtime disappeared")
         live = [
@@ -2639,7 +2647,7 @@ class ManagedContinuityRuntime:
                 now=now,
             )
 
-        self.store.mutate_runtime_state(project_id, sprint_id, mutate)
+        self._mutate_compact(project_id, sprint_id, mutate)
         self.drain_outbox(project_id, sprint_id)
 
     def _stage_rework_routing_failure(
@@ -2738,7 +2746,7 @@ class ManagedContinuityRuntime:
             )
             return response
 
-        _state, response = self.store.mutate_runtime_state(
+        _state, response = self._mutate_compact(
             binding.project_id, binding.sprint_id, mutate
         )
         self._fault(
@@ -2946,7 +2954,7 @@ class ManagedContinuityRuntime:
         supplied_role_token: str = "",
     ) -> ManagedContinuityResult:
         with self._sprint_lock(binding.sprint_id):
-            latest = self.store.runtime_state(binding.project_id, binding.sprint_id)
+            latest = self._runtime_compact(binding.project_id, binding.sprint_id)
             if latest is None:
                 raise RuntimeError("managed sprint runtime disappeared")
             context = _records_by(
@@ -3368,7 +3376,7 @@ class ManagedContinuityRuntime:
                     }
                 )
 
-            self.store.mutate_runtime_state(
+            self._mutate_compact(
                 project_id,
                 sprint_id,
                 begin,
@@ -3575,7 +3583,7 @@ class ManagedContinuityRuntime:
             if terminal_status is not None:
                 state["status"] = terminal_status
 
-        self.store.mutate_runtime_state(
+        self._mutate_compact(
             project_id,
             sprint_id,
             fail,
@@ -3593,7 +3601,7 @@ class ManagedContinuityRuntime:
     ) -> ManagedContinuityResult:
         """Retry every durable result-bound queue effect, then freeze a receipt."""
 
-        snapshot = self.store.runtime_state(project_id, sprint_id)
+        snapshot = self._runtime_compact(project_id, sprint_id)
         if snapshot is None:
             raise RuntimeError("managed sprint runtime disappeared")
         self._recovery_for_completion(
@@ -3697,7 +3705,7 @@ class ManagedContinuityRuntime:
                 state["status"] = terminal_status
             return response
 
-        _state, response = self.store.mutate_runtime_state(
+        _state, response = self._mutate_compact(
             project_id, sprint_id, complete, require_active=False
         )
         self._fault("after_recovery_commit", recovery_id=recovery_id)
@@ -3714,7 +3722,7 @@ class ManagedContinuityRuntime:
     ) -> ManagedContinuityResult:
         """Settle one failed assignment and continue its pinned occurrence."""
 
-        state = self.store.runtime_state(project_id, sprint_id)
+        state = self._runtime_compact(project_id, sprint_id)
         if state is None:
             raise RuntimeError("managed sprint runtime disappeared")
         recovery = self._recovery_for_completion(
@@ -3925,7 +3933,7 @@ class ManagedContinuityRuntime:
                 )
                 return response
 
-            _state, response = self.store.mutate_runtime_state(
+            _state, response = self._mutate_compact(
                 project_id, sprint_id, complete
             )
         except BaseException:
@@ -3959,7 +3967,7 @@ class ManagedContinuityRuntime:
     ) -> ManagedContinuityResult:
         """Publish the deterministic replacement for an already rejected result."""
 
-        state = self.store.runtime_state(project_id, sprint_id)
+        state = self._runtime_compact(project_id, sprint_id)
         if state is None:
             raise RuntimeError("managed sprint runtime disappeared")
         recovery = self._recovery_for_completion(
@@ -4155,7 +4163,7 @@ class ManagedContinuityRuntime:
                 )
                 return response
 
-            _state, response = self.store.mutate_runtime_state(
+            _state, response = self._mutate_compact(
                 project_id, sprint_id, complete
             )
         except BaseException:
@@ -4186,7 +4194,7 @@ class ManagedContinuityRuntime:
         recovery_id: str,
         correlation_id: str,
     ) -> ManagedContinuityResult:
-        state = self.store.runtime_state(project_id, sprint_id)
+        state = self._runtime_compact(project_id, sprint_id)
         if state is None:
             raise RuntimeError("managed sprint runtime disappeared")
         self._recovery_for_completion(
@@ -4375,7 +4383,7 @@ class ManagedContinuityRuntime:
                 candidate["status"] = terminal_status
             return response
 
-        _state, response = self.store.mutate_runtime_state(
+        _state, response = self._mutate_compact(
             project_id, sprint_id, complete
         )
         self._fault("after_recovery_commit", recovery_id=recovery_id)
@@ -4451,7 +4459,7 @@ class ManagedContinuityRuntime:
             )
             return response
 
-        _state, response = self.store.mutate_runtime_state(
+        _state, response = self._mutate_compact(
             project_id,
             sprint_id,
             complete,
@@ -4468,7 +4476,7 @@ class ManagedContinuityRuntime:
         supplied_role_token: str = "",
     ) -> ManagedContinuityResult:
         with self._sprint_lock(binding.sprint_id):
-            latest = self.store.runtime_state(binding.project_id, binding.sprint_id)
+            latest = self._runtime_compact(binding.project_id, binding.sprint_id)
             if latest is None:
                 raise RuntimeError("managed sprint runtime disappeared")
             current = _records_by(
@@ -4936,7 +4944,7 @@ class ManagedContinuityRuntime:
                     )
                 return response
 
-            _state, response = self.store.mutate_runtime_state(
+            _state, response = self._mutate_compact(
                 binding.project_id, binding.sprint_id, mutate
             )
         except Exception as exc:
@@ -6855,7 +6863,7 @@ class ManagedContinuityRuntime:
                 )
                 return True
 
-            _state, changed = self.store.mutate_runtime_state(
+            _state, changed = self._mutate_compact(
                 project_id, sprint_id, fail
             )
             return bool(changed)
@@ -7017,7 +7025,7 @@ class ManagedContinuityRuntime:
                 )
                 return event_id
 
-            self.store.mutate_runtime_state(project_id, sprint_id, commit)
+            self._mutate_compact(project_id, sprint_id, commit)
         except BaseException as exc:
             if reservation_token is not None:
                 self.importer.port_reservations.rollback(reservation_token)
@@ -7096,7 +7104,7 @@ class ManagedContinuityRuntime:
             candidate["integration_workspaces"].append(deepcopy(artifact))
             return True
 
-        _state, changed = self.store.mutate_runtime_state(
+        _state, changed = self._mutate_compact(
             project_id, sprint_id, mutate
         )
         return bool(changed)
@@ -7261,7 +7269,7 @@ class ManagedContinuityRuntime:
                 now=now,
             )
 
-        _state, changed = self.store.mutate_runtime_state(
+        _state, changed = self._mutate_compact(
             project_id, sprint_id, mutate
         )
         return bool(changed)
@@ -7507,7 +7515,7 @@ class ManagedContinuityRuntime:
                     )
                 return event_id
 
-            self.store.mutate_runtime_state(project_id, sprint_id, mutate)
+            self._mutate_compact(project_id, sprint_id, mutate)
         except BaseException as exc:
             if reservation_token is not None:
                 self.importer.port_reservations.rollback(reservation_token)
@@ -7640,7 +7648,7 @@ class ManagedContinuityRuntime:
 
             return True
 
-        _state, changed = self.store.mutate_runtime_state(
+        _state, changed = self._mutate_compact(
             project_id, sprint_id, mutate
         )
         return bool(changed)
@@ -7670,7 +7678,7 @@ class ManagedContinuityRuntime:
             candidate["status"] = target_status
             return True
 
-        _state, changed = self.store.mutate_runtime_state(
+        _state, changed = self._mutate_compact(
             project_id, sprint_id, mutate
         )
         return bool(changed)
@@ -7743,7 +7751,7 @@ class ManagedContinuityRuntime:
                     candidate["status"] = terminal_status
             return changed
 
-        _state, changed = self.store.mutate_runtime_state(
+        _state, changed = self._mutate_compact(
             project_id, sprint_id, mutate, require_active=False
         )
         return bool(changed)
@@ -7889,7 +7897,7 @@ class ManagedContinuityRuntime:
             )
             return True
 
-        _state, changed = self.store.mutate_runtime_state(
+        _state, changed = self._mutate_compact(
             project_id, sprint_id, mutate
         )
         return bool(changed)
@@ -7911,12 +7919,12 @@ class ManagedContinuityRuntime:
 
         progress = 0
         for _ in range(max_steps):
-            state = self.store.runtime_state(project_id, sprint_id)
+            state = self._runtime_compact(project_id, sprint_id)
             if state is None or state.get("status") != "active":
                 return progress
             self._recover_assignment_publications(state)
             progress += self.drain_outbox(project_id, sprint_id)
-            state = self.store.runtime_state(project_id, sprint_id)
+            state = self._runtime_compact(project_id, sprint_id)
             if state is None or state.get("status") != "active":
                 return progress
             if self._settle_superseded_pending_recoveries(
@@ -7937,7 +7945,7 @@ class ManagedContinuityRuntime:
             if self._schedule_one(project_id, sprint_id, state):
                 progress += 1
                 continue
-            state = self.store.runtime_state(project_id, sprint_id)
+            state = self._runtime_compact(project_id, sprint_id)
             if state is not None and self._finalize_terminal(
                 project_id, sprint_id, state
             ):
@@ -7953,7 +7961,7 @@ class ManagedContinuityRuntime:
         ):
             try:
                 with self._sprint_lock(sprint_id, timeout=0.05):
-                    state = self.store.runtime_state(project_id, sprint_id)
+                    state = self._runtime_compact(project_id, sprint_id)
                     if state is None:
                         continue
                     changed = self._settle_superseded_pending_recoveries(
@@ -8217,7 +8225,7 @@ class ManagedContinuityRuntime:
             return response
 
         try:
-            _state, stored_response = self.store.mutate_runtime_state(
+            _state, stored_response = self._mutate_compact(
                 project_id,
                 sprint_id,
                 complete,
@@ -9090,7 +9098,7 @@ class ManagedContinuityRuntime:
             return deepcopy(stored_result)
 
         try:
-            _state, stored_response = self.store.mutate_runtime_state(
+            _state, stored_response = self._mutate_compact(
                 project_id, sprint_id, mutate
             )
         except BaseException:
@@ -9150,7 +9158,7 @@ class ManagedContinuityRuntime:
                 )
             )
 
-        _state, observation = self.store.mutate_runtime_state(
+        _state, observation = self._mutate_compact(
             project_id, sprint_id, mutate
         )
         return observation

@@ -1859,7 +1859,26 @@ def parse_history_timestamp(value: Any) -> datetime | None:
     return parsed.astimezone(local_timezone)
 
 
+def _authoritative_registry():
+    from nginx_qa.transactional_registry import configured_registry
+    return configured_registry(git_config_path, sprint_history_path)
+
+
+def read_authoritative_catalog():
+    store = _authoritative_registry()
+    return store.catalog() if store is not None else None
+
+
+def read_git_config_compact_file() -> dict[str, Any]:
+    """Metadata / binding reads do not need immutable checkpoint bodies."""
+    store = _authoritative_registry()
+    return store.read_config_compact() if store is not None else read_git_config_file()
+
+
 def read_git_config_file() -> dict[str, Any]:
+    store = _authoritative_registry()
+    if store is not None:
+        return store.read_document("config")
     if not git_config_path.exists():
         return {}
 
@@ -1982,6 +2001,10 @@ def write_git_config_file(data: dict[str, Any]) -> None:
     # Old snapshots are not reconstructed from a newer graph pointer.
     from nginx_qa.execution_observability import append_execution_checkpoint
     from nginx_qa.scope_workflow import request_list
+    store = _authoritative_registry()
+    if store is not None:
+        store.write_config(data, recorded_at=utc_now(), request_list=request_list)
+        return
     prior = read_git_config_file() if git_config_path.exists() else {}
     archives = read_sprint_history_file().get("projects", {})
     for key, entry in data.get(PROJECTS_KEY, {}).items():
@@ -2067,6 +2090,9 @@ def compact_sprint_code_history(code_history: dict[str, Any]) -> dict[str, Any]:
 
 
 def read_sprint_history_file() -> dict[str, Any]:
+    store = _authoritative_registry()
+    if store is not None:
+        return store.read_document("history")
     if not sprint_history_path.exists():
         return empty_sprint_history()
     with sprint_history_path.open("r", encoding="utf-8") as file:
@@ -2085,6 +2111,10 @@ def read_sprint_history_file() -> dict[str, Any]:
 
 
 def write_sprint_history_file(data: dict[str, Any]) -> None:
+    store = _authoritative_registry()
+    if store is not None:
+        store.write_document("history", data)
+        return
     write_json_file_atomic(sprint_history_path, data)
 
 
@@ -2093,6 +2123,10 @@ def empty_pending_sprints() -> dict[str, Any]:
 
 
 def read_pending_sprints_file() -> dict[str, Any]:
+    store = _authoritative_registry()
+    if store is not None:
+        store.check_authority(git_config_path, sprint_history_path, pending_sprints_path)
+        return store.read_document("pending")
     if not pending_sprints_path.exists():
         return empty_pending_sprints()
     with pending_sprints_path.open("r", encoding="utf-8") as file:
@@ -2111,6 +2145,11 @@ def read_pending_sprints_file() -> dict[str, Any]:
 
 
 def write_pending_sprints_file(data: dict[str, Any]) -> None:
+    store = _authoritative_registry()
+    if store is not None:
+        store.check_authority(git_config_path, sprint_history_path, pending_sprints_path)
+        store.write_document("pending", data)
+        return
     write_json_file_atomic(pending_sprints_path, data)
 
 
@@ -31810,7 +31849,7 @@ def legacy_scope_binding_snapshot_transaction(
 ) -> dict[str, Any]:
     with git_config_file_lock():
         with agents_file_lock():
-            config = read_git_config_file()
+            config = read_git_config_compact_file()
             _, context_key, project_entry, context = project_for_group_api(
                 config,
                 project_id,
@@ -31972,11 +32011,17 @@ def project_agent_identity_snapshot_transaction(
 ) -> dict[str, Any]:
     with git_config_file_lock():
         with agents_file_lock():
-            config = read_git_config_file()
-            _, context_key, project_entry, context = project_for_group_api(
+            config = read_git_config_compact_file()
+            raw_key, context_key, project_entry, context = project_for_group_api(
                 config,
                 project_id,
             )
+            registry = _authoritative_registry()
+            if registry is not None:
+                project_entry = registry.read_project("config", raw_key)
+                if not isinstance(project_entry, dict):
+                    raise RuntimeError("indexed project disappeared")
+
             agents = read_agents_file()
             project_agents = full_agents_for_project(
                 agents,
@@ -33651,11 +33696,17 @@ def sequential_runtime_project_snapshot_transaction(
 ) -> dict[str, Any]:
     with git_config_file_lock():
         with agents_file_lock():
-            config = read_git_config_file()
-            _, context_key, project_entry, context = project_for_group_api(
+            config = read_git_config_compact_file()
+            raw_key, context_key, project_entry, context = project_for_group_api(
                 config,
                 project_id,
             )
+            registry = _authoritative_registry()
+            if registry is not None:
+                project_entry = registry.read_project("config", raw_key)
+                if not isinstance(project_entry, dict):
+                    raise RuntimeError("indexed project disappeared")
+
             assignment = (
                 deepcopy(project_entry.get(PROJECT_AGENT_ASSIGNMENT_KEY))
                 if isinstance(project_entry.get(PROJECT_AGENT_ASSIGNMENT_KEY), dict)
@@ -34805,6 +34856,10 @@ def project_sprint_history_file_snapshot(
     context_key: str,
 ) -> dict[str, Any] | None:
     with sprint_history_file_lock():
+        registry = _authoritative_registry()
+        if registry is not None:
+            value = registry.read_project("history", context_key)
+            return value if isinstance(value, dict) else None
         history = read_sprint_history_file()
         project = history.get("projects", {}).get(context_key)
         return deepcopy(project) if isinstance(project, dict) else None
@@ -34843,7 +34898,11 @@ def project_sprint_for_pending_id_file(
 async def project_sprint_history_snapshot(
     project_id: str,
 ) -> tuple[str, str, dict[str, Any] | None]:
-    config = await read_git_config()
+    if _authoritative_registry() is None:
+        config = await read_git_config()
+    else:
+        async with git_config_lock:
+            config = await asyncio.to_thread(read_git_config_compact_file)
     _, context_key, project_entry, _ = project_for_group_api(config, project_id)
     project_phone = normalize_project_phone(project_entry.get("project_phone"))
     async with sprint_history_lock:
