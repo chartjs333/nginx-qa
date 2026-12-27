@@ -134,10 +134,20 @@ database.
    This builds routing/due-time indexes and stable positions from live SQLite
    rows, preserves committed queue order, task/journal bodies, registry and
    checkpoints, removes obsolete scheduled rows that already have release
-   receipts, and commits `runtime_ready=2`. It never reads stale legacy
-   runtime payloads as authoritative data. Version-1 code rejects readiness
-   version 2; do not run mixed-version workers. Fresh migration and
-   `--upgrade-runtime` now produce v2 directly.
+   receipts, then installs the reliable delivery schema (`runtime_ready=3`).
+   It never reads stale legacy runtime payloads as authoritative data.
+
+   **If the paged runtime is already activated** (authority `runtime_ready=2`,
+   including commit `55616e8`), stop ALL processes, back up the current DB,
+   and upgrade in place without importing the stale files:
+
+   ```sh
+   python -m tools.migrate_registry_sqlite --root /offline/nginx-qa \
+     --database /offline/nginx-qa/registry.sqlite --confirm-offline --upgrade-deliveries
+   ```
+
+   Fresh migration and `--upgrade-runtime` now produce v3 directly.
+   Old workers reject readiness 3; never mix runtime schema versions.
 3. Only on the authorized service using those exact paths, set
    `NGINX_QA_REGISTRY_SQLITE=/offline/nginx-qa/registry.sqlite`.
    The marker binds the database to the original source paths and identities.
@@ -244,3 +254,103 @@ Run the new tests:
 ```sh
 python -m unittest tests.test_transactional_registry tests.test_managed_checkpoint_store tests.test_runtime_sqlite tests.test_groups tests.test_project_actor_import -v
 ```
+
+
+## Reliable queue delivery (runtime v3)
+
+All seven queue types and the group-agent task endpoint support opt-in
+visibility leases: use the existing GET route with `lease_seconds=60`
+(any integer from 1 through 3600). For example:
+
+```http
+GET /worker/all/9002?to_phone=2101&lease_seconds=60
+GET /api/v1/groups/<group_id>/agents/<agent_id>/tasks?lease_seconds=60
+```
+
+The response preserves the existing task ID, message and routing fields and
+adds `delivery: {receipt, attempt, expires_at, lease_seconds}`. The task is
+**not deleted**. SQLite commits its lease, receipt and delivery journal in
+one transaction. A subsequent poll cannot see it until expiry or NACK. The
+receipt is a random bearer capability and its SHA-256 digest (not the
+plaintext token) is stored. Use HTTPS; disable caching and avoid logging or
+forwarding receipt bodies. Clients should not prefetch destructive GETs.
+
+After durably applying the task's effect, send JSON to:
+
+| Method/path | Body | Effect |
+|---|---|---|
+| POST /api/v1/queue-deliveries/ack | `{"id":"task-id","receipt":"token"}` | Remove the exact leased row; repeat is idempotent |
+| POST /api/v1/queue-deliveries/nack | `{"id":"task-id","receipt":"token","delay_seconds":5}` | Retry after 0–3600 seconds; default 0 |
+| POST /api/v1/queue-deliveries/renew | `{"id":"task-id","receipt":"token","lease_seconds":60}` | Extend an unexpired lease without shortening it |
+
+The ID is optional (the receipt itself binds the exact queue position),
+but recommended. A stale, cancelled, unknown, or differently settled receipt
+returns 409. A successful second ACK returns the same acknowledged status
+even if the first response was lost. Each retry receives a new token and
+an incremented attempts counter. Explicit cancellation invalidates the
+receipt. A reliable item stays reliable after expiry/NACK: legacy GETs
+and other delivery protocols cannot consume it destructively.
+
+Set `NGINX_QA_REQUIRE_QUEUE_ACK=1` on **every** API worker after updating
+clients, to reject ordinary/group queue reads without a lease (HTTP 428).
+Without this option, old clients continue the historical destructive GET
+contract for unleased items. Sequential scope-controlled whoami has its
+own durable assignment replay/scope ACK contract; it does not take a
+transport receipt and cannot consume an already leased row. Scope ACK and
+transport ACK are not interchangeable.
+
+This is **at-least-once**, not exactly-once external execution. If an agent
+commits a side effect then dies before ACK, the same stable task ID is
+delivered again. Agents must deduplicate effects using that ID, acknowledge
+only after durable completion, and renew before the deadline if processing
+runs long. SQLite uses wall-clock deadlines; run on a synchronized host.
+No requeue sweep or in-memory retry backlog is required; expiry is evaluated
+by indexed SQL in the next claim transaction. No attempt cap silently drops
+work. A poison task requires explicit NACK with backoff or administrative
+cancellation. Queue counts/listings include leased/unacknowledged tasks.
+The durable receipt table is append-per-attempt for idempotent retries and
+audit; monitor disk growth and plan retention separately (no automatic
+deletion of ACK receipts in this version).
+
+## Multi-process background coordination
+
+All workers must use the same authoritative local SQLite DB and same
+configured paths. Scheduled release and journal writes retain their existing
+atomic, multi-worker release receipts. Prompt archive recovery retains its
+per-operation/shard interprocess locks. Email notification reconciliation
+allows one scanner at a time via an OS lock beside its database; actual
+notification outbox consumers use durable SQLite claims in parallel, and
+expired-send recovery uses bounded pages of 64 keys. SMTP itself may
+duplicate a send if a process dies after external acceptance but before
+the outbox commit.
+
+Managed supervisor and continuity reconciler have a single local owner
+for the shared managed database / child-port namespace. Other workers
+contend every second; the OS releases ownership on process death and
+the successor restores durable activations before starting its monitor.
+A live wedged owner is deliberately not forcibly stolen. Graceful shutdown
+releases ownership only after the monitor, continuity thread and reserved
+ports have quiesced. Keep lock files (do not unlink them).
+
+Process-local socket ownership means managed activation, managed repair and
+managed-project whoami must reach the elected owner. Followers return 503
+and Retry-After: 1 before attempting to mutate managed work. Retry using
+the existing idempotency key/request body; the client or upstream can
+retry/reroute to an owner. Unmanaged project whoami and ordinary queues can
+run on any worker once the managed DB is initialized. A follower whose
+managed routing DB is unreadable fails closed. This is not transparent
+cross-worker forwarding, nor a multi-host distributed cluster. Prefer four
+workers initially and measure on the actual deployment; SQLite serializes
+writes and higher worker counts can increase tail latency. Do not share a
+WAL database across independent hosts/network filesystems.
+
+### Reproduce the synthetic load and crash tests
+
+```sh
+python -m unittest tests.test_runtime_delivery tests.test_runtime_sqlite tests.test_groups
+python -m tools.benchmark_runtime_delivery --tasks 3000 --workers 1 4 8 --payload-bytes 4096
+```
+
+The benchmark creates disposable databases only and checks unique ACKs, zero
+remaining items and SQLite integrity for every run. Storage throughput excludes
+HTTP, network, Git, managed child process startup and actual agent execution.

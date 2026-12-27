@@ -36,6 +36,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.security import HTTPBearer
 
+from nginx_qa.process_coordinator import ProcessLeaderLock
 from nginx_qa.git_provider import RepositorySpec, canonical_remote_from_address
 from nginx_qa.inbound_proposals import (
     ACTION_SCHEMA as INBOUND_PROPOSAL_ACTION_SCHEMA,
@@ -261,6 +262,8 @@ _PROJECT_AGENT_IDENTITY_RESPONSE_SCHEMA = {
 managed_port_reservation_registry = ManagedPortReservationRegistry()
 managed_process_supervisor: ManagedProcessSupervisor | None = None
 managed_process_supervisor_lock = threading.RLock()
+managed_background_lock: ProcessLeaderLock | None = None
+managed_background_ready = False
 managed_continuity_runtime: ManagedContinuityRuntime | None = None
 managed_continuity_stop_event: threading.Event | None = None
 managed_continuity_thread: threading.Thread | None = None
@@ -1425,10 +1428,80 @@ def _reconcile_managed_continuity_background(
         stop_event.wait(interval_seconds)
 
 
+def managed_background_available():
+    return managed_background_lock is None or (
+        managed_background_lock.owned and managed_background_ready
+    )
+
+
+async def start_managed_background(managed_runtime_config, managed_bootstrap):
+    global managed_continuity_runtime, managed_process_supervisor
+    global managed_continuity_stop_event, managed_continuity_thread, managed_background_ready
+    await durable_runtime_call(
+        managed_bootstrap.restore_committed_activations,
+        isolate_process_failures=True,
+    )
+    managed_process_supervisor = managed_process_supervisor_for(
+        managed_runtime_config,
+        managed_bootstrap.store,
+    )
+    if managed_continuity_thread is None and callable(
+        getattr(managed_bootstrap.store, "active_runtime_states", None)
+    ):
+        managed_continuity_runtime = managed_continuity_runtime_factory(
+            managed_runtime_config,
+            importer=managed_bootstrap,
+            process_supervisor=managed_process_supervisor,
+        )
+        managed_continuity_stop_event = threading.Event()
+        managed_continuity_thread = threading.Thread(
+            target=_reconcile_managed_continuity_background,
+            args=(
+                managed_continuity_runtime,
+                managed_continuity_stop_event,
+                _MANAGED_CONTINUITY_RECONCILE_SECONDS,
+            ),
+            name="managed-continuity-reconcile",
+            daemon=True,
+        )
+        managed_continuity_thread.start()
+    # Child launch/health timeouts must not delay HTTP readiness.
+    # start_background() wakes the monitor immediately, while each
+    # assignment remains independently fail-closed in durable state.
+    managed_process_supervisor.start_background()
+    managed_background_ready = True
+
+
+async def managed_background_contender(lock, config, bootstrap, stop):
+    """Follow a live owner, take over after kernel-released ownership."""
+    while not stop.is_set():
+        try:
+            acquired=lock.try_acquire()
+        except OSError as exc:
+            print("Managed background lock unavailable:",type(exc).__name__)
+            acquired=False
+        if acquired:
+            # Keep the lock on recovery failure: a potentially partial restore
+            # owns process-local socket reservations. Do not let another
+            # worker operate underneath them. Retry this owner until shutdown.
+            try:
+                await start_managed_background(config, bootstrap)
+                return
+            except Exception as exc:
+                print("Managed background recovery failed:", type(exc).__name__)
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=1.0)
+        except TimeoutError:
+            pass
+
+
 @asynccontextmanager
 async def app_lifespan(_: FastAPI):
     global managed_continuity_runtime, managed_process_supervisor
     global managed_continuity_stop_event, managed_continuity_thread
+    global managed_background_lock, managed_background_ready
+    managed_contender_task=None
+    managed_contender_stop=asyncio.Event()
     configured_archive_runtime = configure_prompt_archive_runtime()
     startup_git_config: dict[str, Any] | None = None
     archive_root = configured_archive_runtime.config.root
@@ -1456,42 +1529,24 @@ async def app_lifespan(_: FastAPI):
                 credential_resolver=managed_git_credential_resolver,
                 port_reservations=managed_port_reservation_registry,
             )
-            await asyncio.to_thread(
-                managed_bootstrap.restore_committed_activations,
-                isolate_process_failures=True,
-            )
-            managed_process_supervisor = managed_process_supervisor_for(
-                managed_runtime_config,
-                managed_bootstrap.store,
-            )
-            if callable(
-                getattr(managed_bootstrap.store, "active_runtime_states", None)
-            ):
-                managed_continuity_runtime = managed_continuity_runtime_factory(
-                    managed_runtime_config,
-                    importer=managed_bootstrap,
-                    process_supervisor=managed_process_supervisor,
-                )
-                managed_continuity_stop_event = threading.Event()
-                managed_continuity_thread = threading.Thread(
-                    target=_reconcile_managed_continuity_background,
-                    args=(
-                        managed_continuity_runtime,
-                        managed_continuity_stop_event,
-                        _MANAGED_CONTINUITY_RECONCILE_SECONDS,
-                    ),
-                    name="managed-continuity-reconcile",
-                    daemon=True,
-                )
-                managed_continuity_thread.start()
-            # Child launch/health timeouts must not delay HTTP readiness.
-            # start_background() wakes the monitor immediately, while each
-            # assignment remains independently fail-closed in durable state.
-            managed_process_supervisor.start_background()
+            # Validate managed path isolation before creating coordination files.
+            managed_bootstrap._assert_mutation_roots_safe()
+            lock_path=managed_bootstrap.store.database_path.with_suffix(".background.lock")
+            managed_background_lock=ProcessLeaderLock(lock_path)
+            managed_background_ready=False
+            if managed_background_lock.try_acquire():
+                await start_managed_background(managed_runtime_config, managed_bootstrap)
+            else:
+                managed_contender_task=asyncio.create_task(managed_background_contender(
+                    managed_background_lock, managed_runtime_config, managed_bootstrap, managed_contender_stop))
         notifications = app.state.configure_decision_notifications()
         await notifications.start()
         yield
     finally:
+        managed_contender_stop.set()
+        if managed_contender_task is not None:
+            await managed_contender_task
+        managed_background_ready=False
         if notifications is not None:
             await notifications.stop()
         supervisor_quiescent = True
@@ -1530,6 +1585,9 @@ async def app_lifespan(_: FastAPI):
         finally:
             if supervisor_quiescent:
                 managed_port_reservation_registry.close_all()
+                if managed_background_lock is not None:
+                    managed_background_lock.release()
+                    managed_background_lock=None
         if close_error is not None:
             raise close_error
 
@@ -9529,8 +9587,10 @@ async def dequeue_group_agent_task(
     agent_id: str,
     port: int | None,
     supplied_role_token: str = "",
+    lease_seconds: int | None = None,
 ) -> dict[str, Any]:
     store=await asyncio.to_thread(_runtime_sqlite)
+    validate_delivery_mode(store, lease_seconds)
     if store is not None:
         async with runtime_submission_barrier():
             def claim(con):
@@ -9543,8 +9603,8 @@ async def dequeue_group_agent_task(
                 if not any(isinstance(binding,dict) and str(binding.get("agent_id") or "").strip()==agent_id
                            for binding in current_group.get("agents",[])):
                     raise HTTPException(404,detail={"error":"agent_not_in_group","group_id":group_id,"agent_id":agent_id})
-                rows=store.queue_page_in(con,tuple(sorted(GROUP_QUEUE_NAMES)),
-                        {"group_id":group_id,"to_agent_id":agent_id},limit=1,order="group")
+                rows=store.delivery_page_in(con,tuple(sorted(GROUP_QUEUE_NAMES)),
+                        {"group_id":group_id,"to_agent_id":agent_id},limit=1,order="group",lease_seconds=lease_seconds,route="group")
                 if not rows:
                     return None
                 queue,pos,item=rows[0]
@@ -9552,22 +9612,23 @@ async def dequeue_group_agent_task(
                 meta=deepcopy(queue_item_metadata(item))
                 event=runtime_event(QUEUE_DEFINITIONS[queue]["get_event"],queue,queue_item_message(item),
                     {"queue_item_id":queue_item_id(item),**meta},group_git_context_for_queue(current))
-                store.delete_selected_in(con,queue,pos)
-                store.live_history_in(con,*event)
-                return queue,item,scope,event[0]
+                delivery=store.deliver_selected_in(con,queue,pos,item,event,lease_seconds,"group")
+                return queue,item,scope,event[0],delivery
             try:
                 result=await call_sqlite_dispatch_atomic(store,claim)
             except LegacyScopeControlError as exc:
                 raise_legacy_scope_control_error(exc)
             if result is None:
-                raise HTTPException(404,detail="No queued group task for this agent")
-            delivered_queue,delivered_item,claimed_scope,record=result
-            await notify_runtime_history(record,port)
+                raise HTTPException(404,detail="No queued group task for this agent",
+                                    headers={"Cache-Control":"no-store"} if lease_seconds is not None else None)
+            delivered_queue,delivered_item,claimed_scope,record,delivery=result
+            if delivery is None or delivery["attempt"] == 1:
+                await notify_runtime_history(record,port)
             metadata=deepcopy(queue_item_metadata(delivered_item))
             return {**claimed_scope,"message":queue_item_message(delivered_item),"id":queue_item_id(delivered_item),
                 "queue":delivered_queue,"group_id":group_id,"agent_id":agent_id,
                 **{key:metadata.get(key) for key in ("cycle_id","task_id","task_node_id","parent_task_id","parent_task_node_id")},
-                "metadata":metadata}
+                "metadata":metadata,**({"delivery":delivery} if delivery else {})}
 
     group_data = await read_group_with_agents(group_id)
     group = group_data["group"]
@@ -27263,10 +27324,73 @@ async def enqueue(
     return {"status": "queued", "queue": queue_name, "id": item_id, "size": size}
 
 
+def validate_delivery_mode(store, lease_seconds):
+    if lease_seconds is None:
+        if os.environ.get("NGINX_QA_REQUIRE_QUEUE_ACK") == "1":
+            raise HTTPException(428,detail="Reliable delivery required: supply lease_seconds")
+        return
+    if type(lease_seconds) is not int or not 1 <= lease_seconds <= 3600:
+        raise HTTPException(422, detail="lease_seconds must be between 1 and 3600")
+    if store is None:
+        raise HTTPException(503, detail="Reliable delivery requires authoritative runtime SQLite v3")
+
+
+def delivery_http_response(result):
+    if "delivery" in result:
+        return JSONResponse(content=result, headers={"Cache-Control":"private, no-store"})
+    return result
+
+
+@app.post("/api/v1/queue-deliveries/{action}")
+async def settle_queue_delivery(action: str, request: Request):
+    from nginx_qa.runtime_sqlite import DeliveryConflict
+    if action not in ("ack","nack","renew"):
+        raise HTTPException(404,detail="Unknown delivery action")
+    # Receipts are bearer capabilities; never place them in URL parameters or logs.
+    body=bytearray()
+    async for chunk in request.stream():
+        if len(body)+len(chunk)>4096:
+            raise HTTPException(413,detail="Delivery request too large")
+        body.extend(chunk)
+    try:
+        payload=json.loads(body)
+        if not isinstance(payload,dict):
+            raise ValueError
+        item_id,receipt=payload.get("id"),payload["receipt"]
+        # A receipt uniquely names its row, including unusual migrated IDs.
+        # Clients normally send the task ID for an additional binding check.
+        if (item_id is not None and (not isinstance(item_id,str) or not 1<=len(item_id)<=2048)) or not isinstance(receipt,str):
+            raise ValueError
+        allowed={"id","receipt"}
+        if action=="renew":
+            allowed.add("lease_seconds")
+            seconds=payload.get("lease_seconds",60)
+        elif action=="nack":
+            allowed.add("delay_seconds")
+            seconds=payload.get("delay_seconds",0)
+        else:
+            seconds=0
+        if set(payload)-allowed:
+            raise ValueError
+        if type(seconds) is not int or not (1 if action=="renew" else 0)<=seconds<=3600:
+            raise ValueError
+    except (KeyError,TypeError,ValueError,UnicodeError):
+        raise HTTPException(422,detail="Invalid delivery request") from None
+    store=await asyncio.to_thread(_runtime_sqlite)
+    if store is None:
+        raise HTTPException(503,detail="Reliable delivery requires authoritative runtime SQLite v3")
+    try:
+        result=await durable_runtime_call(store.settle_delivery,item_id,receipt,action,seconds=seconds)
+    except DeliveryConflict:
+        raise HTTPException(409,detail="Invalid, expired or closed delivery receipt") from None
+    return JSONResponse(content=result,headers={"Cache-Control":"private, no-store"})
+
+
 async def dequeue(
     queue_name: str,
     port: int | None = None,
     git_context: dict[str, Any] | None = None,
+    lease_seconds: int | None = None,
 ) -> dict[str, Any]:
     queue_meta = queue_definition(queue_name)
     target_context_key = (
@@ -27275,18 +27399,22 @@ async def dequeue(
         else ""
     )
     store=await asyncio.to_thread(_runtime_sqlite)
+    validate_delivery_mode(store, lease_seconds)
     if store is not None:
         history_context=git_context if git_context is not None else await git_context_for_port(port)
         filters={"context_key":target_context_key} if target_context_key else {}
         def event_factory(queue,item):
             return runtime_event(queue_meta["get_event"],queue,queue_item_message(item),
                                  {"queue_item_id":queue_item_id(item),**queue_item_metadata(item)},history_context)
-        result=await durable_runtime_call(store.take_event,(queue_name,),filters,event_factory)
+        result=await durable_runtime_call(store.take_event,(queue_name,),filters,event_factory,lease_seconds=lease_seconds)
         if result is None:
-            raise HTTPException(404,detail="Queue has no message for this phone Git context" if target_context_key else "Queue is empty")
-        _,item,record,_=result
-        await notify_runtime_history(record,port)
-        return {"message":queue_item_message(item),"id":queue_item_id(item)}
+            raise HTTPException(404,detail="Queue has no message for this phone Git context" if target_context_key else "Queue is empty",
+                                headers={"Cache-Control":"no-store"} if lease_seconds is not None else None)
+        _,item,record,_,*deliveries=result
+        delivery=deliveries[0] if deliveries else None
+        if delivery is None or delivery["attempt"] == 1:
+            await notify_runtime_history(record,port)
+        return {"message":queue_item_message(item),"id":queue_item_id(item),**({"delivery":delivery} if delivery else {})}
     delivered_item: Any | None = None
     async with locks[queue_name]:
         original_queues = {queue_name: deque(queues[queue_name])}
@@ -27375,6 +27503,7 @@ async def _dequeue_phone_channel_unlocked(
     to_phone: str,
     port: int | None = None,
     git_context: dict[str, Any] | None = None,
+    lease_seconds: int | None = None,
 ) -> dict[str, Any]:
     if queue_name not in {"worker-all", "tester-all", "consultant-all"}:
         raise HTTPException(
@@ -27397,6 +27526,8 @@ async def _dequeue_phone_channel_unlocked(
         else ""
     )
     store=await asyncio.to_thread(_runtime_sqlite)
+    validate_delivery_mode(store, lease_seconds)
+    delivery=None
     if store is not None:
         history_context=git_context if git_context is not None else await git_context_for_port(port)
         filters={"conversation_phone":conversation_phone,"to_phone":to_phone}
@@ -27412,11 +27543,13 @@ async def _dequeue_phone_channel_unlocked(
                                  {"queue_item_id":queue_item_id(item),**queue_item_metadata(item)},history_context)
         def take(con):
             parallel_scope_raw_channel_guard(conversation_phone,to_phone)
-            return store.take_event((queue_name,),filters,event_factory,protect=protect)
+            return store.take_event((queue_name,),filters,event_factory,protect=protect,lease_seconds=lease_seconds,route="phone")
         result=await call_sqlite_dispatch_atomic(store,take)
         delivered_item=result[1] if result is not None else None
         if result is not None:
-            await notify_runtime_history(result[2],port)
+            delivery=result[4] if len(result)>4 else None
+            if delivery is None or delivery["attempt"] == 1:
+                await notify_runtime_history(result[2],port)
     else:
         await asyncio.to_thread(parallel_scope_raw_channel_guard,conversation_phone,to_phone)
         delivered_item: Any | None = None
@@ -27472,6 +27605,7 @@ async def _dequeue_phone_channel_unlocked(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="No message for this phone",
+            headers={"Cache-Control":"no-store"} if lease_seconds is not None else None,
         )
 
     item_id = queue_item_id(delivered_item)
@@ -27499,6 +27633,7 @@ async def _dequeue_phone_channel_unlocked(
         "parent_task_id": metadata.get("parent_task_id"),
         "parent_task_node_id": metadata.get("parent_task_node_id"),
         "metadata": deepcopy(metadata),
+        **({"delivery":delivery} if delivery else {}),
     }
 
 
@@ -27508,6 +27643,7 @@ async def dequeue_phone_channel(
     to_phone: str,
     port: int | None = None,
     git_context: dict[str, Any] | None = None,
+    lease_seconds: int | None = None,
 ) -> dict[str, Any]:
     async with runtime_submission_barrier():
         return await _dequeue_phone_channel_unlocked(
@@ -27516,6 +27652,7 @@ async def dequeue_phone_channel(
             to_phone,
             port,
             git_context,
+            lease_seconds,
         )
 
 
@@ -34883,7 +35020,7 @@ async def dequeue_sequential_runtime_task(
                     current=str(assignment.get("current_assignment_id") or "").strip()
                     if current:
                         extra="identity_kind='reviewer_bootstrap' OR assignment_id=?";params=(current,)
-                rows=store.queue_page_in(con,tuple(sorted(GROUP_QUEUE_NAMES)),filters,
+                rows=store.delivery_page_in(con,tuple(sorted(GROUP_QUEUE_NAMES)),filters,
                                         limit=1,order="sequential",extra=extra,extra_params=params)
                 if not rows:
                     return None
@@ -36861,6 +36998,11 @@ async def start_managed_pending_proposal(
     sprint_id: str,
 ) -> Any:
     correlation_id = f"request-{uuid4().hex}"
+    # Do not create a durable activation intent on a follower that cannot
+    # perform the managed import. The caller may retry on the owner.
+    if not managed_background_available():
+        return managed_start_error_response(ManagedImportError(
+            "MANAGED_BACKGROUND_FOLLOWER",503,correlation_id,phase="VALIDATE"))
     try:
         async with pending_sprints_lock:
             claimed = await asyncio.to_thread(
@@ -37311,7 +37453,7 @@ def managed_continuity_runtime_for_requests() -> ManagedContinuityRuntime | None
     """Return the configured singleton without affecting legacy-only installs."""
 
     global managed_continuity_runtime
-    if not os.environ.get("NGINX_QA_MANAGED_ROOT"):
+    if not os.environ.get("NGINX_QA_MANAGED_ROOT") or not managed_background_available():
         return None
     runtime_config = load_managed_runtime_config()
     with managed_process_supervisor_lock:
@@ -37422,7 +37564,8 @@ def managed_git_credential_resolver(reference: str) -> dict[str, str]:
 
 
 def managed_start_error_response(error: ManagedImportError) -> JSONResponse:
-    return JSONResponse(status_code=error.http_status, content=error.envelope)
+    return JSONResponse(status_code=error.http_status, content=error.envelope,
+                        headers={"Retry-After":"1"} if error.http_status==503 else None)
 
 
 def managed_continuity_error_response(
@@ -37438,6 +37581,8 @@ async def execute_managed_project_sprint_start(
 ) -> Any:
     """Run the canonical managed start operation after transport parsing."""
 
+    if not managed_background_available():
+        raise ManagedImportError("MANAGED_BACKGROUND_FOLLOWER", 503, correlation_id, phase="VALIDATE")
     try:
         config = await read_git_config()
     except Exception:
@@ -38077,6 +38222,8 @@ async def repair_managed_sprint(
     request: Request,
 ) -> JSONResponse:
     correlation_id = f"repair-request-{uuid4().hex}"
+    if not managed_background_available():
+        return JSONResponse(status_code=503,content={"error":"MANAGED_BACKGROUND_FOLLOWER"},headers={"Retry-After":"1"})
     try:
         runtime = managed_continuity_runtime_for_requests()
         if runtime is None:
@@ -38599,7 +38746,14 @@ async def identify_project_agent(
                 )
                 if not managed_project_id:
                     raise RuntimeError("managed project identity is corrupt")
-            continuity = managed_continuity_runtime_for_requests()
+            if not managed_background_available():
+                from nginx_qa.managed_import import ManagedImportStore
+                path=Path(load_managed_runtime_config()["lease_root"])/"managed-import.sqlite3"
+                if await asyncio.to_thread(ManagedImportStore(path).has_project_for_routing,managed_project_id):
+                    return JSONResponse(status_code=503,content={"error":"MANAGED_BACKGROUND_FOLLOWER"},headers={"Retry-After":"1"})
+                continuity=None
+            else:
+                continuity = managed_continuity_runtime_for_requests()
             if continuity is not None:
                 managed_result = await asyncio.to_thread(
                     continuity.submit_if_managed,
@@ -39261,13 +39415,16 @@ async def get_group_agent_task(
     group_id: str,
     agent_id: str,
     request: Request,
-) -> dict[str, Any]:
-    return await dequeue_group_agent_task(
+    lease_seconds: int | None = None,
+) -> Any:
+    result = await dequeue_group_agent_task(
         normalized_group_id(group_id),
         str(agent_id or "").strip(),
         request_port(request),
         supplied_role_token=request.headers.get(ROLE_TOKEN_HEADER, ""),
+        lease_seconds=lease_seconds,
     )
+    return delivery_http_response(result)
 
 
 @app.get("/api/v1/projects/{project_id}/cycles")
@@ -40439,15 +40596,18 @@ async def get_worker_all(
     conversation_phone: str,
     request: Request,
     to_phone: str,
-) -> dict[str, Any]:
+    lease_seconds: int | None = None,
+) -> Any:
     git_context = await git_context_for_phone_if_mapped(conversation_phone)
-    return await dequeue_phone_channel(
+    result = await dequeue_phone_channel(
         "worker-all",
         conversation_phone,
         to_phone,
         request_port(request),
         git_context,
+        lease_seconds,
     )
+    return delivery_http_response(result)
 
 
 @app.post("/tester/all/{conversation_phone}", status_code=status.HTTP_201_CREATED)
@@ -40474,15 +40634,18 @@ async def get_tester_all(
     conversation_phone: str,
     request: Request,
     to_phone: str,
-) -> dict[str, Any]:
+    lease_seconds: int | None = None,
+) -> Any:
     git_context = await git_context_for_phone_if_mapped(conversation_phone)
-    return await dequeue_phone_channel(
+    result = await dequeue_phone_channel(
         "tester-all",
         conversation_phone,
         to_phone,
         request_port(request),
         git_context,
+        lease_seconds,
     )
+    return delivery_http_response(result)
 
 
 @app.post("/consultant/all/{conversation_phone}", status_code=status.HTTP_201_CREATED)
@@ -40509,15 +40672,18 @@ async def get_consultant_all(
     conversation_phone: str,
     request: Request,
     to_phone: str,
-) -> dict[str, Any]:
+    lease_seconds: int | None = None,
+) -> Any:
     git_context = await git_context_for_phone_if_mapped(conversation_phone)
-    return await dequeue_phone_channel(
+    result = await dequeue_phone_channel(
         "consultant-all",
         conversation_phone,
         to_phone,
         request_port(request),
         git_context,
+        lease_seconds,
     )
+    return delivery_http_response(result)
 
 
 @app.post("/work/{phone}", status_code=status.HTTP_201_CREATED)
@@ -40534,9 +40700,9 @@ async def post_work_for_phone(phone: str, request: Request) -> dict[str, Any]:
 
 
 @app.get("/work/{phone}")
-async def get_work_for_phone(phone: str, request: Request) -> dict[str, Any]:
+async def get_work_for_phone(phone: str, request: Request, lease_seconds: int | None = None) -> Any:
     git_context = await git_context_for_phone(phone)
-    return await dequeue("work", request_port(request), git_context)
+    return delivery_http_response(await dequeue("work", request_port(request), git_context, lease_seconds))
 
 
 @app.post("/test/{phone}", status_code=status.HTTP_201_CREATED)
@@ -40553,9 +40719,9 @@ async def post_test_for_phone(phone: str, request: Request) -> dict[str, Any]:
 
 
 @app.get("/test/{phone}")
-async def get_test_for_phone(phone: str, request: Request) -> dict[str, Any]:
+async def get_test_for_phone(phone: str, request: Request, lease_seconds: int | None = None) -> Any:
     git_context = await git_context_for_phone(phone)
-    return await dequeue("test", request_port(request), git_context)
+    return delivery_http_response(await dequeue("test", request_port(request), git_context, lease_seconds))
 
 
 @app.post("/work-design/{phone}", status_code=status.HTTP_201_CREATED)
@@ -40572,9 +40738,9 @@ async def post_work_design_for_phone(phone: str, request: Request) -> dict[str, 
 
 
 @app.get("/work-design/{phone}")
-async def get_work_design_for_phone(phone: str, request: Request) -> dict[str, Any]:
+async def get_work_design_for_phone(phone: str, request: Request, lease_seconds: int | None = None) -> Any:
     git_context = await git_context_for_phone(phone)
-    return await dequeue("work-design", request_port(request), git_context)
+    return delivery_http_response(await dequeue("work-design", request_port(request), git_context, lease_seconds))
 
 
 @app.post("/test-design/{phone}", status_code=status.HTTP_201_CREATED)
@@ -40591,9 +40757,9 @@ async def post_test_design_for_phone(phone: str, request: Request) -> dict[str, 
 
 
 @app.get("/test-design/{phone}")
-async def get_test_design_for_phone(phone: str, request: Request) -> dict[str, Any]:
+async def get_test_design_for_phone(phone: str, request: Request, lease_seconds: int | None = None) -> Any:
     git_context = await git_context_for_phone(phone)
-    return await dequeue("test-design", request_port(request), git_context)
+    return delivery_http_response(await dequeue("test-design", request_port(request), git_context, lease_seconds))
 
 
 def legacy_queue_route_error(route: str) -> None:

@@ -9,6 +9,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import json
+import secrets
 from pathlib import Path
 
 from .transactional_registry import _identity, _json
@@ -40,6 +41,10 @@ def _decoded(body, digest):
     if hashlib.sha256(body.encode("utf-8")).hexdigest() != digest:
         raise RuntimeError("runtime SQLite record digest mismatch")
     return json.loads(body)
+
+
+class DeliveryConflict(RuntimeError):
+    """The receipt is unknown, expired, cancelled, or already closed differently."""
 
 
 class RuntimeStore:
@@ -76,8 +81,8 @@ class RuntimeStore:
     def check_authority(self, history_path, queue_paths, scheduled_path):
         with self.registry.transaction() as con:
             values = dict(con.execute("SELECT key,value FROM authority WHERE key LIKE 'runtime_%'"))
-        if values.get("runtime_ready") != "2":
-            raise RuntimeError("paged runtime SQLite migration required; stop writers and upgrade offline")
+        if values.get("runtime_ready") != "3":
+            raise RuntimeError("runtime SQLite delivery migration required; stop writers and upgrade offline")
         if json.loads(values["runtime_sources"]) != runtime_sources(history_path, queue_paths, scheduled_path):
             raise RuntimeError("legacy runtime sources changed after migration")
 
@@ -106,7 +111,7 @@ class RuntimeStore:
 
     def write_queues(self, queues):
         with self.registry.transaction(write=True) as con:
-            if con.execute("SELECT value FROM authority WHERE key='runtime_ready'").fetchone() == ("2",):
+            if con.execute("SELECT value FROM authority WHERE key='runtime_ready'").fetchone() in (("2",), ("3",)):
                 raise RuntimeError("bulk runtime replacement forbidden on paged runtime")
             self.write_queues_in(con, queues)
 
@@ -131,7 +136,7 @@ class RuntimeStore:
 
     def write_scheduled(self, tasks):
         with self.registry.transaction(write=True) as con:
-            if con.execute("SELECT value FROM authority WHERE key='runtime_ready'").fetchone() == ("2",):
+            if con.execute("SELECT value FROM authority WHERE key='runtime_ready'").fetchone() in (("2",), ("3",)):
                 raise RuntimeError("bulk runtime replacement forbidden on paged runtime")
             self.write_scheduled_in(con, tasks)
 
@@ -228,6 +233,140 @@ class RuntimeStore:
         con.execute("UPDATE authority SET value='2' WHERE key='runtime_ready'")
 
     @staticmethod
+    def upgrade_delivery_in(con):
+        if con.execute("SELECT value FROM authority WHERE key='runtime_ready'").fetchone() != ("2",):
+            raise RuntimeError("delivery upgrade requires runtime schema version 2")
+        for column, definition in (
+            ("ack_required", "INTEGER NOT NULL DEFAULT 0"),
+            ("lease_route", "TEXT NOT NULL DEFAULT ''"),
+            ("delivery_attempt", "INTEGER NOT NULL DEFAULT 0"),
+            ("receipt_hash", "TEXT"),
+            ("lease_until_us", "INTEGER"),
+            ("available_after_us", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            con.execute(f"ALTER TABLE runtime_queue_items ADD COLUMN {column} {definition}")
+        con.execute("""CREATE TABLE runtime_delivery_receipts(
+            receipt_hash TEXT PRIMARY KEY, queue TEXT NOT NULL, position INTEGER NOT NULL,
+            item_id TEXT NOT NULL, attempt INTEGER NOT NULL, route TEXT NOT NULL,
+            status TEXT NOT NULL CHECK(status IN ('leased','acked','nacked','expired','cancelled')),
+            created_us INTEGER NOT NULL, expires_us INTEGER NOT NULL, closed_us INTEGER)""")
+        con.execute("CREATE INDEX runtime_delivery_item ON runtime_delivery_receipts(queue,position,attempt)")
+        con.execute("CREATE UNIQUE INDEX runtime_queue_receipt ON runtime_queue_items(receipt_hash) WHERE receipt_hash IS NOT NULL")
+        con.execute("CREATE INDEX runtime_queue_reliable ON runtime_queue_items(queue,ack_required,lease_route,rank,position)")
+        con.execute("UPDATE authority SET value='3' WHERE key='runtime_ready'")
+
+    @staticmethod
+    def now_us():
+        return time_key(datetime.now(timezone.utc))
+
+    @staticmethod
+    def _lease_seconds(value, *, allow_zero=False):
+        if type(value) is not int or not (0 if allow_zero else 1) <= value <= 3600:
+            raise ValueError("delivery duration must be between %s and 3600 seconds" % (0 if allow_zero else 1))
+        return value
+
+    @staticmethod
+    def _receipt_hash(receipt):
+        if not isinstance(receipt, str) or not 32 <= len(receipt) <= 128 or not receipt.isascii() or not all(c.isalnum() or c in "-_" for c in receipt):
+            raise DeliveryConflict("invalid or stale delivery receipt")
+        return hashlib.sha256(receipt.encode("utf-8")).hexdigest()
+
+    @classmethod
+    def delivery_page_in(cls, con, queues, filters=None, *, lease_seconds=None,
+                         route="queue", extra="", extra_params=(), **kwargs):
+        # Legacy readers cannot remove any item previously claimed reliably.
+        # Expiration is evaluated in SQL, so no requeue daemon or RAM backlog.
+        if lease_seconds is None:
+            eligible, params = "ack_required=0", ()
+        else:
+            cls._lease_seconds(lease_seconds)
+            now = cls.now_us()
+            eligible = ("ack_required=0 OR (lease_route=? AND available_after_us<=? "
+                        "AND (receipt_hash IS NULL OR lease_until_us<=?))")
+            params = (route, now, now)
+        if extra:
+            eligible = "(" + extra + ") AND (" + eligible + ")"
+            params = (*extra_params, *params)
+        return cls.queue_page_in(con, queues, filters, extra=eligible, extra_params=params, **kwargs)
+
+    @classmethod
+    def claim_delivery_in(cls, con, queue, pos, item, lease_seconds, route):
+        cls._lease_seconds(lease_seconds)
+        now = cls.now_us()
+        old, attempt, deadline, required, old_route, available = con.execute(
+            """SELECT receipt_hash,delivery_attempt,lease_until_us,ack_required,lease_route,available_after_us
+               FROM runtime_queue_items WHERE queue=? AND position=?""", (queue,pos)).fetchone()
+        if required and (old_route != route or available > now or (old and deadline > now)):
+            raise DeliveryConflict("task already leased")
+        if old:
+            con.execute("""UPDATE runtime_delivery_receipts SET status='expired',closed_us=?
+                WHERE receipt_hash=? AND status='leased'""", (now,old))
+        receipt = secrets.token_urlsafe(32)
+        digest = cls._receipt_hash(receipt)
+        attempt += 1
+        expires = now + lease_seconds * 1000000
+        con.execute("""INSERT INTO runtime_delivery_receipts
+            VALUES(?,?,?,?,?,?,'leased',?,?,NULL)""", (digest,queue,pos,item["id"],attempt,route,now,expires))
+        con.execute("""UPDATE runtime_queue_items SET ack_required=1,lease_route=?,delivery_attempt=?,
+            receipt_hash=?,lease_until_us=?,available_after_us=0 WHERE queue=? AND position=?""",
+            (route,attempt,digest,expires,queue,pos))
+        return {"receipt":receipt,"attempt":attempt,
+                "expires_at":datetime.fromtimestamp(expires / 1000000, timezone.utc).isoformat(),
+                "lease_seconds":lease_seconds}
+
+    @classmethod
+    def deliver_selected_in(cls, con, queue, pos, item, event, lease_seconds=None, route="queue"):
+        delivery = None
+        if lease_seconds is None:
+            cls.delete_selected_in(con,queue,pos)
+        else:
+            delivery = cls.claim_delivery_in(con,queue,pos,item,lease_seconds,route)
+            record, indexes, trigger = event
+            record.setdefault("metadata", {})["delivery_attempt"] = delivery["attempt"]
+            record["metadata"]["delivery_ack_required"] = True
+            # The existing delivery-side PASS semantics are preserved, once.
+            event = record, indexes, trigger and delivery["attempt"] == 1
+        cls.live_history_in(con,*event)
+        return delivery
+
+    def settle_delivery(self, item_id, receipt, action, *, seconds=0):
+        if action not in ("ack","nack","renew"):
+            raise ValueError("unknown delivery action")
+        if action != "ack":
+            self._lease_seconds(seconds,allow_zero=action=="nack")
+        digest = self._receipt_hash(receipt)
+        with self.registry.transaction(write=True) as con:
+            now = self.now_us()
+            row = con.execute("""SELECT queue,position,item_id,attempt,status,expires_us
+                FROM runtime_delivery_receipts WHERE receipt_hash=?""",(digest,)).fetchone()
+            if not row or (item_id is not None and row[2] != item_id):
+                raise DeliveryConflict("invalid or stale delivery receipt")
+            queue,pos,stored_id,attempt,status,expires = row
+            result = {"id":stored_id,"queue":queue,"attempt":attempt}
+            terminal = {"ack":"acked","nack":"nacked"}.get(action)
+            if terminal and status == terminal:
+                return {**result,"status":terminal}
+            if status != "leased" or expires <= now:
+                raise DeliveryConflict("delivery receipt expired or already closed")
+            current = con.execute("SELECT receipt_hash FROM runtime_queue_items WHERE queue=? AND position=?",
+                                  (queue,pos)).fetchone()
+            if current != (digest,):
+                raise DeliveryConflict("invalid or stale delivery receipt")
+            if action == "renew":
+                expires = max(expires, now + seconds * 1000000)
+                con.execute("UPDATE runtime_delivery_receipts SET expires_us=? WHERE receipt_hash=?",(expires,digest))
+                con.execute("UPDATE runtime_queue_items SET lease_until_us=? WHERE queue=? AND position=?",(expires,queue,pos))
+                return {**result,"status":"leased","expires_at":datetime.fromtimestamp(expires/1000000,timezone.utc).isoformat()}
+            con.execute("UPDATE runtime_delivery_receipts SET status=?,closed_us=? WHERE receipt_hash=?",
+                        (terminal,now,digest))
+            if action == "ack":
+                self.delete_selected_in(con,queue,pos)
+            else:
+                con.execute("""UPDATE runtime_queue_items SET receipt_hash=NULL,lease_until_us=NULL,
+                    available_after_us=? WHERE queue=? AND position=?""", (now + seconds*1000000,queue,pos))
+            return {**result,"status":terminal}
+
+    @staticmethod
     def reconcile_in(con):
         con.execute("DELETE FROM runtime_scheduled_tasks WHERE task_id IN (SELECT task_id FROM runtime_release_receipts)")
 
@@ -308,6 +447,9 @@ class RuntimeStore:
 
     @classmethod
     def delete_selected_in(cls,con,queue,pos):
+        con.execute("""UPDATE runtime_delivery_receipts SET status='cancelled',closed_us=?
+            WHERE receipt_hash=(SELECT receipt_hash FROM runtime_queue_items WHERE queue=? AND position=?)
+            AND status='leased'""",(cls.now_us(),queue,pos))
         if con.execute("DELETE FROM runtime_queue_items WHERE queue=? AND position=?",(queue,pos)).rowcount!=1:
             raise RuntimeError("selected queue item no longer exists")
         con.execute("UPDATE runtime_queue_counters SET item_count=item_count-1 WHERE queue=?",(queue,))
@@ -338,20 +480,20 @@ class RuntimeStore:
             self.live_history_in(con,*event)
             return self.queue_count_in(con,(queue,))
 
-    def take_event(self,queues,filters,event_factory,*,protect=None,order="fifo",extra="",extra_params=()):
+    def take_event(self,queues,filters,event_factory,*,protect=None,order="fifo",extra="",extra_params=(),lease_seconds=None,route="queue"):
         with self.registry.transaction(write=True) as con:
             if protect is not None:
                 guarded=self.queue_page_in(con,queues,{**filters,"scope_controlled":1},limit=1,extra=extra,extra_params=extra_params)
                 if guarded:
                     protect(guarded[0][2])
-            rows=self.queue_page_in(con,queues,filters,limit=1,order=order,extra=extra,extra_params=extra_params)
+            rows=self.delivery_page_in(con,queues,filters,limit=1,order=order,extra=extra,extra_params=extra_params,lease_seconds=lease_seconds,route=route)
             if not rows:
                 return None
             queue,pos,item=rows[0]
             event=event_factory(queue,item)
-            self.delete_selected_in(con,queue,pos)
-            self.live_history_in(con,*event)
-            return queue,item,event[0],self.queue_count_in(con,(queue,))
+            delivery=self.deliver_selected_in(con,queue,pos,item,event,lease_seconds,route)
+            result=(queue,item,event[0],self.queue_count_in(con,(queue,)))
+            return (*result,delivery) if delivery is not None else result
 
     def remove_matching(self,queues,filters,callback,*,extra="",extra_params=()):
         results=[]

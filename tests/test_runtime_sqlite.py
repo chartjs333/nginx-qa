@@ -538,7 +538,7 @@ class MigrationTests(unittest.TestCase):
             write_json(root/"port_git_map.json",{"projects":{}})
             queue_path=root/"runtime_state"/"queues"/"work.json"
             write_json(queue_path,{"schema_version":1,"queue":"work","items":[queue_item("stale")]})
-            with patch.object(RuntimeStore,"upgrade_paged_in",return_value=None),patch.object(RuntimeStore,"check_authority",return_value=None):
+            with patch.object(RuntimeStore,"upgrade_paged_in",return_value=None),patch.object(RuntimeStore,"upgrade_delivery_in",return_value=None),patch.object(RuntimeStore,"check_authority",return_value=None):
                 migrate(root,db,activate=True)
             registry=RegistryStore(db)
             runtime=RuntimeStore(registry)
@@ -550,10 +550,10 @@ class MigrationTests(unittest.TestCase):
             self.assertIn("current-task",runtime.read_scheduled())
             self.assertIn("stale",queue_path.read_text())
             with registry.transaction() as con:
-                self.assertEqual(con.execute("SELECT value FROM authority WHERE key='runtime_ready'").fetchone(),("2",))
+                self.assertEqual(con.execute("SELECT value FROM authority WHERE key='runtime_ready'").fetchone(),("3",))
             with self.assertRaisesRegex(RuntimeError,"bulk runtime replacement"):
                 runtime.write_queues({"work":[]})
-            with self.assertRaisesRegex(RuntimeError,"version 1"):
+            with self.assertRaisesRegex(RuntimeError,"schema version"):
                 migrate(root,db,upgrade_paged=True)
 
     def test_upgrade_existing_authority_does_not_reimport_stale_registry(self):

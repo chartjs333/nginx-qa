@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 from copy import deepcopy
+from pathlib import Path
+from .process_coordinator import ProcessLeaderLock
 
 from . import scope_workflow as flow
 from . import scope_runtime_adapters as adapters
@@ -72,6 +74,8 @@ class DecisionNotificationService:
         self._stop = asyncio.Event()
         self._tick_lock = asyncio.Lock()
         self.last_error_code = None
+        self._scan_leader = (ProcessLeaderLock(Path(config.database_path).resolve().with_suffix(
+            Path(config.database_path).suffix + ".scan.lock")) if config.enabled else None)
 
     async def start(self, *, background=True):
         if not self.config.enabled or not self.config.pending_decisions:
@@ -103,7 +107,24 @@ class DecisionNotificationService:
         if not self.worker or not self.config.pending_decisions:
             return None
         async with self._tick_lock:
-            await self.reconcile_once()
+            try:
+                if self._scan_leader.try_acquire():
+                    try:
+                        # Hold the kernel lock until the scan has actually stopped.
+                        task = asyncio.create_task(self.reconcile_once())
+                        cancelled = False
+                        while not task.done():
+                            try:
+                                await asyncio.shield(task)
+                            except asyncio.CancelledError:
+                                cancelled = True
+                        task.result()
+                        if cancelled:
+                            raise asyncio.CancelledError()
+                    finally:
+                        self._scan_leader.release()
+            except Exception:
+                self.last_error_code = "NOTIFICATION_RECONCILIATION_FAILED"
             try:
                 return await asyncio.to_thread(self.worker.run_once, self._current)
             except Exception:

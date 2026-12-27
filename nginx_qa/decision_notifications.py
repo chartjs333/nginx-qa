@@ -284,6 +284,8 @@ class NotificationStore:
                     snapshot_json TEXT NOT NULL, status TEXT NOT NULL, created_at REAL NOT NULL,
                     expires_at REAL NOT NULL, updated_at REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
                     error_code TEXT, lease_id TEXT, lease_until REAL, delivered_at REAL);
+                CREATE INDEX IF NOT EXISTS notification_ready ON notifications(status,created_at,notification_id);
+                CREATE INDEX IF NOT EXISTS notification_expiry ON notifications(status,lease_until,notification_id);
                 CREATE TABLE IF NOT EXISTS notification_events (
                     sequence INTEGER PRIMARY KEY AUTOINCREMENT, notification_id TEXT NOT NULL,
                     kind TEXT NOT NULL, timestamp REAL NOT NULL, error_code TEXT);
@@ -379,7 +381,7 @@ class NotificationStore:
         now = time.time() if now is None else now
         with self._connection(write=True) as connection:
             # Recover a crashed delivery process; never change semantic state.
-            for row in connection.execute("SELECT * FROM notifications WHERE status='sending' AND lease_until<=?", (now,)).fetchall():
+            for row in connection.execute("SELECT notification_id,attempts FROM notifications WHERE status='sending' AND lease_until<=? ORDER BY lease_until,notification_id LIMIT 64", (now,)).fetchall():
                 exhausted = row["attempts"] >= self.max_attempts
                 status = "failed" if exhausted else "pending"
                 connection.execute("UPDATE notifications SET status=?,lease_id=NULL,lease_until=NULL,updated_at=?,error_code='LEASE_EXPIRED' WHERE notification_id=?", (status, now, row["notification_id"]))

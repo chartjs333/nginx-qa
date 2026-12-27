@@ -637,6 +637,43 @@ class GroupsApiTests(unittest.IsolatedAsyncioTestCase):
             await self.test_group_task_is_idempotent_and_delivered_only_to_entrypoint()
             self.assertTrue(all(not q for q in main.queues.values()))
 
+    async def test_reliable_sqlite_group_claim_retries_same_task_and_acks(self):
+        import httpx
+        from tools.migrate_registry_sqlite import migrate
+        from nginx_qa.transactional_registry import REGISTRY_ENV
+        from nginx_qa.runtime_sqlite import RuntimeStore
+        root=main.git_config_path.parent
+        db=root/"registry.sqlite"
+        migrate(root,db,activate=True)
+        with patch.dict(os.environ,{REGISTRY_ENV:str(db)}), \
+             patch.object(main,"sprint_history_path",root/"project_sprints.json"), \
+             patch.object(main,"pending_sprints_path",root/"pending_project_sprints.json"):
+            _,_,group=await self.create_group()
+            entrypoint=next(agent for agent in group["agents"] if agent["is_entrypoint"])
+            route=f"/api/v1/groups/{group['group_id']}/agents/{entrypoint['agent_id']}/tasks"
+            submit=f"/api/v1/groups/{group['group_id']}/tasks"
+            payload={"message":"Reliable group task","task_template":{"id":"task-specification-v1",
+                     "agents":["system_analyst","backend_developer","qa_engineer"]},"request_id":"lease-group"}
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app),base_url="http://test") as client:
+                created=await client.post(submit,json=payload)
+                self.assertIn(created.status_code,(200,201),created.text)
+                with patch.object(RuntimeStore,"now_us",return_value=1_000_000) as clock:
+                    first=await client.get(route+"?lease_seconds=1")
+                    self.assertEqual(first.status_code,200,first.text)
+                    a=first.json()
+                    self.assertEqual((await client.get(route)).status_code,404)
+                    retry=await client.post(submit,json=payload)
+                    self.assertEqual(retry.json()["task_id"],created.json()["task_id"])
+                    clock.return_value=2_000_000
+                    second=await client.get(route+"?lease_seconds=1")
+                    self.assertEqual(second.status_code,200,second.text)
+                    b=second.json()
+                    self.assertEqual(a["id"],b["id"])
+                    self.assertEqual(b["delivery"]["attempt"],2)
+                    self.assertEqual((await client.post("/api/v1/queue-deliveries/ack",json={"id":a["id"],"receipt":a["delivery"]["receipt"]})).status_code,409)
+                    self.assertEqual((await client.post("/api/v1/queue-deliveries/ack",json={"id":b["id"],"receipt":b["delivery"]["receipt"]})).status_code,200)
+                    self.assertEqual((await client.get(route+"?lease_seconds=1")).status_code,404)
+
     async def test_paged_sqlite_cycle_completion_removes_tasks(self):
         from tools.migrate_registry_sqlite import migrate
         from nginx_qa.transactional_registry import REGISTRY_ENV

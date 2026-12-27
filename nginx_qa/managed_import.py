@@ -1864,6 +1864,22 @@ class ManagedImportStore:
                 )
             return tuple(result)
 
+    def has_project_for_routing(self, project_id: str) -> bool:
+        """Read only the project key; followers must not initialize or hydrate managed state.
+
+        On an unreadable or not-yet-initialized database, fail closed and retry
+        the managed owner rather than running a potentially managed legacy mutation.
+        """
+        if not self.database_path.is_file():
+            return True
+        try:
+            with closing(sqlite3.connect(self.database_path.as_uri()+"?mode=ro",
+                                         uri=True, timeout=self.timeout)) as con:
+                return con.execute("SELECT 1 FROM managed_projects WHERE project_id=?",
+                                   (project_id,)).fetchone() is not None
+        except sqlite3.Error:
+            return True
+
     def active_runtime_state(self, project_id: str) -> dict[str, Any] | None:
         """Return the validated currently indexed runtime, if one exists."""
 
