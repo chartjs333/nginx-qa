@@ -248,6 +248,21 @@ class NativeStateTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b"inside trusted jobs mount", result.stderr)
 
+    def test_managed_work_volume_bound_to_executor_identity(self):
+        self.env.update(NGINX_QA_SUPERVISOR_SLOT="slot-a", NGINX_QA_SUPERVISOR_MANAGED_ONLY="1")
+        self.assertEqual(self.boot()["phase"], "idle")
+        marker = self.work / ".executor-id"
+        self.assertEqual(marker.read_text(), (self.state / "executor-id").read_text())
+        self.process.terminate()
+        self.process.wait(5)
+        # A fresh state volume paired with an old work volume must never
+        # reset its UID allocator and expose another project's checkpoint.
+        (self.state / "executor-id").unlink()
+        result = subprocess.run([str(self.binary), "--test-stdio"], env=self.env,
+                                capture_output=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"state/work volume identity mismatch", result.stderr)
+
     def test_singleton_and_unknown_job(self):
         self.boot()
         result = subprocess.run([str(self.binary)], env=self.env, capture_output=True, timeout=5)

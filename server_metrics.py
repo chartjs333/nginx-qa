@@ -92,7 +92,7 @@ def collect():
         emit("supervisor_up", 0)
     try:
         from nginx_qa.native_managed_pool import NativeManagedProcessAdapter
-        pool = NativeManagedProcessAdapter().pool_status()
+        pool = NativeManagedProcessAdapter(timeout=2).pool_status()
         emit("pool_up", 1)
         for slot in pool["slots"]:
             if not re.fullmatch(r"[A-Za-z0-9_-]{1,96}", slot["slot"]):

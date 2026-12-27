@@ -23,7 +23,9 @@ operator to configure a smaller slot. Only one assignment tree per slot runs
 at a time. These are static resource classes, not dynamically resized cgroups.
 
 Each slot has an independent cgroup, PID and network namespace, control
-socket, durable state volume and workspace volume. The native pool persists
+socket, durable state volume and workspace volume. A root-owned work-volume marker is bound to the executor-state identity;
+an old work volume with a missing/replaced state volume, or a rolled-back UID
+counter, fails closed instead of reusing a prior project's UID. The native pool persists
 a placement before dispatch; an unconfirmed command is retried **only
 against the original executor identity and previous generation**. A failed
 executor is not silently replaced by another slot while the old tree's

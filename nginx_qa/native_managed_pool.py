@@ -80,14 +80,15 @@ class NativeManagedProcessAdapter:
     a native attempt has its own workspace and namespace-local port/PID.
     """
 
-    def __init__(self, socket_path=SOCKET):
+    def __init__(self, socket_path=SOCKET, *, timeout=12):
         self.socket_path = Path(socket_path)
+        self.timeout = timeout
 
     def _request(self, command):
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
                 # Placement may inspect both slots and a bounded number of IPC calls.
-                sock.settimeout(12)
+                sock.settimeout(self.timeout)
                 sock.connect(str(self.socket_path))
                 sock.sendall((command + "\n").encode("ascii"))
                 with sock.makefile("rb") as file:

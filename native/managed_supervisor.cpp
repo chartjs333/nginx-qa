@@ -257,6 +257,44 @@ struct Service {
         require(incarnation.size()==32 && incarnation.find_first_not_of("0123456789abcdef")==std::string::npos,
                 "invalid executor identity");
     }
+    void bind_work_volume() {
+        if (!managed_only) return;
+        const auto marker=work_dir/".executor-id";
+        const auto temporary=work_dir/".executor-id.tmp";
+        if (!fs::exists(marker)) {
+            // An existing workspace may belong to a state volume that was
+            // deleted/restored. Never reset the monotonic UID allocator into it.
+            for (const auto& entry:fs::directory_iterator(work_dir))
+                require(entry.path()==temporary, "unbound nonempty executor work volume");
+            Fd fd(open(temporary.c_str(),O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC|O_NOFOLLOW,0600));
+            write_all(fd.fd,incarnation+"\n");
+            require(fsync(fd.fd)==0&&rename(temporary.c_str(),marker.c_str())==0,"work identity persistence failed");
+            Fd dir(open(work_dir.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC));
+            require(fsync(dir.fd)==0,"work identity directory fsync failed");
+        }
+        struct stat st{};
+        require(lstat(marker.c_str(),&st)==0&&S_ISREG(st.st_mode)&&(st.st_mode&0777)==0600,
+                "invalid work volume identity");
+#ifndef SUPERVISOR_TEST
+        require(st.st_uid==0&&st.st_gid==0,"work volume marker owner mismatch");
+#endif
+        require(read_line(marker)==incarnation,"executor state/work volume identity mismatch");
+        // Streaming validation, bounded by the finite UID range. Detect an old
+        // state snapshot that would otherwise recycle a previous worker UID.
+        for(const auto& entry:fs::directory_iterator(work_dir)) {
+            const auto path=entry.path();
+            if(path==marker)continue;
+            require(identifier(path.filename().string())&&lstat(path.c_str(),&st)==0&&
+                S_ISDIR(st.st_mode)&&(st.st_mode&0777)==0700&&state.phase!="idle","orphan executor workspace");
+#ifndef SUPERVISOR_TEST
+            if(st.st_uid==0&&st.st_gid==0) {
+                require(path.filename()==state.generation&&state.managed()&&fs::is_empty(path),
+                        "orphan root-owned workspace");
+            } else require(st.st_uid>=11000&&st.st_uid<=static_cast<uid_t>(state.uid_counter)&&st.st_gid==st.st_uid,
+                           "workspace UID history exceeds executor state");
+#endif
+        }
+    }
     int attempt_budget(const State& s, const Job& job) const {
         return s.managed() ? int(std::min<long long>(s.policy().attempts, job.max_attempts)) : job.max_attempts;
     }
@@ -550,6 +588,7 @@ struct Service {
         require(managed_only == identifier(slot), "invalid slot configuration");
         require(!managed_only || state.phase == "idle" || state.managed(), "legacy state on pool executor");
         require(managed_only || !state.managed(), "managed state on compatibility executor");
+        bind_work_volume();
         recover();
 #ifdef SUPERVISOR_TEST
         if (stdio) {
