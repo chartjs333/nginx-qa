@@ -1,9 +1,10 @@
 # Variant C — transactional registry and execution checkpoints
 
-This phase builds on [the native read-index phase](NATIVE_REGISTRY_INDEX.md).
-It introduces an opt-in authoritative SQLite backend for the three legacy
-registry documents and a separately opt-in checkpoint layout for the existing
-managed runtime database. It is not a change of production configuration.
+This phase builds on [the native read-index phase](NATIVE_REGISTRY_INDEX.md)
+and the transactional checkpoint phase. The opt-in authoritative SQLite
+database now also stores legacy runtime queues, scheduled tasks and the
+conversation journal. Managed runtime checkpoints remain in their existing
+database. This is not a change of production configuration.
 
 ## Storage and invariants
 
@@ -11,7 +12,13 @@ managed runtime database. It is not a change of production configuration.
   (`project_sprints.json`) and pending registry (`pending_project_sprints.json`)
   become partitioned SQLite documents. The archive additionally has individual
   sprint rows. Their existing reader/writer entry points retain the same JSON
-  interface; selected project reads and the catalogue use the new authority.
+  interface. Normal application operations read a metadata projection and
+  explicitly select the project they need. Full-document readers remain only
+  for explicit compatibility/export operations and legacy-mode fallback.
+  Scoped writes update selected/new partitions, reject stale document versions
+  and refuse to modify an unselected project's metadata as if it were the
+  complete project. Archive downloads select a single sprint by ID; archive
+  summaries stream compact records without hydrating checkpoint ledgers.
 - Checkpoint bodies are canonical content-addressed objects. The active
   representation contains empty checkpoint anchors; ordered references and
   ledger manifests restore the exact logical JSON. Identical records shared
@@ -25,6 +32,9 @@ managed runtime database. It is not a change of production configuration.
   transaction does not publish a new state or checkpoint. Existing application
   locks continue to serialize legacy read-modify-write callers; separate
   legacy API calls that write multiple documents are not one transaction.
+  Receipt-only scope mutations can append a checkpoint against the ledger tip
+  without loading previous checkpoint bodies. Other selected-project mutations
+  needing complete history use the existing complete-project path.
 - Managed continuity writes its current sprint and corresponding new
   checkpoint in the same existing SQLite transaction. Existing inline
   checkpoints are transferred lazily on the first opted-in mutation.
@@ -32,9 +42,20 @@ managed runtime database. It is not a change of production configuration.
   history. Internal continuity reads and discarded mutation results request
   compact state; public readers default to the complete historical shape.
   The external ledger remains authoritative after removing the feature flag.
+- The seven runtime queues are persisted as individually hashed ordered rows;
+  mutations spanning queues commit together. Scheduled tasks are keyed by task
+  ID. A durable scheduled-release receipt is committed with the queue item,
+  so a task is not released again if the item was already consumed before the
+  scheduler/history cleanup. Existing application locks and in-memory queues
+  are retained: this is a single runtime owner, not a distributed queue.
+- The conversation JSONL becomes an ordered, indexed history table. Appends,
+  exact ID/request lookups, date/context/cycle queries and bounded agent tails
+  use SQLite. Existing protected-event deletion rules remain. Complete history
+  exports can still return large responses.
 - Legacy authority requires both the marker and exact database setting;
   modified legacy source identities, absent database or mismatched marker
-  fail closed. No process may write to the legacy registry files after cutover.
+  fail closed. No process may write to the legacy registry, queue, scheduled
+  task or conversation history files after cutover.
 
 SQLite is a native C storage engine accessed through Python's sqlite3; the
 previous C++ scanner is still available for the non-migrated read-index
@@ -44,7 +65,8 @@ database.
 ## Offline migration (copied data only)
 
 1. Stop **all** service processes and other writers. Create and verify separate
-   backups of the legacy JSON documents and the existing managed SQLite DB.
+   backups of the legacy JSON documents, the runtime state directory,
+   conversation_log.jsonl, and any existing registry/managed SQLite databases.
    Perform a rehearsal against an offline copy in its final filesystem
    location. Do not mix old and new binaries on the same authority.
 2. Run from the repository root (choose a new absolute SQLite path):
@@ -57,11 +79,27 @@ database.
    The root must contain `port_git_map.json`. Missing optional history/pending
    registries are initialized with the existing empty semantic documents.
    A new DB is required; the migration will not overwrite one. It strictly
-   parses JSON, checks source hashes and file identities before/after, imports
-   in a transaction, and compares the full logical round trip before creating
-   the authority marker. Original files remain untouched. Failure leaves an
+   parses the registry a project at a time, verifies each partition's
+   logical round trip, validates and imports the seven queue files and
+   scheduled tasks, and streams JSONL line by line. Malformed nonblank journal
+   lines abort the migration rather than silently losing records. Source
+   hashes and file identities are checked before/after the transaction.
+   The authority marker is created only after verification. Original files remain untouched. Failure leaves an
    unqualified or unactivated DB for diagnosis; never activate it manually.
    Without `--activate`, this is strictly a migration rehearsal with no marker.
+   If the transactional registry was already activated by the previous
+   phase, use the existing SQLite path and marker instead:
+
+   ```sh
+   python -m tools.migrate_registry_sqlite --root /offline/nginx-qa \
+     --database /offline/nginx-qa/registry.sqlite --confirm-offline --upgrade-runtime
+   ```
+
+   This upgrades the existing database in a transaction, builds metadata
+   from its current authoritative partitions and imports only the remaining
+   runtime sources. Do not use fresh migration or re-import the now-stale
+   legacy registry. Upgrade requires the stopped, backed-up existing deployment
+   at its original paths; do not pass `--activate` again.
 3. Only on the authorized service using those exact paths, set
    `NGINX_QA_REGISTRY_SQLITE=/offline/nginx-qa/registry.sqlite`.
    The marker binds the database to the original source paths and identities.
@@ -81,12 +119,17 @@ database.
 
 ## Remaining scaling work and rollout gate
 
-The compatibility interfaces still materialize full documents on callers that
-request a full dictionary. Legacy aggregate writes still traverse incoming
-projects and checkpoint records, although unchanged content is not rewritten
-as a giant JSON file. The one-off migration parses the full legacy inputs.
-Complete historical exports still hydrate the requested history. Non-registry
-legacy queue/scheduled-task files and JSONL logs are outside this migration.
+The normal opted-in request path no longer deserializes every project's full
+registry payload. Memory for a metadata view still grows with the number of
+projects, their projected metadata and root-level fields. A complete selected
+project, or imports/exports that intentionally require its historical payload,
+can still be large. Offline migration is bounded by the largest decoded
+project partition plus root fields (not by a constant regardless of data).
+Legacy-mode fallback and explicitly requested full-document exports still
+hydrate all records. Queue restoration still loads all operational items into
+deques and scheduled task dictionaries at startup; queue persistence still
+examines the changed queues. Multi-worker ownership and queue paging are
+separate scaling work, not enabled by this change.
 Managed process/import writers that did not previously append audit checkpoints
 retain their original semantics. These are not new checkpoint producers.
 
@@ -105,8 +148,13 @@ source modification/configuration failures and corruption detection.
 append, restart, duplicate/no-op detection, rollback, immutable references,
 and parity using a valid managed runtime/control fixture with real validation.
 
+`tests/test_runtime_sqlite.py` exercises the activated storage, selective
+registry and archive reads, stale/partial-write rejection, checkpoint tip
+appends, strict streaming import and upgrade, immutable legacy files,
+cross-queue rollback, scheduled release/restart and indexed history operations.
+
 Run the new tests:
 
 ```sh
-python -m unittest tests.test_transactional_registry tests.test_managed_checkpoint_store -v
+python -m unittest tests.test_transactional_registry tests.test_managed_checkpoint_store tests.test_runtime_sqlite -v
 ```

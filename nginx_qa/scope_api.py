@@ -166,9 +166,24 @@ def register_scope_api(host):
         response.delete_cookie(cookie_name, path="/")
         return response
 
+    def registry_view():
+        reader = getattr(host, "read_git_config_view_file", None)
+        return reader() if callable(reader) else host.read_git_config_file()
+
+    def history_metadata():
+        reader = getattr(host, "read_sprint_history_metadata_file", None)
+        return reader() if callable(reader) else host.read_sprint_history_file()
+
+    def select_execution(config, project_id, *, compact_write=False):
+        from .transactional_registry import RegistryView
+        if isinstance(config, RegistryView):
+            return host.project_for_group_api(config,project_id,compact_write=compact_write,
+                                              include_checkpoints=not compact_write)
+        return host.project_for_group_api(config,project_id)
+
     def project_entry(project_id):
         with host.git_config_file_lock():
-            config = host.read_git_config_file()
+            config = registry_view()
             _, context_key, entry, _ = host.project_for_group_api(config, project_id)
             return deepcopy(entry), context_key
 
@@ -323,9 +338,9 @@ def register_scope_api(host):
     def legacy_mutation(project_id, sprint_id, action, payload, request_id, role_token, actor, notification=None):
         with host.git_config_file_lock():
             with host.agents_file_lock():
-                config = host.read_git_config_file()
-                key, context, entry, _ = host.project_for_group_api(config, project_id)
-                history = host.read_sprint_history_file().get("projects", {}).get(context, {})
+                config = registry_view()
+                key, context, entry, _ = select_execution(config, project_id, compact_write=True)
+                history = history_metadata().get("projects", {}).get(context, {})
                 if history.get("current_sprint_id") != sprint_id:
                     raise flow.ScopeDecisionError("SCOPE_SPRINT_CONFLICT")
                 state = deepcopy(entry.get(host.PROJECT_AGENT_ASSIGNMENT_KEY) or {})
@@ -375,7 +390,7 @@ def register_scope_api(host):
             # addressed by the actual ordinary queue delivery identity.
             def legacy_parallel():
                 with host.git_config_file_lock():
-                    config = host.read_git_config_file()
+                    config = registry_view()
                     _, _, entry, _ = host.project_for_group_api(config, project_id)
                     candidate = entry.get(host.PROJECT_AGENT_ASSIGNMENT_KEY) or {}
                     return deepcopy(candidate) if candidate.get("mode") == "parallel" else None
@@ -409,8 +424,8 @@ def register_scope_api(host):
             else:
                 def parallel_ack():
                     with host.git_config_file_lock():
-                        config = host.read_git_config_file()
-                        key, _, entry, _ = host.project_for_group_api(config, project_id)
+                        config = registry_view()
+                        key, _, entry, _ = select_execution(config, project_id, compact_write=True)
                         current = deepcopy(entry.get(host.PROJECT_AGENT_ASSIGNMENT_KEY) or {})
                         identity_for(current, assignment_id)
                         changed, response = ack(current)
@@ -436,7 +451,8 @@ def register_scope_api(host):
             if state is not None:
                 sprint_id = state["sprint_id"]
             else:
-                _, _, history = await host.project_sprint_history_snapshot(project_id)
+                reader = getattr(host,"project_sprint_history_scoped_snapshot",None)
+                _, _, history = await reader(project_id,current_only=True) if callable(reader) else await host.project_sprint_history_snapshot(project_id)
                 snap = await host.run_group_write_transaction(host.sequential_runtime_project_snapshot_transaction, project_id)
                 state, sprint_id = snap["assignment"], (history or {}).get("current_sprint_id")
             identity = identity_for(state, assignment_id)
@@ -478,7 +494,8 @@ def register_scope_api(host):
                 state = await asyncio.to_thread(found.scope_snapshot, project_id, sprint_id) if found else None
             if state is not None:
                 return {"project_id": project_id, "sprint_id": sprint_id, "execution": state}, state
-        _, _, history = await host.project_sprint_history_snapshot(project_id)
+        reader = getattr(host,"project_sprint_history_scoped_snapshot",None)
+        _, _, history = await reader(project_id,sprint_id=sprint_id,skip_current=True) if callable(reader) else await host.project_sprint_history_snapshot(project_id)
         if history and history.get("current_sprint_id") == sprint_id:
             # Execution views use recent_activity and the immutable audit,
             # not the separate Git-patch export. Avoid resolving those patches
@@ -500,13 +517,16 @@ def register_scope_api(host):
         """Read authoritative stores; notification worker is the only caller."""
         result = []
         with host.git_config_file_lock():
-            config = host.read_git_config_file()
-            histories = host.read_sprint_history_file().get("projects", {})
+            config = registry_view()
+            histories = history_metadata().get("projects", {})
             for key, entry in config.get(host.PROJECTS_KEY, {}).items():
                 project_id = str(entry.get("project_phone") or "")
                 sprint_id = str(histories.get(key, {}).get("current_sprint_id") or "")
-                state = entry.get(host.PROJECT_AGENT_ASSIGNMENT_KEY) or {}
                 if project_id and sprint_id:
+                    compact_reader = getattr(host,"read_registry_project_compact",None)
+                    if callable(compact_reader):
+                        entry = compact_reader(config,key)
+                    state = (entry or {}).get(host.PROJECT_AGENT_ASSIGNMENT_KEY) or {}
                     for record in flow.request_list(state)["requests"]:
                         snapshot = notification_snapshot(project_id, sprint_id, state, record,
                             project_name=entry.get("project_name") or project_id)
