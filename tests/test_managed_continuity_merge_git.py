@@ -77,6 +77,7 @@ class ManagedContinuityMergeGitTests(unittest.TestCase):
         _git(self.origin, "init", "--quiet", "--initial-branch=main")
         _git(self.origin, "config", "user.name", "Fixture Author")
         _git(self.origin, "config", "user.email", "fixture@example.invalid")
+        _git(self.origin, "config", "core.autocrlf", "false")
 
     def tearDown(self) -> None:
         self.temporary.cleanup()
@@ -84,7 +85,9 @@ class ManagedContinuityMergeGitTests(unittest.TestCase):
     def _write_and_commit(self, relative_path: str, content: str, message: str) -> str:
         path = self.origin / relative_path
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
+        # The manifest hashes exact Git blob bytes. Do not let Windows text
+        # mode translate the fixture's LF to CRLF before staging.
+        path.write_bytes(content.encode("utf-8"))
         _git(self.origin, "add", "--", relative_path)
         _git(self.origin, "commit", "--quiet", "-m", message)
         return _git(self.origin, "rev-parse", "HEAD").lower()

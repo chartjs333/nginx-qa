@@ -84,6 +84,23 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           micromamba run -n nginx-qa-regression python -m pip install -r requirements-dev.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Prepare singly-linked Windows interpreter
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          # Conda links executables to its package cache. The managed child
+          # supervisor correctly refuses multiply linked executable files.
+          # Detach the CI interpreter with a byte-identical private copy,
+          # without changing any of the production path/ownership guards.
+          $python = (micromamba run -n nginx-qa-regression python -c "import sys; print(sys.executable)").Trim()
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $copy = "$python.private-copy"
+          $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $python).Hash
+          Copy-Item -LiteralPath $python -Destination $copy -ErrorAction Stop
+          Move-Item -LiteralPath $copy -Destination $python -Force -ErrorAction Stop
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $python).Hash -ne $digest) { throw "Interpreter copy differs" }
+          micromamba run -n nginx-qa-regression python -c "import os,sys; p=os.stat(sys.executable); print('Interpreter links:', p.st_nlink); assert p.st_nlink == 1"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Full discovery shard
         shell: pwsh
         run: |

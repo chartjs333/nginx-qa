@@ -123,6 +123,12 @@ class NativeIndexTests(unittest.TestCase):
             result = run(*args, **kwargs)
             if args[0][1] == "config" and not replaced:
                 replaced = True
+                if os.name == "nt":
+                    # MoveFileEx refuses to replace an open destination even
+                    # when shared for delete. Renaming the shared source away
+                    # and publishing the new name exercises the same pinned
+                    # generation race without relying on POSIX replacement.
+                    self.config.rename(self.config.with_suffix(".previous"))
                 self.replace(self.config, new)
             return result
         with patch("nginx_qa.native_registry_index.subprocess.run", side_effect=replace_after_scan):

@@ -43,7 +43,7 @@ jobs:
       - name: Lifespan, RSS, and queue regression
         shell: pwsh
         run: |
-          python -m unittest -v tests.test_managed_import.ManagedAppLifespanTests tests.test_benchmark_memory tests.test_runtime_delivery tests.test_managed_forwarding tests.test_agent_delivery tests.test_runtime_sqlite tests.test_transactional_registry tests.test_groups tests.test_project_actor_import 2>&1 | Tee-Object -FilePath windows-regression.log
+          python -m unittest -v tests.test_managed_import.ManagedAppLifespanTests tests.test_native_registry_index tests.test_benchmark_memory tests.test_runtime_delivery tests.test_managed_forwarding tests.test_agent_delivery tests.test_runtime_sqlite tests.test_transactional_registry tests.test_groups tests.test_project_actor_import 2>&1 | Tee-Object -FilePath windows-regression.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Synthetic 434 MB benchmark
         if: ${{ !cancelled() }}

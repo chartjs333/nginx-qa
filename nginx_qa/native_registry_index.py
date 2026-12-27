@@ -31,7 +31,7 @@ class _GenerationChanged(NativeRegistryIndexError):
 
 
 def _open_source(path: Path) -> BinaryIO:
-    """Pin the source generation without blocking atomic replacement on Windows."""
+    """Open a source generation with delete/rename sharing on Windows."""
     if os.name != "nt":
         return path.open("rb")
     import ctypes
@@ -71,9 +71,69 @@ def _fingerprint(st):
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
+def _source_fingerprint(source: BinaryIO):
+    if os.name != "nt":
+        return _fingerprint(os.fstat(source.fileno()))
+
+    # Windows pathname stat and CRT fstat can report different file IDs and
+    # cached timestamps. Query the underlying NTFS handle for both sides of
+    # the comparison, including the metadata change timestamp.
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    class FileInformation(ctypes.Structure):
+        _fields_ = [
+            ("attributes", wintypes.DWORD),
+            ("created", wintypes.FILETIME),
+            ("accessed", wintypes.FILETIME),
+            ("written", wintypes.FILETIME),
+            ("volume", wintypes.DWORD),
+            ("size_high", wintypes.DWORD),
+            ("size_low", wintypes.DWORD),
+            ("links", wintypes.DWORD),
+            ("index_high", wintypes.DWORD),
+            ("index_low", wintypes.DWORD),
+        ]
+
+    class BasicInformation(ctypes.Structure):
+        _fields_ = [
+            ("created", ctypes.c_int64), ("accessed", ctypes.c_int64),
+            ("written", ctypes.c_int64), ("changed", ctypes.c_int64),
+            ("attributes", wintypes.DWORD),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    get_info = kernel32.GetFileInformationByHandle
+    get_info.argtypes = (wintypes.HANDLE, ctypes.POINTER(FileInformation))
+    get_info.restype = wintypes.BOOL
+    get_basic = kernel32.GetFileInformationByHandleEx
+    get_basic.argtypes = (
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+    )
+    get_basic.restype = wintypes.BOOL
+    handle = msvcrt.get_osfhandle(source.fileno())
+    info, basic = FileInformation(), BasicInformation()
+    if not get_info(handle, ctypes.byref(info)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if not get_basic(handle, 0, ctypes.byref(basic), ctypes.sizeof(basic)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return (info.volume, (info.index_high << 32) | info.index_low,
+            (info.size_high << 32) | info.size_low, basic.written, basic.changed)
+
+
 def _assert_current(source: BinaryIO, path: Path, generation):
     try:
-        if _fingerprint(os.fstat(source.fileno())) != generation or _fingerprint(path.stat()) != generation:
+        if _source_fingerprint(source) != generation:
+            raise _GenerationChanged("REGISTRY_GENERATION_CHANGED")
+        if os.name == "nt":
+            # Reopen by name to detect replacement, rather than comparing
+            # pathname stat to metadata from the pinned handle.
+            with _open_source(path) as current:
+                observed = _source_fingerprint(current)
+        else:
+            observed = _fingerprint(path.stat())
+        if observed != generation:
             raise _GenerationChanged("REGISTRY_GENERATION_CHANGED")
     except FileNotFoundError as exc:
         raise _GenerationChanged("REGISTRY_GENERATION_CHANGED") from exc
@@ -178,7 +238,7 @@ class NativeRegistryIndex:
                         self._generations[kind] = generation
                     return
                 with source:
-                    stat = _fingerprint(os.fstat(source.fileno()))
+                    stat = _source_fingerprint(source)
                     generation = (str(path.absolute()), stat)
                     _assert_current(source, path, stat)
                     if self._generations.get(kind) == generation:
