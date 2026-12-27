@@ -3,7 +3,7 @@
 This deployment is separate from the [SQLite quickstart](DOCKER.md). It is a
 single-host, multi-replica server installation: NGINX, two nginx-qa replicas
 by default, PostgreSQL 16 (the **only** live authority), Redis 7.4 wakeup
-streams and their SQL outbox relay, a native C++ execution authority, Prometheus and Grafana. No Docker socket,
+streams and their SQL outbox relay, a native C++ execution authority and [isolated managed executor pool](MANAGED_POOL_SERVER.md), Prometheus and Grafana. No Docker socket,
 host source tree or database port is exposed. All published ports bind only
 to host loopback. Application containers run as UID 10001 with a read-only
 root filesystem; the PostgreSQL application role is not a superuser.
@@ -58,7 +58,8 @@ docker compose --env-file .env.server -f compose.server.yaml up -d --build --wai
 - Grafana: http://localhost:3000, login `admin`, password from `.env.server`.
   Open the **nginx-qa Server Edition** dashboard in the nginx-qa folder.
 - Prometheus: http://localhost:9090.
-- [Native supervisor](MANAGED_SUPERVISOR_SERVER.md): operator-only control; empty job allowlist by default.
+- [Native supervisor](MANAGED_SUPERVISOR_SERVER.md): compatibility executor; empty job allowlist by default.
+- [Native managed pool](MANAGED_POOL_SERVER.md): two independently limited, isolated executors and a C++ placement authority.
 
 Ports may be changed with `NGINX_QA_SERVER_PORT`,
 `NGINX_QA_GRAFANA_PORT` and `NGINX_QA_PROMETHEUS_PORT`. If the SQLite Lite
@@ -176,7 +177,7 @@ an HTTP scrape can vary, so do not interpret it as aggregate container RSS.
 Use `docker stats --no-stream` to inspect container memory. Prometheus data
 is retained for up to seven days / 1 GB. Monitoring dashboards and retention
 are operational data, not part of the application backup. The supervisor's
-local job state, manifest and work volume are also separate from the registry backup;
+local job state, pool placements, manifest and work volumes are also separate from the registry backup;
 restoring the registry does not automatically resume external process execution.
 
 ## 5. Backup and restore

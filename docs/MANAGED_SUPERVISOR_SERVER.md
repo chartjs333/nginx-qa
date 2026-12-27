@@ -1,5 +1,9 @@
 # Native Managed Process Supervisor — Server Edition
 
+For independent concurrent project/assignment execution, see the new
+[native managed executor pool](MANAGED_POOL_SERVER.md). This page describes
+the backward-compatible single executor with its original API.
+
 The dedicated C++17 Linux service is an **execution authority for explicitly
 registered, trusted local programs**. The Python API replicas do not fork these
 programs or keep their state in memory. PostgreSQL remains the application
@@ -33,8 +37,8 @@ One managed job tree runs at a time. This is intentional: no shared workspace
 or PID namespace across independent jobs, no Docker socket, no privileged
 container, no host PID namespace, no network, and no database/Redis credentials
 in the executor. Do not use `--scale supervisor=2` with the same volumes.
-Per-job independent quotas and multi-host placement require separately isolated
-executors and a placement/ownership protocol; they are not implemented here.
+Independent quota classes and placement are now available in the separate
+[native executor pool](MANAGED_POOL_SERVER.md). Multi-host placement is not implemented.
 
 ## Register a trusted program
 

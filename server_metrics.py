@@ -90,6 +90,21 @@ def collect():
                 emit("supervisor_" + field, value)
     except Exception:
         emit("supervisor_up", 0)
+    try:
+        from nginx_qa.native_managed_pool import NativeManagedProcessAdapter
+        pool = NativeManagedProcessAdapter().pool_status()
+        emit("pool_up", 1)
+        for slot in pool["slots"]:
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,96}", slot["slot"]):
+                continue
+            label = '{slot="' + slot["slot"] + '"}'
+            emit("pool_executor_up", int(slot["reachable"]), label)
+            emit("pool_executor_available", int(slot["available"]), label)
+            for field in ("memory_limit_bytes", "cpu_quota_us", "cpu_period_us", "pids_limit"):
+                if isinstance(slot.get(field), int):
+                    emit("pool_executor_" + field, slot[field], label)
+    except Exception:
+        emit("pool_up", 0)
     return "\n".join(lines) + "\n"
 
 

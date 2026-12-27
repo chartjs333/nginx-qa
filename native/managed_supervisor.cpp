@@ -1,6 +1,9 @@
 // Linux Server Edition execution authority. Runs as PID 1 in a dedicated
 // cgroup/PID namespace; restarting that namespace is our process-tree fence.
+#include "managed_pool_protocol.hpp"
 #include <algorithm>
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -156,14 +159,21 @@ std::map<std::string, Job> jobs(const fs::path& manifest, const fs::path& job_ro
 struct State {
     std::string phase = "idle", job = "-", generation = "-", spec;
     int attempts = 0, last_exit = -1;
+    // Managed-only slots have a durable per-generation workspace UID and
+    // deadline. Old v1 state remains readable by the compatibility executor.
+    std::string managed_spec, reason = "-";
+    long long uid_counter = 10999, assigned_uid = 0, started = 0, deadline = 0, startup_deadline = 0;
+    bool healthy = false;
+    bool managed() const { return !managed_spec.empty(); }
+    managed_pool::Spec policy() const { return managed_pool::Spec::parse(managed_pool::split(managed_spec, ' ')); }
     bool active() const { return phase == "pending" || phase == "running"; }
     static State load(const fs::path& path) {
         if (!fs::exists(path)) return {};
         std::ifstream file(path); std::string header, spec, extra;
         require(bool(std::getline(file, header)) && bool(std::getline(file, spec)) &&
-                !std::getline(file, extra) && spec.size() <= 8192, "invalid durable state");
+                spec.size() <= 8192, "invalid durable state");
         auto f = split(header, '\t');
-        require(f.size() == 6 && f[0] == "v1", "invalid durable state header");
+        require((f.size() == 6 && f[0] == "v1") || (f.size() == 13 && f[0] == "v2"), "invalid durable state header");
         State s; s.phase = f[1]; s.job = f[2]; s.generation = f[3];
         auto attempts = number(f[4]);
         require(attempts <= 10, "invalid attempt count");
@@ -171,6 +181,23 @@ struct State {
         auto exit = f[5] == "-1" ? -1 : number(f[5]);
         require(exit <= 255, "invalid exit code");
         s.last_exit = int(exit); s.spec = spec;
+        if (f[0] == "v2") {
+            s.uid_counter = managed_pool::integer(f[6], 10999, 59999);
+            s.assigned_uid = managed_pool::integer(f[7], 0, 59999);
+            s.started = number(f[8]); s.deadline = number(f[9]); s.startup_deadline = number(f[10]);
+            require(f[11] == "0" || f[11] == "1", "invalid health");
+            s.healthy = f[11] == "1"; s.reason = f[12];
+            require(s.reason == "-" || identifier(s.reason), "invalid terminal reason");
+            require(bool(std::getline(file, s.managed_spec)) && s.managed_spec.size() <= 1024,
+                    "invalid managed state");
+            if (s.managed()) {
+                auto policy = s.policy();
+                require(policy.generation == s.generation && policy.job == s.job &&
+                        s.assigned_uid >= 11000 && s.assigned_uid <= s.uid_counter &&
+                        s.attempts <= policy.attempts, "managed identity conflict");
+            } else require(s.assigned_uid == 0, "invalid legacy UID");
+        }
+        require(!std::getline(file, extra), "unexpected state data");
         require(s.phase == "idle" || s.phase == "pending" || s.phase == "running" ||
                 s.phase == "failed" || s.phase == "completed" || s.phase == "stopped", "invalid phase");
         require((s.phase == "idle" && s.job == "-" && s.generation == "-" && s.attempts == 0 && spec.empty()) ||
@@ -181,8 +208,12 @@ struct State {
     void save(const fs::path& dir) const {
         auto tmp = dir / "state.tmp";
         Fd fd(open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600));
-        write_all(fd.fd, "v1\t" + phase + "\t" + job + "\t" + generation + "\t" +
-                  std::to_string(attempts) + "\t" + std::to_string(last_exit) + "\n" + spec + "\n");
+        write_all(fd.fd, "v2\t" + phase + "\t" + job + "\t" + generation + "\t" +
+                  std::to_string(attempts) + "\t" + std::to_string(last_exit) + "\t" +
+                  std::to_string(uid_counter) + "\t" + std::to_string(assigned_uid) + "\t" +
+                  std::to_string(started) + "\t" + std::to_string(deadline) + "\t" +
+                  std::to_string(startup_deadline) + "\t" + (healthy ? "1" : "0") + "\t" +
+                  reason + "\n" + spec + "\n" + managed_spec + "\n");
         require(fsync(fd.fd) == 0, "state fsync failed");
         require(rename(tmp.c_str(), (dir / "state").c_str()) == 0, "state rename failed");
         Fd directory(open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
@@ -197,19 +228,161 @@ struct Service {
     pid_t child = -1;
     bool recycle = false;
     steady_clock::time_point ready = steady_clock::now();
+    steady_clock::time_point next_probe = steady_clock::now();
+    steady_clock::time_point monotonic_deadline = steady_clock::time_point::max();
+    int health_failures = 0;
+    std::string slot = env("NGINX_QA_SUPERVISOR_SLOT", "-");
+    bool managed_only = env("NGINX_QA_SUPERVISOR_MANAGED_ONLY", "0") == "1";
+    std::string incarnation = "-";
+    void load_incarnation() {
+        auto path=state_dir/"executor-id";
+        if (!fs::exists(path)) {
+            Fd random(open("/dev/urandom",O_RDONLY|O_CLOEXEC));
+            unsigned char raw[16]; size_t done=0;
+            while (done<sizeof raw) {
+                auto n=read(random.fd,raw+done,sizeof raw-done);
+                if (n<0 && errno==EINTR) continue;
+                require(n>0,"random read failed"); done+=size_t(n);
+            }
+            static const char hex[]="0123456789abcdef";
+            std::string value; for (auto c:raw) {value+=hex[c>>4]; value+=hex[c&15];}
+            auto tmp=state_dir/"executor-id.tmp";
+            Fd fd(open(tmp.c_str(),O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC|O_NOFOLLOW,0600));
+            write_all(fd.fd,value+"\n");
+            require(fsync(fd.fd)==0 && rename(tmp.c_str(),path.c_str())==0,"executor ID persistence failed");
+            Fd dir(open(state_dir.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC));
+            require(fsync(dir.fd)==0,"executor ID directory fsync failed");
+        }
+        incarnation=read_line(path);
+        require(incarnation.size()==32 && incarnation.find_first_not_of("0123456789abcdef")==std::string::npos,
+                "invalid executor identity");
+    }
+    int attempt_budget(const State& s, const Job& job) const {
+        return s.managed() ? int(std::min<long long>(s.policy().attempts, job.max_attempts)) : job.max_attempts;
+    }
+    long long current_time() const { return managed_pool::now_seconds(); }
+    void update_deadline() {
+        if (state.managed() && state.deadline > 0) {
+            const auto remaining = std::max(0LL, state.deadline - current_time());
+            monotonic_deadline = steady_clock::now() + seconds(std::min(remaining, state.policy().wall));
+        } else monotonic_deadline = steady_clock::time_point::max();
+    }
+    fs::path generation_work() const { return state.managed() ? work_dir / state.generation : work_dir; }
+    void prepare_workspace() {
+        if (!state.managed()) return;
+        auto path = generation_work();
+        if (mkdir(path.c_str(), 0700) != 0) require(errno == EEXIST, "work directory creation failed");
+        struct stat st{};
+        require(lstat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && (st.st_mode & 0777) == 0700,
+                "unsafe generation workspace");
+#ifndef SUPERVISOR_TEST
+        // Recovery from a crash between mkdir and chown is safe only for a
+        // root-owned, empty directory that was never delivered to a worker.
+        if (st.st_uid == 0 && st.st_gid == 0 && fs::is_empty(path)) {
+            require(chown(path.c_str(), uid_t(state.assigned_uid), gid_t(state.assigned_uid)) == 0, "work owner failed");
+            require(lstat(path.c_str(), &st) == 0, "work stat failed");
+        }
+        require(st.st_uid == uid_t(state.assigned_uid) && st.st_gid == gid_t(state.assigned_uid), "generation owner mismatch");
+#endif
+        Fd dir(open(work_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        require(fsync(dir.fd) == 0, "work directory fsync failed");
+    }
+    bool port_free(int port) const {
+        int sock = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (sock < 0) return false;
+        Fd fd(sock);
+        sockaddr_in addr{}; addr.sin_family = AF_INET; addr.sin_port = htons(port);
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        int reuse=1;
+        if (setsockopt(fd.fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof reuse) != 0) return false;
+        return bind(fd.fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) == 0;
+    }
+    bool probe(const managed_pool::Spec& p) const {
+        // Bounded local HTTP check. The net namespace is private and only
+        // this single process tree may open a listening TCP socket.
+        int raw = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        if (raw < 0) return false;
+        Fd fd(raw);
+        sockaddr_in addr{}; addr.sin_family = AF_INET; addr.sin_port = htons(int(p.port));
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        int rc = connect(fd.fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr);
+        if (rc < 0 && errno != EINPROGRESS) return false;
+        pollfd poller{fd.fd, POLLOUT, 0};
+        if (poll(&poller, 1, 150) <= 0) return false;
+        int error=0; socklen_t len=sizeof error;
+        if (getsockopt(fd.fd,SOL_SOCKET,SO_ERROR,&error,&len)!=0 || error) return false;
+        const auto request = "GET " + p.health + " HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+        if (send(fd.fd, request.data(), request.size(), MSG_NOSIGNAL) != ssize_t(request.size())) return false;
+        std::string line;
+        const auto end = steady_clock::now() + milliseconds(200);
+        while (line.size() < 256 && steady_clock::now() < end) {
+            poller.events = POLLIN; poller.revents = 0;
+            auto ms = duration_cast<milliseconds>(end - steady_clock::now()).count();
+            if (poll(&poller, 1, int(std::max(1LL, static_cast<long long>(ms)))) <= 0) break;
+            char buf[256]; auto n = read(fd.fd, buf, sizeof buf);
+            if (n <= 0) break;
+            line.append(buf, size_t(n));
+            if (line.find("\r\n") != std::string::npos)
+                return line.size() >= 13 &&
+                    (line.compare(0,9,"HTTP/1.0 ") == 0 || line.compare(0,9,"HTTP/1.1 ") == 0) &&
+                    line[9] == '2' && line[10] >= '0' && line[10] <= '9' &&
+                    line[11] >= '0' && line[11] <= '9' &&
+                    (line[12] == ' ' || line[12] == '\r');
+        }
+        return false;
+    }
+    void failed_attempt(const std::string& why, int exit) {
+        State next = state; next.healthy = false; next.reason = why; next.last_exit = exit;
+        next.phase = (current_time() >= next.deadline ||
+                      steady_clock::now() >= monotonic_deadline ||
+                      next.attempts >= attempt_budget(next, allowed.at(next.job))) ? "failed" : "pending";
+        persist(next); recycle = true;
+    }
+    void monitor() {
+        if (!state.managed() || !state.active()) return;
+        if (state.deadline > 0 && (current_time() >= state.deadline || steady_clock::now() >= monotonic_deadline)) {
+            State next=state; next.phase="failed"; next.healthy=false; next.reason="wall_timeout"; next.last_exit=124;
+            persist(next); recycle=true; return;
+        }
+        if (state.phase != "running" || child <= 0 || steady_clock::now() < next_probe) return;
+        next_probe = steady_clock::now() + milliseconds(250);
+        auto policy=state.policy();
+        if (probe(policy)) {
+            health_failures=0;
+            if (!state.healthy) { State next=state; next.healthy=true; persist(next); }
+        } else {
+            ++health_failures;
+            if ((!state.healthy && current_time() >= state.startup_deadline) ||
+                (state.healthy && health_failures >= 3)) failed_attempt("health_timeout", 124);
+        }
+    }
+    std::string inspect() const {
+        // TSV only for the trusted pool control channel; no arbitrary strings.
+        return managed_pool::join({"v1",slot,state.phase,state.generation,state.job,
+            std::to_string(child > 0 ? child : 0),std::to_string(state.attempts),std::to_string(state.last_exit),
+            state.healthy ? "1" : "0",std::to_string(state.started),std::to_string(state.deadline),state.reason,
+            std::to_string(limits.quota),std::to_string(limits.period),std::to_string(limits.memory),
+            std::to_string(limits.pids),state.managed() ? "1" : "0",incarnation}, '\t') + "\n";
+    }
 
     void persist(State next) { next.save(state_dir); state = std::move(next); }
     void recover() {
         if (!state.active()) return;
         auto it = allowed.find(state.job);
         State next = state;
-        if (it == allowed.end() || it->second.spec != state.spec || state.attempts >= it->second.max_attempts) {
-            next.phase = "failed";
+        next.healthy = false;
+        if (it == allowed.end() || it->second.spec != state.spec ||
+            state.attempts >= attempt_budget(state,it->second) ||
+            (state.managed() && (!state.policy().fits(limits.quota,limits.period,limits.memory,limits.pids) ||
+            (state.deadline && current_time() >= state.deadline)))) {
+            next.phase = "failed"; next.reason = "recovery_exhausted";
         } else {
             next.phase = "pending";
-            ready = steady_clock::now() + seconds(std::min(5, state.attempts));
+            ready = steady_clock::now() + seconds(state.managed() ? state.policy().backoff : std::min(5, state.attempts));
+            if (state.phase == "running" && state.managed()) next.reason = "interrupted";
         }
         persist(next);
+        update_deadline();
     }
     std::string status() const {
         std::ostringstream out;
@@ -219,7 +392,10 @@ struct Service {
             << ",\"pid\":" << (child > 0 ? child : 0)
             << ",\"cpu_quota_us\":" << limits.quota << ",\"cpu_period_us\":" << limits.period
             << ",\"memory_limit_bytes\":" << limits.memory << ",\"pids_limit\":" << limits.pids
-            << ",\"swap_limit_bytes\":" << limits.swap;
+            << ",\"swap_limit_bytes\":" << limits.swap
+            << ",\"slot\":" << json(slot) << ",\"healthy\":" << (state.healthy ? "true" : "false")
+            << ",\"started_epoch\":" << state.started << ",\"deadline_epoch\":" << state.deadline
+            << ",\"reason\":" << json(state.reason);
         try { auto current = number(read_line(cgroup / "memory.current")); out << ",\"memory_current_bytes\":" << current; }
         catch (const std::exception&) {} // monitoring is optional, quota verification is not
         out << "}\n";
@@ -229,7 +405,37 @@ struct Service {
     std::string command(const std::string& request) {
         auto f = split(request, ' ');
         if (f.size() == 1 && f[0] == "status") return status();
+        if (f.size() == 1 && f[0] == "inspect") return inspect();
+        if (f.size() == 2 && f[0] == "supports" && identifier(f[1])) {
+            auto it=allowed.find(f[1]);
+            return it == allowed.end() ? "missing\n" : "available\t"+std::to_string(it->second.max_attempts)+"\n";
+        }
+        if (f.size() == 17 && (f[0] == "managed-start" || f[0] == "managed-cancel") &&
+            (f[1] == "-" || identifier(f[1]))) {
+            if (!managed_only || !identifier(slot)) return error("managed_only");
+            managed_pool::Spec policy;
+            try { policy=managed_pool::Spec::parse(f,2); }
+            catch (const std::exception&) { return error("invalid_command"); }
+            if (state.generation == policy.generation)
+                return state.managed_spec == policy.wire() ? status() : error("generation_conflict");
+            if (state.generation != f[1]) return error("generation_conflict");
+            if (state.active()) return error("busy");
+            auto it=allowed.find(policy.job);
+            bool cancelled=f[0]=="managed-cancel";
+            if (!cancelled && it == allowed.end()) return error("unknown_job");
+            if (!cancelled && !policy.fits(limits.quota,limits.period,limits.memory,limits.pids)) return error("limits");
+            if (!cancelled && state.uid_counter >= 59999) return error("workspace_exhausted");
+            State next;
+            next.phase=cancelled ? "stopped" : "pending";
+            next.reason=cancelled ? "operator_stopped" : "-";
+            next.job=policy.job; next.generation=policy.generation;
+            next.spec=it==allowed.end() ? "cancelled" : it->second.spec;
+            next.managed_spec=policy.wire(); next.uid_counter=std::min(59999LL,state.uid_counter+1); next.assigned_uid=next.uid_counter;
+            persist(next); ready=steady_clock::now(); update_deadline();
+            return status();
+        }
         if (f.size() == 4 && f[0] == "start" && identifier(f[1]) && identifier(f[2]) && (f[3] == "-" || identifier(f[3]))) {
+            if (managed_only) return error("managed_only");
             if (state.generation == f[2]) return state.job == f[1] ? status() : error("generation_conflict");
             if (state.generation != f[3]) return error("generation_conflict");
             if (state.active()) return error("busy");
@@ -242,7 +448,7 @@ struct Service {
         if (f.size() == 2 && f[0] == "stop" && identifier(f[1])) {
             if (state.generation != f[1]) return error("generation_conflict");
             if (!state.active()) return status();
-            State next = state; next.phase = "stopped";
+            State next = state; next.phase = "stopped"; next.healthy = false; next.reason = "operator_stopped";
             persist(next); recycle = true;
             return status();
         }
@@ -258,12 +464,13 @@ struct Service {
         // All retained descriptors are CLOEXEC; do not pass API or database credentials.
         if (setsid() < 0) worker_error("setsid");
 #ifndef SUPERVISOR_TEST
-        if (setgroups(0, nullptr) < 0 || setgid(worker_uid) < 0 || setuid(worker_uid) < 0 ||
-            getuid() != worker_uid || geteuid() != worker_uid) worker_error("drop privileges");
+        uid_t uid = state.managed() ? uid_t(state.assigned_uid) : worker_uid;
+        if (setgroups(0, nullptr) < 0 || setgid(uid) < 0 || setuid(uid) < 0 ||
+            getuid() != uid || geteuid() != uid) worker_error("drop privileges");
 #endif
         // /work belongs to the unprivileged worker. PID1 intentionally lacks
         // CAP_DAC_OVERRIDE, so chdir only AFTER switching to that identity.
-        if (chdir(work_dir.c_str()) < 0) worker_error("chdir work");
+        if (chdir(generation_work().c_str()) < 0) worker_error("chdir work");
         if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 ||
             prctl(PR_SET_PDEATHSIG, SIGKILL) < 0 || getppid() != parent) worker_error("parent fence");
         struct rlimit core{0, 0}; if (setrlimit(RLIMIT_CORE, &core) < 0) worker_error("core limit");
@@ -273,22 +480,47 @@ struct Service {
         std::vector<char*> argv;
         for (auto& arg : job.argv) argv.push_back(const_cast<char*>(arg.c_str()));
         argv.push_back(nullptr);
-        char path[] = "PATH=/usr/bin:/bin", home[] = "HOME=/work", lang[] = "LANG=C.UTF-8";
-        char* clean_env[] = {path, home, lang, nullptr};
-        execve(argv[0], argv.data(), clean_env);
+        std::vector<std::string> variables{"PATH=/usr/bin:/bin", "HOME="+generation_work().string(), "LANG=C.UTF-8"};
+        if (state.managed()) {
+            auto p=state.policy();
+            variables.insert(variables.end(),{
+                "NGINX_QA_MANAGED_HOST=127.0.0.1","NGINX_QA_MANAGED_PORT="+std::to_string(p.port),
+                "NGINX_QA_MANAGED_PROJECT_ID="+p.project,"NGINX_QA_MANAGED_SPRINT_ID="+p.sprint,
+                "NGINX_QA_MANAGED_ASSIGNMENT_ID="+p.assignment,"NGINX_QA_MANAGED_PROCESS_ID="+p.process,
+                "NGINX_QA_MANAGED_LAUNCH_NONCE="+p.generation,
+                "NGINX_QA_MANAGED_RUNTIME_ROOT="+generation_work().string()});
+        }
+        std::vector<char*> clean_env; for (auto& v:variables) clean_env.push_back(v.data());
+        clean_env.push_back(nullptr);
+        execve(argv[0], argv.data(), clean_env.data());
         worker_error("execve", 127);
     }
     void launch() {
         if (state.phase != "pending" || steady_clock::now() < ready || recycle || shutdown_requested) return;
         auto it = allowed.find(state.job);
         require(it != allowed.end() && it->second.spec == state.spec &&
-                state.attempts < it->second.max_attempts, "invalid launch intent");
+                state.attempts < attempt_budget(state,it->second), "invalid launch intent");
         State next = state; next.phase = "running"; ++next.attempts; next.last_exit = -1;
-        persist(next); // durable before fork, including failed fork or killed PID 1
+        next.healthy=false; next.reason="-";
+        if (next.managed()) {
+            auto policy=next.policy();
+            if (next.started == 0) { next.started=current_time(); next.deadline=next.started+policy.wall; }
+            next.startup_deadline=std::min(next.deadline,current_time()+policy.startup);
+            // Consume a durable attempt before touching the work directory or port.
+            persist(next);
+            update_deadline();
+            try { prepare_workspace(); }
+            catch (const std::exception& e) { std::cerr<<"managed workspace: "<<e.what()<<'\n'; failed_attempt("workspace_error",126); return; }
+            if (!port_free(int(policy.port))) { failed_attempt("port_unavailable",126); return; }
+            next_probe=steady_clock::now(); health_failures=0;
+        } else persist(next); // durable before fork, including failed fork or killed PID 1
         const pid_t parent = getpid();
         child = fork();
         if (child == 0) execute(it->second, parent);
-        if (child < 0) { next = state; next.last_exit = 125; next.phase = "pending"; persist(next); recycle = true; }
+        if (child < 0) {
+            if (state.managed()) failed_attempt("fork_failed",125);
+            else { next=state; next.last_exit=125; next.phase="pending"; persist(next); recycle=true; }
+        }
     }
     void reap() {
         int code = 0; pid_t pid;
@@ -298,8 +530,12 @@ struct Service {
             State next = state;
             next.last_exit = WIFEXITED(code) ? WEXITSTATUS(code) : 128 + WTERMSIG(code);
             if (state.active()) {
-                if (next.last_exit == 0) next.phase = "completed";
-                else next.phase = next.attempts >= allowed.at(next.job).max_attempts ? "failed" : "pending";
+                next.healthy=false;
+                if (next.last_exit == 0 && (!next.managed() || state.healthy)) { next.phase="completed"; next.reason="completed"; }
+                else {
+                    next.phase = next.attempts >= attempt_budget(next,allowed.at(next.job)) ? "failed" : "pending";
+                    next.reason=next.last_exit == 0 ? "exited_before_health" : "process_exit";
+                }
                 persist(next);
             }
             // No second launch in this PID namespace, even if a child used setsid.
@@ -309,11 +545,17 @@ struct Service {
     void serve(bool stdio = false) {
         Fd lock(open((state_dir / "lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600));
         require(flock(lock.fd, LOCK_EX | LOCK_NB) == 0, "another supervisor owns this state");
-        state = State::load(state_dir / "state"); recover();
+        state = State::load(state_dir / "state");
+        load_incarnation();
+        require(managed_only == identifier(slot), "invalid slot configuration");
+        require(!managed_only || state.phase == "idle" || state.managed(), "legacy state on pool executor");
+        require(managed_only || !state.managed(), "managed state on compatibility executor");
+        recover();
 #ifdef SUPERVISOR_TEST
         if (stdio) {
             while (!shutdown_requested && !recycle) {
                 reap(); if (recycle) break;
+                monitor(); if (recycle) break;
                 launch(); if (recycle) break;
                 pollfd p{STDIN_FILENO, POLLIN, 0};
                 int n = poll(&p, 1, 100);
@@ -340,6 +582,7 @@ struct Service {
         require(chmod(socket_path.c_str(), 0660) == 0 && listen(listener.fd, 16) == 0, "listen failed");
         while (!shutdown_requested && !recycle) {
             reap(); if (recycle) break;
+            monitor(); if (recycle) break;
             launch(); if (recycle) break;
             pollfd p{listener.fd, POLLIN, 0};
             int n = poll(&p, 1, 100);
@@ -350,7 +593,7 @@ struct Service {
                 if (raw < 0 && errno == EINTR) continue;
                 Fd client(raw); timeout(client.fd);
                 std::string request;
-                try { request = receive(client.fd, 512); }
+                try { request = receive(client.fd, 2048); }
                 catch (const std::exception&) { try { write_all(client.fd, error("invalid_command")); } catch (...) {} continue; }
                 // Do not swallow persistence failures: fail closed and restart namespace.
                 auto response = command(request);
@@ -389,6 +632,7 @@ int main(int argc, char** argv) {
         signal(SIGPIPE, SIG_IGN); signal(SIGTERM, on_signal); signal(SIGINT, on_signal);
         fs::path state = "/state", sock = "/control/supervisor.sock", work = "/work",
                  manifest = "/config/jobs.tsv", job_root = "/jobs", cgroup = "/sys/fs/cgroup";
+        if (env("NGINX_QA_SUPERVISOR_MANAGED_ONLY","0") == "1") work="/poolwork";
 #ifdef SUPERVISOR_TEST
         state = env("SUPERVISOR_TEST_STATE", "/state"); sock = env("SUPERVISOR_TEST_SOCKET", "/control/supervisor.sock");
         work = env("SUPERVISOR_TEST_WORK", "/work"); manifest = env("SUPERVISOR_TEST_MANIFEST", "/config/jobs.tsv");

@@ -9,6 +9,8 @@ app = application.app
 
 from nginx_qa.native_supervisor_http import router as native_supervisor_router
 app.include_router(native_supervisor_router)
+from nginx_qa.native_managed_pool_http import router as native_pool_router
+app.include_router(native_pool_router)
 
 # Prometheus scrapes the internal replica IPs directly. The reverse proxy
 # explicitly blocks this route. With one worker per replica RSS is per process;

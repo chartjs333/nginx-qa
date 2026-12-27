@@ -8,6 +8,9 @@ on:
       - Dockerfile.supervisor
       - "native/**"
       - tools/smoke_native_supervisor.py
+      - tools/smoke_native_managed_pool.py
+      - tests/test_native_managed_pool.py
+      - tests/native_pool_probe.c
       - tests/test_native_supervisor.py
       - tests/native_supervisor_probe.c
       - ".dockerignore"
@@ -56,9 +59,13 @@ jobs:
           python -m unittest discover -s tests -p test_server_admin.py -v
           docker compose config --quiet
           python -m unittest discover -s tests -p test_native_supervisor.py -v
+          python -m unittest discover -s tests -p test_native_managed_pool.py -v
           gcc -std=c11 -Wall -Wextra -Werror -O2 -static tests/native_supervisor_probe.c -o deploy/server/supervisor/jobs/probe
           chmod 755 deploy/server/supervisor/jobs/probe
           printf 'hold\t3\t/jobs/probe\thold\nfail\t3\t/jobs/probe\tfail\ncpu\t3\t/jobs/probe\tcpu\nram\t3\t/jobs/probe\tram\ncomplete\t3\t/jobs/probe\tcomplete\n' > deploy/server/supervisor/jobs.tsv
+          gcc -std=c11 -Wall -Wextra -Werror -O2 -static tests/native_pool_probe.c -o deploy/server/supervisor/jobs/pool-probe
+          chmod 755 deploy/server/supervisor/jobs/pool-probe
+          printf 'pool-escape\t3\t/jobs/pool-probe\tescape\npool-isolate\t3\t/jobs/pool-probe\tisolate\npool-fail-once\t3\t/jobs/pool-probe\tfail-once\npool-unhealthy\t3\t/jobs/pool-probe\tunhealthy\npool-cpu\t3\t/jobs/pool-probe\tcpu\npool-ram\t3\t/jobs/pool-probe\tram\n' >> deploy/server/supervisor/jobs.tsv
           docker compose build bootstrap supervisor
           docker compose up -d --wait --wait-timeout 120 postgres redis
       - name: Import 434 MB and verify authoritative rows
@@ -81,6 +88,8 @@ jobs:
           python tools/smoke_docker_compose.py verify --state "$RUNNER_TEMP/delivery.json"
       - name: Qualify native managed supervisor (real cgroups, recovery, isolation)
         run: python -m tools.smoke_native_supervisor
+      - name: Qualify native managed executor pool (placement, isolation, independent CPU/RAM)
+        run: python -m tools.smoke_native_managed_pool
       - name: NGINX HTTP load test (1000 POST/GET/ACK cycles)
         run: |
           set -o pipefail
@@ -98,9 +107,11 @@ jobs:
                   return [float(row["value"][1]) for row in rows]
           for _ in range(30):
               try:
-                  probes = {name: query("nginxqa_"+name+"_up") for name in ("postgres","redis","http","nginx","supervisor")}
+                  probes = {name: query("nginxqa_"+name+"_up") for name in ("postgres","redis","http","nginx","supervisor","pool")}
                   assert all(v == [1] for v in probes.values()), probes
                   assert query('sum(up{job="nginx-qa-app"})') == [2]
+                  assert sorted(query("nginxqa_pool_executor_up")) == [1,1]
+                  assert sorted(query("nginxqa_pool_executor_memory_limit_bytes")) == [268435456,536870912]
                   assert query("nginxqa_redis_wakeup_entries")[0] > 0
                   assert len(query('process_resident_memory_bytes{job="nginx-qa-app"}')) == 2
                   password = dict(line.split("=",1) for line in Path(".env.server").read_text().splitlines())["NGINX_QA_GRAFANA_PASSWORD"]
@@ -175,6 +186,7 @@ jobs:
             load-results.json
             container-memory.txt
             supervisor-qualification.json
+            managed-pool-qualification.json
             backup-report.json
             restore-report.json
             restored-status.json

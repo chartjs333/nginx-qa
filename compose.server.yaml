@@ -71,7 +71,7 @@ services:
       postgres:
         condition: service_healthy
 
-  supervisor:
+  supervisor: &native-executor
     image: nginxqa-supervisor:local
     build:
       context: .
@@ -114,6 +114,81 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  executor-a:
+    <<: *native-executor
+    cpus: "${NGINX_QA_POOL_A_CPUS:-0.5}"
+    mem_limit: "${NGINX_QA_POOL_A_MEMORY_BYTES:-268435456}"
+    memswap_limit: "${NGINX_QA_POOL_A_MEMORY_BYTES:-268435456}"
+    pids_limit: ${NGINX_QA_POOL_A_PIDS:-32}
+    environment:
+      NGINX_QA_SUPERVISOR_SLOT: slot-a
+      NGINX_QA_SUPERVISOR_MANAGED_ONLY: "1"
+      NGINX_QA_SUPERVISOR_CPUS: "${NGINX_QA_POOL_A_CPUS:-0.5}"
+      NGINX_QA_SUPERVISOR_MEMORY_BYTES: "${NGINX_QA_POOL_A_MEMORY_BYTES:-268435456}"
+      NGINX_QA_SUPERVISOR_PIDS: "${NGINX_QA_POOL_A_PIDS:-32}"
+    volumes:
+      - executor-a-state:/state
+      - executor-a-control:/control
+      - executor-a-work:/poolwork
+      - ./deploy/server/supervisor/jobs.tsv:/config/jobs.tsv:ro
+      - ./deploy/server/supervisor/jobs:/jobs:ro
+
+  executor-b:
+    <<: *native-executor
+    cpus: "${NGINX_QA_POOL_B_CPUS:-1.0}"
+    mem_limit: "${NGINX_QA_POOL_B_MEMORY_BYTES:-536870912}"
+    memswap_limit: "${NGINX_QA_POOL_B_MEMORY_BYTES:-536870912}"
+    pids_limit: ${NGINX_QA_POOL_B_PIDS:-64}
+    environment:
+      NGINX_QA_SUPERVISOR_SLOT: slot-b
+      NGINX_QA_SUPERVISOR_MANAGED_ONLY: "1"
+      NGINX_QA_SUPERVISOR_CPUS: "${NGINX_QA_POOL_B_CPUS:-1.0}"
+      NGINX_QA_SUPERVISOR_MEMORY_BYTES: "${NGINX_QA_POOL_B_MEMORY_BYTES:-536870912}"
+      NGINX_QA_SUPERVISOR_PIDS: "${NGINX_QA_POOL_B_PIDS:-64}"
+    volumes:
+      - executor-b-state:/state
+      - executor-b-control:/control
+      - executor-b-work:/poolwork
+      - ./deploy/server/supervisor/jobs.tsv:/config/jobs.tsv:ro
+      - ./deploy/server/supervisor/jobs:/jobs:ro
+
+  supervisor-pool:
+    image: nginxqa-supervisor:local
+    entrypoint: ["/usr/local/bin/managed-pool"]
+    user: "10001:10001"
+    restart: unless-stopped
+    read_only: true
+    network_mode: none
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    cpus: 0.5
+    mem_limit: 128m
+    memswap_limit: 128m
+    pids_limit: 32
+    environment:
+      NGINX_QA_POOL_SLOTS: slot-a,slot-b
+    volumes:
+      - supervisor-pool-state:/pool-state
+      - supervisor-pool-control:/pool-control
+      - executor-a-control:/executors/slot-a:ro
+      - executor-b-control:/executors/slot-b:ro
+    depends_on:
+      executor-a:
+        condition: service_started
+      executor-b:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/managed-pool", "--ctl", "pool"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    stop_grace_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
   app:
     <<: *server
     command: ["serve"]
@@ -124,10 +199,13 @@ services:
     volumes:
       - server-data:/data
       - supervisor-control:/control:ro
+      - supervisor-pool-control:/pool-control:ro
     deploy:
       replicas: ${NGINX_QA_REPLICAS:-2}
     depends_on:
       supervisor:
+        condition: service_started
+      supervisor-pool:
         condition: service_started
       bootstrap:
         condition: service_completed_successfully
@@ -175,6 +253,7 @@ services:
     volumes:
       - server-data:/data
       - supervisor-control:/control:ro
+      - supervisor-pool-control:/pool-control:ro
     command: ["metrics"]
     restart: unless-stopped
     depends_on:
@@ -226,3 +305,11 @@ volumes:
   supervisor-state:
   supervisor-control:
   supervisor-work:
+  executor-a-state:
+  executor-a-control:
+  executor-a-work:
+  executor-b-state:
+  executor-b-control:
+  executor-b-work:
+  supervisor-pool-state:
+  supervisor-pool-control:

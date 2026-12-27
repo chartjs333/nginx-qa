@@ -31,3 +31,5 @@
 !Dockerfile.supervisor
 !native/
 !native/managed_supervisor.cpp
+!native/managed_pool.cpp
+!native/managed_pool_protocol.hpp

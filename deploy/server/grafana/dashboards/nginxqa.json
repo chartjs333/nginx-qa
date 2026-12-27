@@ -3,7 +3,7 @@
   "uid": "nginxqa-server",
   "title": "nginx-qa Server Edition",
   "schemaVersion": 39,
-  "version": 2,
+  "version": 3,
   "refresh": "15s",
   "time": {
     "from": "now-1h",
@@ -536,6 +536,70 @@
           "displayMode": "list",
           "placement": "bottom"
         }
+      }
+    },
+    {
+      "id": 13,
+      "title": "Managed pool: executor availability",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 48
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "nginxqa-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "nginxqa_pool_executor_available",
+          "legendFormat": "{{slot}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nginxqa-prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 14,
+      "title": "Managed pool: per-slot memory caps",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 48
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "nginxqa-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "nginxqa_pool_executor_memory_limit_bytes",
+          "legendFormat": "{{slot}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nginxqa-prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes"
+        },
+        "overrides": []
       }
     }
   ],

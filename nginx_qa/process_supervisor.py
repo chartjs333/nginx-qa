@@ -5448,6 +5448,30 @@ class ManagedProcessSupervisor:
             expected_states={"STARTING"},
         )
 
+    def export_native_attempt(
+        self, project_id: str, sprint_id: str, process_id: str, *,
+        generation: str, job: str, expected_legacy_command: Sequence[str],
+        isolated_workspace: bool = False,
+    ) -> Any:
+        """Export a quiesced host attempt for an explicit native pool migration.
+
+        Host receipts and lease projections remain host-specific. In particular,
+        this must never mark a namespace-local PID as a host PID. The caller
+        must fence further host scheduling before explicitly starting the new
+        descriptor in the Server Edition pool.
+        """
+        from nginx_qa.native_managed_pool import export_stopped_host_attempt
+
+        with self._operation(), self._process_action_guard(process_id):
+            context = self._repository.load(project_id, sprint_id, process_id)
+            self._validate_config(context)
+            return export_stopped_host_attempt(
+                context, generation=generation, job=job,
+                expected_legacy_command=expected_legacy_command,
+                isolated_workspace=isolated_workspace,
+                startup_seconds=max(1, min(300, int(self.health_timeout_seconds))),
+            )
+
     def launch_prepared(
         self, project_id: str, sprint_id: str, process_id: str
     ) -> SupervisionResult:
