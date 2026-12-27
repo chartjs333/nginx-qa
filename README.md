@@ -469,3 +469,10 @@ python -m tools.agent_delivery ack
 A saved receipt blocks further claims until settled. A lost result response
 requires reconciliation, not automatic reposting. Use the same configuration
 across invocations. Keep the delivery directory private and outside Git.
+
+## Optional PostgreSQL registry and Redis wakeups
+
+The experimental branch supports offline migration of the authoritative SQLite
+v4 partitioned registry and ACK runtime to PostgreSQL, plus an optional Redis
+Streams wakeup relay. SQLite remains the default. See
+[deployment, data guarantees and measured tradeoffs](docs/POSTGRES_REDIS.md).

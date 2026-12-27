@@ -106,3 +106,50 @@ For benchmark interpretation, POSIX lifetime high-water RSS can reflect the
 parent's pre-exec high-water mark (especially immediately after migration).
 Use sampled individual and aggregate worker RSS for comparisons; separately
 report database container working sets. Do not sum per-process lifetime peaks.
+
+## Recorded qualification (application commit 75c008e)
+
+[Integration and benchmark run](https://github.com/chartjs333/nginx-qa/actions/runs/52070758674)
+used PostgreSQL 16 and Redis 7.4 on a hosted Linux runner. Integration:
+19/19 tests; SQLite regression: 138/138. The three benchmark commands passed,
+with zero duplicate task IDs or unacknowledged tasks in each phase and the
+same task redelivered on attempt 2 after killing its worker. The benchmark job
+was nevertheless marked failed because the auxiliary continuous Docker memory
+collector produced no parseable samples. Do not infer a measured database
+peak from the worker RSS data. Its post-PostgreSQL-load container snapshot was
+55.73 MiB. The collector is changed to bounded repeated no-stream samples and
+its parser handles terminal escape sequences; the new workflow also verifies
+the actual sample format in a separate smoke step.
+
+All configurations below used the same 434,000,000-byte synthetic source,
+100 projects, 4 KiB message payloads and 1,000 HTTP POST/GET/ACK cycles per
+worker-count phase. PostgreSQL and hybrid use the same application code;
+the hybrid relay emitted 548 coalesced signals (stream bounded at 256).
+These are single-run measurements, not proof of causal Redis acceleration:
+the task POST precedes GET so most GETs do not need to wait on Redis.
+
+| Backend | Workers | Tasks/s | p95 ms | Sampled aggregate worker RSS MiB |
+|---|---:|---:|---:|---:|
+| SQLite | 1 | 27.9 | 74.161 | 88.74 |
+| SQLite | 4 | 73.6 | 92.400 | 346.55 |
+| SQLite | 8 | 94.4 | 180.901 | 677.11 |
+| PostgreSQL | 1 | 30.8 | 60.292 | 100.19 |
+| PostgreSQL | 4 | 49.6 | 239.071 | 391.34 |
+| PostgreSQL | 8 | 60.6 | 325.001 | 782.95 |
+| PostgreSQL | 16 | 64.9 | 534.692 | 1535.58 |
+| PostgreSQL | 32 | 50.3 | 1195.581 | 3065.86 |
+| PostgreSQL + Redis | 1 | 30.1 | 48.572 | 100.09 |
+| PostgreSQL + Redis | 4 | 63.6 | 133.308 | 391.16 |
+| PostgreSQL + Redis | 8 | 72.3 | 162.928 | 783.02 |
+
+The 8-worker SQLite configuration remained the fastest in this single-host
+workload, with less worker RSS; PostgreSQL + Redis did not reduce total RAM.
+PostgreSQL is justified by transactional server storage and future distributed
+coordination, not a demonstrated single-host throughput or RAM advantage.
+32 workers exceeded the useful concurrency range of the tested runner.
+The extremely compressible synthetic data occupied 5,816,320 bytes of
+PostgreSQL table/index/TOAST relations after migration; this is not a size
+prediction for the production registry. Initial PG benchmark before eliminating
+the payload reads: 9.7 tasks/s at 8 workers, p95 1200.318 ms; cumulative PG
+container output 45.6 GB vs 1.29 GB in the optimized PostgreSQL phase.
+No real 434 MB production registry or multi-host managed execution was tested.
