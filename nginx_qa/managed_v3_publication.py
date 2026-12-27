@@ -30,11 +30,11 @@ def init_tables(c):
 
 
 @contextmanager
-def bundle_repo(bundle, *, head=None):
+def bundle_repo(bundle, *, head=None, scratch=None):
     bundle = Path(bundle).absolute()
     _require(not bundle.is_symlink() and bundle.is_file() and 0 < bundle.stat().st_size <= MAX_BUNDLE,
              "invalid result bundle")
-    with tempfile.TemporaryDirectory(prefix="v3-result-") as name:
+    with tempfile.TemporaryDirectory(prefix="v3-result-",dir=scratch) as name:
         repo = Path(name)
         heads = git(repo, "bundle", "list-heads", str(bundle)).stdout.decode("ascii").splitlines()
         found = [line.split()[0] for line in heads if line.split()[1:] == ["HEAD"]]
@@ -51,7 +51,7 @@ def install_bundle(store, bundle, *, source_commit=None, read_only=False):
     bundle = Path(bundle)
     _require(not bundle.is_symlink() and bundle.is_file() and 0 < bundle.stat().st_size <= MAX_BUNDLE, "invalid bundle")
     sha = file_digest(bundle)
-    with bundle_repo(bundle) as (repo, head):
+    with bundle_repo(bundle,scratch=store.scratch) as (repo, head):
         if source_commit:
             git(repo, "merge-base", "--is-ancestor", source_commit, head)
             _require(not read_only or source_commit == head, "read-only assignment changed its commit")
@@ -59,7 +59,7 @@ def install_bundle(store, bundle, *, source_commit=None, read_only=False):
         if not report["clean"]:
             raise HistoryBlocked(report)
     # Import via the same verified, fsynced content-addressed artifact gate.
-    with tempfile.TemporaryDirectory(prefix="v3-artifact-") as name:
+    with tempfile.TemporaryDirectory(prefix="v3-artifact-",dir=store.scratch) as name:
         import shutil
         temp = Path(name)
         shutil.copyfile(bundle, temp / (sha + ".bundle"))
@@ -79,12 +79,16 @@ def capture_result(store, c, state, archive, assignment, *, bundle=None, result_
             _require(file_digest(Path(bundle)) == existing[0], "conflicting result bundle")
         return tuple(existing)
     workspace = next(w for w in state["workspaces"] if w["workspace_id"] == assignment["workspace_id"])
-    attempt = c.execute("SELECT generation,phase FROM attempts WHERE project=? AND sprint=? AND assignment=?",
+    attempt = c.execute("SELECT generation,phase,snapshot_json FROM attempts WHERE project=? AND sprint=? AND assignment=?",
                         (project,sprint,aid)).fetchone()
     if attempt:
         _require(attempt[1] == "completed", "native result requires completed execution")
         _require(bundle is None and result_root is not None, "native result must come from supervisor gate")
-        bundle = Path(result_root) / (attempt[0] + ".bundle")
+        snapshot=json.loads(attempt[2]) if attempt[2] else {}
+        slot=snapshot.get("slot")
+        _require(slot in ("slot-a","slot-b") and snapshot.get("generation")==attempt[0],
+                 "terminal supervisor receipt has no valid slot identity")
+        bundle = Path(result_root) / slot / (attempt[0] + ".bundle")
     else:
         _require(bundle is not None, "agent-only assignment requires an explicit result bundle")
     artifact, head = install_bundle(store, bundle, source_commit=workspace["head"],
@@ -139,9 +143,9 @@ class PublicationConflict(ValueError):
     pass
 
 
-def publish(row, bundle, config, *, allow_local=False):
+def publish(row, bundle, config, *, allow_local=False, scratch=None):
     _require(file_digest(bundle) == row["artifact"], "publication artifact corrupt")
-    with bundle_repo(bundle, head=row["head"]) as (repo, head):
+    with bundle_repo(bundle, head=row["head"],scratch=scratch) as (repo, head):
         git(repo, "merge-base", "--is-ancestor", row["expected"], head)
         report = scan_history(repo, "refs/heads/result")
         if not report["clean"]:
@@ -172,17 +176,18 @@ def publish_once(store, configs, *, limit=8, allow_local=False):
     with ManagedFileLock(store.root / ".publication.lock", timeout=30):
         with store.connect() as c:
             rows = c.execute("""SELECT * FROM v3_publications WHERE status IN ('pending','retry') AND next_at<=?
+                AND repository IN (SELECT value FROM json_each(?))
                 AND NOT EXISTS(SELECT 1 FROM v3_publications earlier
                     WHERE earlier.rowid<v3_publications.rowid AND earlier.repository=v3_publications.repository
                     AND earlier.branch=v3_publications.branch AND earlier.status!='published')
-                ORDER BY next_at,id LIMIT ?""", (time.time(),limit)).fetchall()
+                ORDER BY next_at,id LIMIT ?""", (time.time(),canonical(list(configs)),limit)).fetchall()
         for row in rows:
             if row["repository"] not in configs:
                 continue  # No credentials/remote guessed; await explicit target.
             status, error = "published", None
             try:
                 publish(row, store.artifacts / (row["artifact"]+".bundle"),
-                        configs[row["repository"]], allow_local=allow_local)
+                        configs[row["repository"]], allow_local=allow_local,scratch=store.scratch)
             except PublicationConflict:
                 status,error = "conflict","REMOTE_HEAD_MISMATCH"
             except HistoryBlocked:
@@ -199,3 +204,11 @@ def publish_once(store, configs, *, limit=8, allow_local=False):
                             WHERE id=? AND status IN ('pending','retry')""",
                           (status,error,time.time()+min(3600,2**min(row["attempts"]+1,12)),row["id"]))
         return len(rows)
+
+
+def retry_publication(store, publication_id):
+    with ManagedFileLock(store.root / ".publication.lock", timeout=30), store.connect() as c:
+        c.execute("BEGIN IMMEDIATE")
+        row=c.execute("SELECT status FROM v3_publications WHERE id=?",(publication_id,)).fetchone()
+        _require(row and row[0] in ("conflict","retry","blocked"),"publication is not retryable")
+        c.execute("UPDATE v3_publications SET status='retry',next_at=0,error=NULL WHERE id=?",(publication_id,))

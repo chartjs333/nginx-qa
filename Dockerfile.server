@@ -14,7 +14,7 @@ RUN apt-get update \
     && useradd --uid 10001 --gid 10001 --create-home nginxqa \
     && install -d -m 0700 -o nginxqa -g nginxqa /data /backups \
     && install -d -m 0750 -o root -g nginxqa /control \
-    && install -d -m 0750 -o root -g nginxqa /managed-results \
+    && install -d -m 0750 -o root -g nginxqa /managed-results /managed-results/slot-a /managed-results/slot-b \
     && install -d -m 0770 -o root -g nginxqa /managed-artifacts \
     && install -d -m 0700 -o nginxqa -g nginxqa /managed-v3 /pool-control
 COPY --from=pgtools /opt/pg-tools /opt/pg-tools

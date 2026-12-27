@@ -115,6 +115,30 @@ class ManagedWorkflowTests(legacy.ManagedImportFixture):
             with backup.snapshot((store.root,store.artifacts),self.base/"snapshot"):
                 pass
 
+    def test_native_result_bound_to_terminal_slot_and_backup_blocks_unarchived(self):
+        store,sprint,initial=self.migrate()
+        aid=initial["assignments"][0]["assignment_id"]
+        generation=store.enqueue(self.project_id,sprint,aid,POLICY)["generation"]
+        bundle,head=self.result_bundle(store,sprint,aid)
+        root=self.base/"native-results"
+        for slot in ("slot-a","slot-b"):
+            (root/slot).mkdir(parents=True)
+        import shutil
+        shutil.copyfile(bundle,root/"slot-a"/(generation+".bundle"))
+        with store.connect() as c:
+            c.execute("UPDATE attempts SET phase='completed',snapshot_json=? WHERE generation=?",
+                      (json.dumps({"generation":generation,"slot":"slot-b"}),generation))
+        with self.assertRaisesRegex(ValueError,"unarchived|not been archived"):
+            with backup.snapshot((store.root,store.artifacts),self.base/"snapshot"):
+                pass
+        with self.assertRaises(ValueError):
+            workflow.submit_result(store,self.project_id,sprint,aid,"DONE",result_root=root)
+        with self.assertRaisesRegex(ValueError,"supervisor gate"):
+            workflow.submit_result(store,self.project_id,sprint,aid,"DONE",bundle=bundle,result_root=root)
+        shutil.copyfile(bundle,root/"slot-b"/(generation+".bundle"))
+        workflow.submit_result(store,self.project_id,sprint,aid,"DONE",result_root=root)
+        self.assertEqual(len(workflow.status(store,self.project_id,sprint)["active_reviews"]),2)
+
     def test_publication_network_failure_is_durable_and_retried(self):
         store,sprint,initial=self.migrate()
         self.submit(store,sprint,initial["assignments"][0]["assignment_id"])
@@ -144,7 +168,7 @@ class ManagedWorkflowTests(legacy.ManagedImportFixture):
         self.assertEqual(workflow.status(store,self.project_id,sprint)["publications"][0]["status"],"conflict")
         self.assertEqual(self.git("rev-parse","refs/heads/"+branch,cwd=self.remote),other)
 
-    def test_parallel_join_waits_for_both_and_generates_merge_commit(self):
+    def parallel_graph(self):
         graph=copy.deepcopy(self.manifest)
         graph["execution"].pop("start_node")
         graph["execution"].update(mode="parallel",start_nodes=["build","other"])
@@ -163,6 +187,9 @@ class ManagedWorkflowTests(legacy.ManagedImportFixture):
                                "git":{"assigned_branch":"agent/join","existing_branch_policy":"create"}})
         graph["nodes"].extend([other,join])
         self.push_manifest(graph,"parallel graph")
+
+    def test_parallel_join_waits_for_both_and_generates_merge_commit(self):
+        self.parallel_graph()
         store,sprint,initial=self.migrate()
         self.assertEqual(len(initial["assignments"]),2)
         commits=[]
@@ -182,6 +209,60 @@ class ManagedWorkflowTests(legacy.ManagedImportFixture):
             self.assertEqual(set(self.git("rev-list","--parents","-n","1",head,cwd=repo).split()[1:]),set(commits))
         self.assertFalse(workflow.reconcile_one(store,self.project_id,sprint,{}))
 
+    def test_merge_conflict_preserves_tokens_and_requires_all_parents_for_resolution(self):
+        self.parallel_graph()
+        store,sprint,initial=self.migrate()
+        bundles=[]
+        for a in initial["assignments"]:
+            bundle,head=self.result_bundle(store,sprint,a["assignment_id"],change=a["node_id"])
+            bundles.append((bundle,head))
+            workflow.submit_result(store,self.project_id,sprint,a["assignment_id"],"DONE",bundle=bundle)
+            for r in workflow.status(store,self.project_id,sprint)["active_reviews"]:
+                workflow.review(store,self.project_id,sprint,r["assignment_id"],r["reviewer_id"],"APPROVE")
+        self.assertTrue(workflow.reconcile_one(store,self.project_id,sprint,{}))
+        status=workflow.status(store,self.project_id,sprint)
+        self.assertEqual(status["blockers"][0]["reason"],"INTEGRATION_CONFLICT")
+        self.assertEqual(sum(t["status"]=="available" for t in status["tokens"]),2)
+        with self.assertRaises(ValueError):
+            workflow.resolve_integration(store,self.project_id,sprint,"join",bundles[0][0])
+        repo=self.base/"resolution"
+        self.git("clone",str(bundles[0][0]),str(repo))
+        self.git("checkout","-B","resolve",bundles[0][1],cwd=repo)
+        self.git("config","user.name","Test resolver",cwd=repo)
+        self.git("config","user.email","resolver@example.invalid",cwd=repo)
+        self.git("fetch",str(bundles[1][0]),"HEAD:refs/heads/other",cwd=repo)
+        failed=subprocess.run(["git","merge","--no-ff","other"],cwd=repo,capture_output=True)
+        self.assertNotEqual(failed.returncode,0)
+        (repo/"result.txt").write_text("resolved")
+        self.git("add","result.txt",cwd=repo)
+        self.git("commit","-m","resolve",cwd=repo)
+        bundle=self.base/"resolved.bundle"
+        self.git("bundle","create",str(bundle),"HEAD",cwd=repo)
+        outcome=workflow.resolve_integration(store,self.project_id,sprint,"join",bundle)
+        self.assertEqual(outcome["integration_head"],self.git("rev-parse","HEAD",cwd=repo))
+        status=workflow.status(store,self.project_id,sprint)
+        self.assertFalse(status["blockers"])
+        self.assertEqual(sum(t["status"]=="consumed" for t in status["tokens"]),2)
+
+    def test_legacy_join_receipt_recovers_exact_commit_from_mirror(self):
+        store,sprint,initial=self.migrate()
+        from nginx_qa.managed_runtime_v3 import _legacy_result_artifacts
+        from nginx_qa.sprint_types import managed_result_key
+        from nginx_qa.managed_v3_publication import bundle_repo
+        state=store.state(self.project_id,sprint)["state"]
+        a=state["assignments"][0]
+        head=a["initial_head_commit"]
+        key=managed_result_key(a["assignment_id"],"DONE",head)
+        initial["result_receipts"]=[{"assignment_id":a["assignment_id"],"result_key":key,"result_commit":head}]
+        initial["workflow"]["transition_tokens"]=[{"status":"available","result_key":key}]
+        state["workspaces"][0]["artifact"]=None
+        artifacts=self.base/"old-results"
+        artifacts.mkdir()
+        records=_legacy_result_artifacts(initial,state,artifacts)
+        self.assertEqual(records[0]["head"],head)
+        with bundle_repo(artifacts/(records[0]["artifact"]+".bundle")) as (_,actual):
+            self.assertEqual(actual,head)
+
     def test_rework_cap_blocks_without_new_attempt(self):
         graph=copy.deepcopy(self.manifest)
         graph["execution"]["max_rework_cycles"]=0
@@ -192,6 +273,22 @@ class ManagedWorkflowTests(legacy.ManagedImportFixture):
         workflow.review(store,self.project_id,sprint,r["assignment_id"],r["reviewer_id"],"REJECT","test cap")
         self.assertTrue(workflow.reconcile_one(store,self.project_id,sprint,{}))
         self.assertEqual(store.state(self.project_id,sprint)["state"]["legacy_status"],"blocked")
+
+    def test_secret_on_other_mirror_ref_blocks_export(self):
+        self.git("checkout","-b","unrelated",cwd=self.source)
+        (self.source/"fixture-secret.txt").write_text("ghp_"+"B"*36)
+        self.git("add","fixture-secret.txt",cwd=self.source)
+        self.git("commit","-m","synthetic credential",cwd=self.source)
+        self.git("push",str(self.remote),"unrelated",cwd=self.source)
+        self.git("checkout","main",cwd=self.source)
+        importer=self.importer()
+        importer.start(self.project_id,self.request)
+        report=self.base/"scan.json"
+        with self.assertRaises(HistoryBlocked):
+            export_legacy(importer.store.database_path,self.base/"package",{},scan_report=report,**APPROVAL)
+        data=json.loads(report.read_text())
+        self.assertTrue(all(r["clean"] for r in data["bundles"]))
+        self.assertTrue(any(not r["clean"] for r in data["mirrors"]))
 
     def test_deleted_secret_blocks_cutover_without_fencing(self):
         importer=self.importer()

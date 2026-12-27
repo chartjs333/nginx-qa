@@ -137,7 +137,7 @@ services:
       - executor-a-control:/control
       - executor-a-work:/poolwork
       - managed-artifacts:/managed-artifacts:ro
-      - managed-results:/managed-results
+      - executor-a-results:/managed-results
       - ./deploy/server/supervisor/jobs.tsv:/config/jobs.tsv:ro
       - ./deploy/server/supervisor/jobs:/jobs:ro
 
@@ -158,7 +158,7 @@ services:
       - executor-b-control:/control
       - executor-b-work:/poolwork
       - managed-artifacts:/managed-artifacts:ro
-      - managed-results:/managed-results
+      - executor-b-results:/managed-results
       - ./deploy/server/supervisor/jobs.tsv:/config/jobs.tsv:ro
       - ./deploy/server/supervisor/jobs:/jobs:ro
 
@@ -217,7 +217,8 @@ services:
       - managed-v3-state:/managed-v3
       - managed-artifacts:/managed-artifacts
       - supervisor-pool-control:/pool-control:ro
-      - managed-results:/managed-results:ro
+      - executor-a-results:/managed-results/slot-a:ro
+      - executor-b-results:/managed-results/slot-b:ro
       - ${NGINX_QA_MANAGED_WORKFLOW_DIR:-./deploy/server/managed-workflow}:/workflow:ro
     depends_on:
       supervisor-pool:
@@ -376,4 +377,5 @@ volumes:
   supervisor-pool-control:
   managed-v3-state:
   managed-artifacts:
-  managed-results:
+  executor-a-results:
+  executor-b-results:

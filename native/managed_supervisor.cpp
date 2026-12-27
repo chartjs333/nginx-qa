@@ -732,19 +732,21 @@ struct Service {
                 _exit(0);
             } catch(...) { _exit(126); }
         }
-        int status=0; bool success=false;
+        int status=0; bool success=false, reaped=false;
         if(p>0) {
             auto end=steady_clock::now()+seconds(120);
             while(!shutdown_requested&&steady_clock::now()<end) {
                 const auto waited=waitpid(p,&status,WNOHANG);
-                if(waited==p) { success=WIFEXITED(status)&&WEXITSTATUS(status)==0; break; }
+                if(waited==p) { reaped=true; success=WIFEXITED(status)&&WEXITSTATUS(status)==0; break; }
                 if(waited<0&&errno!=EINTR) break;
                 usleep(100000);
             }
             // Always kill any remaining exporter process group. No next
             // generation starts until this exporter has finished.
-            kill(-p,SIGKILL); kill(p,SIGKILL);
-            while(waitpid(p,&status,0)<0&&errno==EINTR) {}
+            if(!reaped) {
+                kill(-p,SIGKILL); kill(p,SIGKILL);
+                while(waitpid(p,&status,0)<0&&errno==EINTR) {}
+            }
         }
 #ifndef SUPERVISOR_TEST
         // Git configuration belongs to the old worker and could have started

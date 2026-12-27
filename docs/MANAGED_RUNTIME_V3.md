@@ -238,8 +238,8 @@ workers. The two-slot capacity and independent resource ceilings are unchanged.
    conservatively block export: investigate rather than bypass the check.
 3. Execute the export command above with a new `--scan-report` filename and
    explicit job mapping. Git history scanning is mandatory, including objects
-   reachable from exported HEADs and the exact accepted commits required by
-   live review/join tokens. Deleted files and commit messages are scanned too.
+   reachable from exported HEADs, all refs in available verified repository mirrors,
+   and the exact accepted commits required by live review/join tokens. Deleted files and commit messages are scanned too.
    The report contains object IDs and rule names only. Known token formats,
    private keys, credential URLs and recognizable literal credentials block
    export before the retirement fence; an unreadable or oversized object also
@@ -282,8 +282,8 @@ Use actual node/job IDs and an allowlisted finite job serving its required
 loopback health endpoint, committing its tracked output on its assigned branch,
 and exiting successfully. A job's outcome mapping is an explicit operating
 policy, not an inferred review approval. PID1 exports a Git bundle only after
-the preceding executor namespace has exited; its root-owned result directory
-is not accessible to the worker. The controller verifies hash, commit ancestry,
+the preceding executor namespace has exited; its per-slot root-owned result directory
+is not accessible to the worker or mounted in the other executor. The controller verifies hash, commit ancestry,
 read-only assignments and history before accepting a bundle. Dirty tracked
 output fails export; untracked files are not included in a Git result.
 The controller records result, two review tasks and publication intent
@@ -292,7 +292,14 @@ Rejection requires feedback, starts rework from the rejected immutable commit
 subject to graph limits, and atomically transfers the branch lease. Routing uses
 the frozen graph and legacy token selection; all-parent joins wait for every
 parent and either require equal commits or create a no-FF merge. Conflicts
-remain explicit blockers, with input tokens preserved.
+remain explicit blockers, with input tokens preserved. For a merge_no_ff
+conflict an authorized operator may supply a reviewed resolution bundle using
+`resolve-integration PROJECT SPRINT TARGET --bundle /private/resolved.bundle
+--config /workflow/workflow.json`. The controller verifies every original
+parent is an ancestor, rescans the history and atomically consumes the exact
+reserved tokens. Unavailable artifacts can be restored and retried with
+`retry-integration PROJECT SPRINT TARGET`. A require_same_commit divergence
+cannot be overridden by that merge command.
 
 Operator commands (not a public agent authentication interface):
 
@@ -344,7 +351,9 @@ force-overwrites divergent work. An already-matching branch is acknowledged
 without another push; network failure retries with bounded exponential backoff.
 Publications for the same repository/branch are ordered. Conflicts are
 reported and block later publications on that branch. Inspect with
-`workflow-status`. This publishes branches/commits, not provider-specific
+`workflow-status`. Once you independently resolve the upstream problem,
+`retry-publication PUBLICATION_ID` requeues the exact immutable request
+without changing the expected remote head. This publishes branches/commits, not provider-specific
 PR/MR requests. Review/rework decisions and publication acknowledgement are
 separate durable statuses; a completed sprint does not mean its push succeeded.
 
@@ -366,6 +375,7 @@ still be restored, but do not contain managed data.
 2. Run:
 
    ```sh
+   umask 077
    docker compose --env-file .env.server -f compose.server.yaml stop nginx app relay metrics managed-v3
    # If enabled:
    docker compose --env-file .env.server -f compose.server.yaml --profile managed-publish stop managed-v3-publisher
@@ -378,7 +388,7 @@ still be restored, but do not contain managed data.
    mechanism. Historical snapshots may still contain sensitive application
    data; treat the archive as confidential.
 3. Restore only in a new Compose project with fresh PostgreSQL **and fresh
-   managed controller, artifact, pool, executor-state and work volumes**.
+   managed controller, artifact, pool, executor-state, result and work volumes**.
    Start only PostgreSQL/Redis, not managed-v3 (which initializes its database).
    The restore command validates archive inventory and managed DB/artifacts
    before restoring; it refuses non-empty managed destinations. Example:

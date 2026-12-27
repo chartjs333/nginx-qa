@@ -217,7 +217,7 @@ def merge_inputs(store, inputs):
     if len({head for _,head in inputs})==1:
         return inputs[0]
     first, head=inputs[0]
-    with bundle_repo(store.artifacts/(first+".bundle"),head=head) as (repo,current):
+    with bundle_repo(store.artifacts/(first+".bundle"),head=head,scratch=store.scratch) as (repo,current):
         env=git_env()
         env.update(GIT_AUTHOR_NAME="nginx-qa integration",GIT_AUTHOR_EMAIL="integration@nginxqa.invalid",
                    GIT_COMMITTER_NAME="nginx-qa integration",GIT_COMMITTER_EMAIL="integration@nginxqa.invalid",
@@ -231,11 +231,13 @@ def merge_inputs(store, inputs):
             if merge.returncode:
                 raise ValueError("INTEGRATION_CONFLICT")
             tree=merge.stdout.decode("ascii").splitlines()[0]
+            date="@"+str(max(int(git(repo,"show","-s","--format=%ct",commit).stdout) for commit in (current,other)))+" +0000"
+            env.update(GIT_AUTHOR_DATE=date,GIT_COMMITTER_DATE=date)
             current=git(repo,"commit-tree",tree,"-p",current,"-p",other,"-m","Managed integration",
                         env=env).stdout.decode("ascii").strip()
         git(repo,"update-ref","refs/heads/result",current)
         git(repo,"symbolic-ref","HEAD","refs/heads/result")
-        with tempfile.TemporaryDirectory(prefix="v3-merge-") as name:
+        with tempfile.TemporaryDirectory(prefix="v3-merge-",dir=store.scratch) as name:
             bundle=Path(name)/"result.bundle"
             git(repo,"bundle","create",str(bundle),"HEAD")
             return install_bundle(store,bundle,source_commit=head)
@@ -298,6 +300,33 @@ def review(store,project,sprint,review_id,reviewer,decision,feedback="",*,polici
         return {"replay":False}
 
 
+def schedule_join(store,c,state,archive,domain,*,target,selected,inputs,artifact,head,policy=None):
+    revision=domain["graph_revision"]
+    sprint=state["sprint_id"]
+    keys=[t["result_key"] for t in selected]
+    ids=[t["token_id"] for t in selected]
+    divergent=len({head for _,head in inputs})>1
+    occurrences=domain["workflow"]["occurrences"]
+    generation=max((o["generation"] for o in occurrences if o["node_id"]==target),default=0)+1
+    occ=managed_occurrence_id(sprint,revision,target,generation,ids)
+    create_assignment(store,c,state,archive,domain,node_id=target,occurrence=occ,revision=revision,
+        source_kind="integration_result" if divergent else "accepted_result",result_keys=keys,
+        artifact=artifact,head=head,policy=policy)
+    occurrences.append({"occurrence_id":occ,"node_id":target,"generation":generation,"state":"active",
+                        "graph_revision":revision,"trigger_token_ids":ids})
+    for token in selected:
+        token.update(status="consumed",consumed_by_occurrence_id=occ,target_graph_revision=revision)
+    if divergent:
+        iid=managed_integration_id(sprint,revision,target,ids)
+        wid=managed_integration_workspace_id(sprint,revision,target,ids)
+        state["integration_workspaces"].append({"workspace_artifact_id":wid,"integration_id":iid,
+            "base_commit":inputs[0][1],"head_commit":head,"artifact_status":"completed",
+            "mirror_storage_key":archive["repository"]["mirror_storage_key"]})
+        domain["integrations"].append({"id":iid,"artifact":artifact,"head":head,"tokens":ids})
+    save(c,state,domain,{"kind":"ASSIGNMENT_SCHEDULED","node":target,"occurrence":occ})
+    return occ
+
+
 def reconcile_one(store,project,sprint,policies):
     with store.connect() as c:
         c.execute("BEGIN IMMEDIATE")
@@ -330,24 +359,8 @@ def reconcile_one(store,project,sprint,policies):
                 domain["blockers"].append({"reason":reason,"tokens":ids,"target":target})
                 save(c,state,domain,{"kind":"INTEGRATION_BLOCKED","reason":reason,"target":target})
                 return True
-            occurrences=domain["workflow"]["occurrences"]
-            generation=max((o["generation"] for o in occurrences if o["node_id"]==target),default=0)+1
-            occ=managed_occurrence_id(sprint,revision,target,generation,ids)
-            create_assignment(store,c,state,archive,domain,node_id=target,occurrence=occ,revision=revision,
-                source_kind="integration_result" if divergent else "accepted_result",result_keys=keys,
-                artifact=artifact,head=head,policy=policies.get(target))
-            occurrences.append({"occurrence_id":occ,"node_id":target,"generation":generation,"state":"active",
-                                "graph_revision":revision,"trigger_token_ids":ids})
-            for token in selected:
-                token.update(status="consumed",consumed_by_occurrence_id=occ,target_graph_revision=revision)
-            if divergent:
-                iid=managed_integration_id(sprint,revision,target,ids)
-                wid=managed_integration_workspace_id(sprint,revision,target,ids)
-                state["integration_workspaces"].append({"workspace_artifact_id":wid,"integration_id":iid,
-                    "base_commit":inputs[0][1],"head_commit":head,"artifact_status":"completed",
-                    "mirror_storage_key":archive["repository"]["mirror_storage_key"]})
-                domain["integrations"].append({"id":iid,"artifact":artifact,"head":head,"tokens":ids})
-            save(c,state,domain,{"kind":"ASSIGNMENT_SCHEDULED","node":target,"occurrence":occ})
+            schedule_join(store,c,state,archive,domain,target=target,selected=selected,
+                          inputs=inputs,artifact=artifact,head=head,policy=policies.get(target))
             return True
         if not state["active_assignment_ids"] and not any(t["status"]=="available" for t in tokens):
             terminal=[_node(domain,t["target_graph_revision"],t["target_node_id"]).get("status")
@@ -357,6 +370,44 @@ def reconcile_one(store,project,sprint,policies):
                 save(c,state,domain,{"kind":"SPRINT_TERMINAL","status":state["legacy_status"]})
                 return True
         return False
+
+
+def resolve_integration(store,project,sprint,target,bundle,*,policy=None):
+    """Operator-approved conflict resolution, bound to original parent tokens.
+
+    No implicit graph repair or overwritten input commits. For merge_no_ff
+    nodes, a manually resolved bundle must contain every original parent.
+    """
+    with store.connect() as c:
+        c.execute("BEGIN IMMEDIATE")
+        state,archive,domain=load(c,project,sprint)
+        blockers=[b for b in domain["blockers"] if b.get("target")==target]
+        _require(len(blockers)==1 and blockers[0]["reason"]=="INTEGRATION_CONFLICT",
+                 "target has no merge conflict eligible for resolution")
+        _require(_node(domain,domain["graph_revision"],target)["workspace"].get("join_strategy")=="merge_no_ff",
+                 "graph does not authorize an integration merge")
+        selected=ManagedContinuityRuntime._ready_tokens(domain,target)
+        _require([t["token_id"] for t in selected]==blockers[0]["tokens"],"original integration tokens changed")
+        inputs=[input_bundle(store,c,state,domain,t["result_key"]) for t in selected]
+        with bundle_repo(bundle,scratch=store.scratch) as (repo,head):
+            for _,parent in inputs:
+                git(repo,"merge-base","--is-ancestor",parent,head)
+        artifact,head=install_bundle(store,bundle)
+        domain["blockers"].remove(blockers[0])
+        schedule_join(store,c,state,archive,domain,target=target,selected=selected,inputs=inputs,
+                      artifact=artifact,head=head,policy=policy)
+        return {"integration_head":head}
+
+
+def retry_integration(store,project,sprint,target):
+    with store.connect() as c:
+        c.execute("BEGIN IMMEDIATE")
+        state,archive,domain=load(c,project,sprint)
+        blockers=[b for b in domain["blockers"] if b.get("target")==target]
+        _require(len(blockers)==1 and blockers[0]["reason"]=="INTEGRATION_ARTIFACT_UNAVAILABLE",
+                 "only unavailable artifact errors may be retried without a resolution")
+        domain["blockers"].remove(blockers[0])
+        save(c,state,domain,{"kind":"INTEGRATION_RETRY","target":target})
 
 
 def reconcile(store,config,result_root,*,limit=16):

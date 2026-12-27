@@ -38,6 +38,8 @@ def git_env():
 
 def git(root, *args, env=None, allowed=(0,), timeout=600):
     proc = subprocess.run(["git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false",
+                           "-c", "pack.windowMemory=32m", "-c", "pack.threads=1",
+                           "-c", "core.deltaBaseCacheLimit=16m",
                            "-C", str(root), *args], env=env or git_env(), stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
     if proc.returncode not in allowed:
@@ -55,7 +57,7 @@ def scan_history(repo, *revisions):
     """
     findings = []
     count = 0
-    with tempfile.TemporaryFile() as inventory:
+    with tempfile.TemporaryFile(dir=repo) as inventory:
         command = ["git", "-C", str(repo), "rev-list", "--objects", "--no-object-names", *revisions]
         p = subprocess.run(command, env=git_env(), stdin=subprocess.DEVNULL, stdout=inventory,
                            stderr=subprocess.DEVNULL, timeout=600)
@@ -106,9 +108,9 @@ def write_report(path, report):
         os.fsync(f.fileno())
 
 
-def scan_bundle(bundle, *, expected_head=None):
+def scan_bundle(bundle, *, expected_head=None, scratch=None):
     """Never inspect worker Git config; import a self-contained object bundle."""
-    with tempfile.TemporaryDirectory(prefix="v3-history-") as name:
+    with tempfile.TemporaryDirectory(prefix="v3-history-",dir=scratch) as name:
         repo = Path(name)
         heads = git(repo, "bundle", "list-heads", str(Path(bundle).absolute())).stdout.decode("ascii").splitlines()
         head = [line.split()[0] for line in heads if line.split()[1:] == ["HEAD"]]

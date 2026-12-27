@@ -275,6 +275,19 @@ def _project_state(state, policy, artifacts):
     return state3, used
 
 
+def _verified_legacy_mirror(state, *, required=True):
+    repository=state["repository"]
+    path=Path(repository["mirror_path"])
+    if not path.exists() and not required:
+        return None
+    expected=(Path(state["runtime_config"]["managed_root"]).resolve(strict=True) /
+              "repositories" / (repository["mirror_storage_key"] + ".git"))
+    mirror=path.resolve(strict=True)
+    _require(mirror == expected and _git(mirror,"rev-parse","--is-bare-repository")=="true",
+             "legacy result mirror identity mismatch")
+    return mirror
+
+
 def _legacy_result_artifacts(state, projected, artifacts):
     """Carry exact commits needed by unfinished legacy review/join tokens.
 
@@ -298,12 +311,8 @@ def _legacy_result_artifacts(state, projected, artifacts):
             artifact = w["artifact"]
         else:
             from .managed_git_safety import git
-            mirror = Path(state["repository"]["mirror_path"]).resolve(strict=True)
-            mirror_root = (Path(state["runtime_config"]["managed_root"]) / "repositories").resolve(strict=True)
-            _require(mirror == mirror_root / (state["repository"]["mirror_storage_key"] + ".git")
-                     and _git(mirror, "rev-parse", "--is-bare-repository") == "true",
-                     "legacy result mirror identity mismatch")
-            with tempfile.TemporaryDirectory(prefix="v3-legacy-result-") as temp:
+            mirror = _verified_legacy_mirror(state)
+            with tempfile.TemporaryDirectory(prefix="v3-legacy-result-",dir=artifacts.parent) as temp:
                 repo = Path(temp)
                 git(repo, "init", "--bare", "--template=", "--object-format=" + ("sha256" if len(head)==64 else "sha1"))
                 git(repo, "fetch", "--no-tags", str(mirror), head + ":refs/heads/result")
@@ -368,7 +377,7 @@ def export_legacy(database, output, policy, *, writers_stopped=False, git_histor
     _require(git_history_reviewed is True, "review committed Git history for embedded credentials before export")
     from .managed_import import ManagedImportStore
     from .managed_cutover_preflight import verify_quiescent
-    from .managed_git_safety import scan_bundle, write_report, HistoryBlocked
+    from .managed_git_safety import scan_bundle, scan_history, write_report, HistoryBlocked
     database, output = Path(database).absolute(), Path(output).absolute()
     _require(database.is_file() and not output.exists(), "source DB missing or output already exists")
     store = ManagedImportStore(database)
@@ -378,7 +387,7 @@ def export_legacy(database, output, policy, *, writers_stopped=False, git_histor
     try:
         artifacts = staging / "artifacts"
         artifacts.mkdir(mode=0o700)
-        items, used, expected_leases = [], set(), set()
+        items, used, expected_leases, mirrors = [], set(), set(), {}
         with closing(store._connect()) as con:
             con.execute("BEGIN IMMEDIATE")
             _require(not con.execute("SELECT 1 FROM managed_process_owners WHERE state NOT IN ('STOPPED','FAILED')").fetchone()
@@ -393,6 +402,9 @@ def export_legacy(database, output, policy, *, writers_stopped=False, git_histor
                 _require(not store._runtime_row_issues(control, row, state, require_indexed=False),
                          "legacy runtime schema or invariant invalid")
                 _source_projection(con, state)
+                mirror=_verified_legacy_mirror(state,required=state["status"]=="active")
+                if mirror:
+                    mirrors[state["repository"]["mirror_storage_key"]]=mirror
                 expected_leases.update(l["lease_id"] for l in state["branch_leases"]
                                        if l["mode"] == "write" and l["status"] == "active")
                 v3, mapped = _project_state(state, policy, artifacts)
@@ -429,9 +441,11 @@ def export_legacy(database, output, policy, *, writers_stopped=False, git_histor
             _require(expected_leases == indexed, "orphan or missing active source branch lease")
             scans = []
             for bundle in sorted(artifacts.glob("*.bundle")):
-                report = scan_bundle(bundle)
+                report = scan_bundle(bundle,scratch=staging)
                 scans.append({"artifact": bundle.stem, **report})
-            report = {"clean": all(s["clean"] for s in scans), "bundles": scans}
+            mirror_scans=[{"mirror":key,**scan_history(mirror,"--all")} for key,mirror in sorted(mirrors.items())]
+            report = {"clean": all(s["clean"] for s in scans+mirror_scans), "bundles": scans,
+                      "mirrors": mirror_scans}
             write_report(scan_report, report)
             if not report["clean"]:
                 raise HistoryBlocked(report)
@@ -464,6 +478,9 @@ class RuntimeStore:
         self.root, self.artifacts = Path(root), Path(artifacts)
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.artifacts.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.scratch=self.root / ".scratch"
+        self.scratch.mkdir(mode=0o700,exist_ok=True)
+        _require(not self.scratch.is_symlink() and self.scratch.is_dir(),"invalid private Git scratch directory")
         self.path = self.root / DB_NAME
         with self.connect() as c:
             c.executescript("""
@@ -584,7 +601,7 @@ class RuntimeStore:
                             from .managed_git_safety import scan_bundle, HistoryBlocked
                             bundle = _safe_file(source / "artifacts", w["artifact"] + ".bundle")
                             _require(file_digest(bundle) == w["artifact"], "package bundle corrupt")
-                            report = scan_bundle(bundle, expected_head=w["head"])
+                            report = scan_bundle(bundle, expected_head=w["head"],scratch=self.scratch)
                             if not report["clean"]:
                                 raise HistoryBlocked(report)
                             scanned.add((w["artifact"],w["head"]))
@@ -596,7 +613,7 @@ class RuntimeStore:
                              receipt["assignment_id"]==result["assignment_id"],"legacy result lineage mismatch")
                     bundle = _safe_file(source / "artifacts",result["artifact"]+".bundle")
                     _require(file_digest(bundle)==result["artifact"],"legacy result artifact corrupt")
-                    report=scan_bundle(bundle,expected_head=result["head"])
+                    report=scan_bundle(bundle,expected_head=result["head"],scratch=self.scratch)
                     if not report["clean"]:
                         raise HistoryBlocked(report)
                     self._install_artifact(source / "artifacts",result["artifact"])
@@ -760,12 +777,14 @@ def main():
     preflight = stages.add_parser("preflight")
     preflight.add_argument("--database", type=Path, required=True)
     preflight.add_argument("--stop-service", action="append", default=[])
-    for name in ("import", "dispatch", "status", "enqueue", "checkpoints", "workflow-status", "submit-result", "submit-review", "publish"):
+    for name in ("import", "dispatch", "status", "enqueue", "checkpoints", "workflow-status", "submit-result", "submit-review", "publish", "retry-publication", "resolve-integration", "retry-integration"):
         cmd = stages.add_parser(name)
         cmd.add_argument("--root", type=Path, default=Path("/managed-v3"))
         cmd.add_argument("--artifacts", type=Path, default=Path("/managed-artifacts"))
         if name == "import":
             cmd.add_argument("--source", type=Path, required=True)
+        elif name == "retry-publication":
+            cmd.add_argument("publication_id")
         elif name in ("dispatch", "publish"):
             cmd.add_argument("--loop", action="store_true")
             cmd.add_argument("--config", type=Path)
@@ -782,6 +801,11 @@ def main():
                 cmd.add_argument("outcome")
                 cmd.add_argument("--bundle", type=Path)
                 cmd.add_argument("--results", type=Path, default=Path("/managed-results"))
+            elif name in ("resolve-integration","retry-integration"):
+                cmd.add_argument("target")
+                if name == "resolve-integration":
+                    cmd.add_argument("--bundle",type=Path,required=True)
+                    cmd.add_argument("--config",type=Path)
             elif name == "submit-review":
                 cmd.add_argument("review")
                 cmd.add_argument("reviewer")
@@ -803,7 +827,7 @@ def main():
         return
     store = RuntimeStore(args.root, args.artifacts)
     from . import managed_v3_workflow as workflow
-    from .managed_v3_publication import publish_once
+    from .managed_v3_publication import publish_once, retry_publication
     if args.command == "import":
         result = store.import_package(args.source)
     elif args.command == "status":
@@ -812,10 +836,20 @@ def main():
         result = store.enqueue(args.project, args.sprint, args.assignment, read_json(args.policy))
     elif args.command == "checkpoints":
         result = store.checkpoints(args.project, args.sprint, after=args.after, limit=args.limit)
+    elif args.command == "retry-publication":
+        retry_publication(store,args.publication_id)
+        result = {"retry":True}
     elif args.command == "workflow-status":
         result = workflow.status(store,args.project,args.sprint)
     elif args.command == "submit-result":
         result = workflow.submit_result(store,args.project,args.sprint,args.assignment,args.outcome,bundle=args.bundle,result_root=args.results)
+    elif args.command == "resolve-integration":
+        config = read_json(args.config) if args.config else {}
+        result = workflow.resolve_integration(store,args.project,args.sprint,args.target,args.bundle,
+                                               policy=config.get("nodes",{}).get(args.target))
+    elif args.command == "retry-integration":
+        workflow.retry_integration(store,args.project,args.sprint,args.target)
+        result={"retry":True}
     elif args.command == "submit-review":
         config = read_json(args.config) if args.config else {}
         feedback = args.feedback_file.read_text(encoding="utf-8") if args.feedback_file else ""
