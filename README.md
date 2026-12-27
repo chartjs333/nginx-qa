@@ -36,6 +36,13 @@ Open http://localhost:8025. No separate Python, SQLite, PostgreSQL or Redis
 installation is needed. See [Docker quickstart](docs/DOCKER.md) for data
 persistence, configuration, and deployment limitations.
 
+### Server Edition (PostgreSQL + Redis)
+
+For a multi-replica single-host server, use the separate
+[Server Edition deployment guide](docs/SERVER_EDITION.md). It includes NGINX,
+PostgreSQL, Redis wakeups, Prometheus/Grafana, offline legacy import, and
+verified backup/restore. It uses separate volumes from the SQLite quickstart.
+
 ### Native Windows launcher
 
 On Windows:

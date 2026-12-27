@@ -1,0 +1,17 @@
+global:
+  scrape_interval: 15s
+  scrape_timeout: 10s
+scrape_configs:
+  - job_name: nginx-qa-server
+    static_configs:
+      - targets: ["metrics:9100"]
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+  - job_name: nginx-qa-app
+    metrics_path: /internal/metrics
+    dns_sd_configs:
+      - names: ["app"]
+        type: A
+        port: 8025
+        refresh_interval: 15s

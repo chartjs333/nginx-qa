@@ -1,0 +1,176 @@
+name: Server Edition Compose qualification
+
+on:
+  push:
+    paths:
+      - compose.server.yaml
+      - Dockerfile.server
+      - ".dockerignore"
+      - "deploy/server/**"
+      - "server_*.py"
+      - "tools/migrate_registry_*.py"
+      - tools/create_server_env.py
+      - tools/smoke_server_compose.py
+      - tools/smoke_docker_compose.py
+      - tools/benchmark_registry_ack.py
+      - "nginx_qa/**"
+      - main.py
+      - requirements-postgres.txt
+      - requirements.txt
+      - tests/test_server_admin.py
+      - .github/workflows/server-compose.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  server-compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      COMPOSE_PROJECT_NAME: nginxqa-server-ci
+      COMPOSE_FILE: compose.server.yaml
+      COMPOSE_ENV_FILES: .env.server
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Generate isolated credentials and offline 434 MB fixture
+        run: |
+          python -m pip install psutil
+          python tools/create_server_env.py
+          python -m tools.smoke_server_compose fixture --state "$RUNNER_TEMP/legacy"
+          chmod -R a+rX "$RUNNER_TEMP/legacy"
+          sha256sum "$RUNNER_TEMP/legacy/port_git_map.json" > "$RUNNER_TEMP/source.sha256"
+      - name: Validate config, run offline tests and build Server Edition
+        run: |
+          python -m unittest discover -s tests -p test_server_admin.py -v
+          docker compose config --quiet
+          docker compose build bootstrap
+          docker compose up -d --wait --wait-timeout 120 postgres redis
+      - name: Import 434 MB and verify authoritative rows
+        run: |
+          set -o pipefail
+          docker compose run --rm -T --no-deps -v "$RUNNER_TEMP/legacy:/import:ro" bootstrap import --source /import --writers-stopped | tee import-report.json
+          sha256sum -c "$RUNNER_TEMP/source.sha256"
+          python -c 'import json; d=json.load(open("import-report.json")); assert d["source_bytes"]==434000000 and d["postgres"]["activated"] and len(d["postgres"]["verified_tables"])==14; assert d["postgres"]["verified_tables"]["runtime_queue_items"]["rows"]==1 and d["postgres"]["verified_tables"]["runtime_scheduled_tasks"]["rows"]==1 and d["postgres"]["verified_tables"]["runtime_history"]["rows"]==1'
+          docker compose run --rm -T --no-deps bootstrap status > status.json
+          python -c 'import json; d=json.load(open("status.json")); assert d["projects"]==100 and d["source_bytes"]==434000000'
+          test "$(docker compose exec -T postgres psql -U postgres -d postgres -tAc "SELECT rolsuper FROM pg_roles WHERE rolname='nginxqa'")" = f
+      - name: Start NGINX, two app replicas, relay and monitoring
+        run: |
+          docker compose up -d --wait --wait-timeout 180
+          test "$(docker compose ps -q app | wc -l)" -eq 2
+          python -m tools.smoke_server_compose import
+          python tools/smoke_docker_compose.py claim --state "$RUNNER_TEMP/delivery.json"
+          docker compose restart app
+          docker compose up -d --wait --wait-timeout 180
+          python tools/smoke_docker_compose.py verify --state "$RUNNER_TEMP/delivery.json"
+      - name: NGINX HTTP load test (1000 POST/GET/ACK cycles)
+        run: |
+          set -o pipefail
+          python -m tools.smoke_server_compose load --tasks 1000 --concurrency 8 | tee load-results.json
+          docker stats --no-stream > container-memory.txt
+      - name: Verify monitoring and provisioned dashboard
+        run: |
+          python - <<'PY'
+          import base64, json, time, urllib.parse, urllib.request
+          from pathlib import Path
+          def query(expr):
+              url = "http://127.0.0.1:9090/api/v1/query?" + urllib.parse.urlencode({"query": expr})
+              with urllib.request.urlopen(url, timeout=10) as r:
+                  rows=json.load(r)["data"]["result"]
+                  return [float(row["value"][1]) for row in rows]
+          for _ in range(30):
+              try:
+                  probes = {name: query("nginxqa_"+name+"_up") for name in ("postgres","redis","http","nginx")}
+                  assert all(v == [1] for v in probes.values()), probes
+                  assert query('sum(up{job="nginx-qa-app"})') == [2]
+                  assert query("nginxqa_redis_wakeup_entries")[0] > 0
+                  assert len(query('process_resident_memory_bytes{job="nginx-qa-app"}')) == 2
+                  password = dict(line.split("=",1) for line in Path(".env.server").read_text().splitlines())["NGINX_QA_GRAFANA_PASSWORD"]
+                  auth=base64.b64encode(("admin:"+password).encode()).decode()
+                  req=urllib.request.Request("http://127.0.0.1:3000/api/dashboards/uid/nginxqa-server", headers={"Authorization":"Basic "+auth})
+                  with urllib.request.urlopen(req, timeout=10) as r:
+                      assert json.load(r)["dashboard"]["uid"] == "nginxqa-server"
+                  print("Prometheus probes, both app replica metrics, Redis wakeups, Grafana dashboard verified")
+                  break
+              except Exception:
+                  time.sleep(5)
+          else:
+              raise RuntimeError("Monitoring did not become healthy")
+          PY
+      - name: Redis outage preserves authoritative delivery
+        run: |
+          docker compose stop redis
+          python -m tools.smoke_server_compose load --tasks 20 --concurrency 4
+          docker compose up -d --wait --wait-timeout 120 redis
+      - name: Refuse backup while live; take verified offline backup
+        run: |
+          set -o pipefail
+          if docker compose run --rm -T --no-deps bootstrap backup --name must-refuse; then
+            echo "Backup accepted despite active writers"; exit 1
+          fi
+          python -m tools.smoke_server_compose backup-seed --state "$RUNNER_TEMP/backup-task.json"
+          docker compose stop nginx app relay metrics
+          docker compose run --rm -T --no-deps bootstrap backup --name qualification | tee backup-report.json
+          mkdir "$RUNNER_TEMP/restore"
+          docker compose run --rm -T --no-deps bootstrap export qualification > "$RUNNER_TEMP/restore/backup.tar.gz"
+          chmod a+rX "$RUNNER_TEMP/restore" "$RUNNER_TEMP/restore/backup.tar.gz"
+          python - "$RUNNER_TEMP/restore/backup.tar.gz" <<'PY'
+          import hashlib,json,sys
+          with open(sys.argv[1],"rb") as f:
+              assert hashlib.file_digest(f,"sha256").hexdigest() == json.load(open("backup-report.json"))["sha256"]
+          PY
+      - name: Restore to a separate fresh PostgreSQL and Docker volume
+        env:
+          COMPOSE_PROJECT_NAME: nginxqa-restored-ci
+          NGINX_QA_SERVER_PORT: "18025"
+          NGINX_QA_REPLICAS: "1"
+        run: |
+          set -o pipefail
+          docker compose up -d --wait --wait-timeout 120 postgres redis
+          docker compose run --rm -T --no-deps -v "$RUNNER_TEMP/restore:/import:ro" bootstrap restore --archive /import/backup.tar.gz --confirm-empty | tee restore-report.json
+          docker compose up -d --wait --wait-timeout 180 nginx relay
+          docker compose run --rm -T --no-deps bootstrap status > restored-status.json
+          python -c 'import json; a=json.load(open("status.json")); b=json.load(open("restored-status.json")); assert a["authority_id"]==b["authority_id"] and b["projects"]==100 and b["source_bytes"]==434000000'
+          python -m tools.smoke_server_compose backup-verify --url http://127.0.0.1:18025 --state "$RUNNER_TEMP/backup-task.json"
+      - name: Fresh empty initialization and idempotence
+        env:
+          COMPOSE_PROJECT_NAME: nginxqa-fresh-ci
+        run: |
+          docker compose up -d --wait --wait-timeout 120 postgres
+          docker compose run --rm -T --no-deps bootstrap init
+          docker compose run --rm -T --no-deps bootstrap init
+          docker compose run --rm -T --no-deps bootstrap status > fresh-status.json
+          python -c 'import json; d=json.load(open("fresh-status.json")); assert d["projects"]==0 and not any(d["queues"].values())'
+      - name: Show logs on failure
+        if: failure()
+        run: |
+          docker compose logs --no-color --tail=100
+          COMPOSE_PROJECT_NAME=nginxqa-restored-ci docker compose logs --no-color --tail=100
+          COMPOSE_PROJECT_NAME=nginxqa-fresh-ci docker compose logs --no-color --tail=100
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: server-edition-qualification
+          path: |
+            import-report.json
+            status.json
+            load-results.json
+            container-memory.txt
+            backup-report.json
+            restore-report.json
+            restored-status.json
+            fresh-status.json
+          if-no-files-found: ignore
+      - name: Remove isolated CI volumes
+        if: always()
+        run: |
+          docker compose down -v --remove-orphans
+          COMPOSE_PROJECT_NAME=nginxqa-restored-ci docker compose down -v --remove-orphans
+          COMPOSE_PROJECT_NAME=nginxqa-fresh-ci docker compose down -v --remove-orphans

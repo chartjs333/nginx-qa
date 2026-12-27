@@ -1,0 +1,171 @@
+# Explicitly separate from the SQLite quickstart; never share its volumes.
+x-server: &server
+  image: nginxqa-server:local
+  build:
+    context: .
+    dockerfile: Dockerfile.server
+  user: "10001:10001"
+  init: true
+  read_only: true
+  tmpfs:
+    - /tmp
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  environment: &server-env
+    NGINX_QA_DB_PASSWORD: "${NGINX_QA_DB_PASSWORD:?set NGINX_QA_DB_PASSWORD in .env.server}"
+    NGINX_QA_REDIS_PASSWORD: "${NGINX_QA_REDIS_PASSWORD:?set NGINX_QA_REDIS_PASSWORD in .env.server}"
+    NGINX_QA_WORKERS: "${NGINX_QA_WORKERS:-1}"
+    NGINX_QA_REDIS_WAIT_SECONDS: "1"
+    NGINX_QA_REQUIRE_QUEUE_ACK: "1"
+    NGINX_QA_DISABLE_TELEGRAM: "1"
+    NGINX_QA_DISABLE_TUNNEL: "1"
+    CLOUDFLARED_QUICK_TUNNEL: "0"
+  volumes:
+    - server-data:/data
+  networks:
+    - backend
+
+services:
+  postgres:
+    image: postgres:16-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: postgres
+      POSTGRES_PASSWORD: "${NGINX_QA_DB_ADMIN_PASSWORD:?set NGINX_QA_DB_ADMIN_PASSWORD in .env.server}"
+      NGINX_QA_DB_PASSWORD: "${NGINX_QA_DB_PASSWORD:?set NGINX_QA_DB_PASSWORD in .env.server}"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./deploy/server/postgres/10-app-role.sh:/docker-entrypoint-initdb.d/10-app-role.sh:ro
+    networks: [backend]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    stop_grace_period: 60s
+
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    environment:
+      REDIS_PASSWORD: "${NGINX_QA_REDIS_PASSWORD:?set NGINX_QA_REDIS_PASSWORD in .env.server}"
+    command: ["/bin/sh", "-ec", "exec redis-server --requirepass \"$$REDIS_PASSWORD\" --save '' --appendonly no --maxmemory 64mb --maxmemory-policy allkeys-lru"]
+    networks: [backend]
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -qx PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  bootstrap:
+    <<: *server
+    command: ["init"]
+    restart: "no"
+    volumes:
+      - server-data:/data
+      - server-backups:/backups
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  app:
+    <<: *server
+    command: ["serve"]
+    restart: unless-stopped
+    deploy:
+      replicas: ${NGINX_QA_REPLICAS:-2}
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8025/queues?limit=1', timeout=5).close()"]
+      interval: 10s
+      timeout: 8s
+      retries: 12
+      start_period: 30s
+    stop_grace_period: 45s
+    networks: [backend, frontend]
+
+  relay:
+    <<: *server
+    command: ["relay"]
+    restart: unless-stopped
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    stop_grace_period: 15s
+
+  nginx:
+    image: nginx:1.28-alpine
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${NGINX_QA_SERVER_PORT:-8025}:8025"
+    volumes:
+      - ./deploy/server/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    networks: [frontend]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null 'http://127.0.0.1:8025/queues?limit=1'"]
+      interval: 10s
+      timeout: 8s
+      retries: 10
+
+  metrics:
+    <<: *server
+    command: ["metrics"]
+    restart: unless-stopped
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+    networks: [backend, frontend, monitoring]
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    restart: unless-stopped
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.path=/prometheus", "--storage.tsdb.retention.time=7d", "--storage.tsdb.retention.size=1GB"]
+    ports:
+      - "127.0.0.1:${NGINX_QA_PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - ./deploy/server/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    networks: [monitoring, frontend]
+
+  grafana:
+    image: grafana/grafana:12.1.1
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: "${NGINX_QA_GRAFANA_PASSWORD:?set NGINX_QA_GRAFANA_PASSWORD in .env.server}"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+    ports:
+      - "127.0.0.1:${NGINX_QA_GRAFANA_PORT:-3000}:3000"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./deploy/server/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/server/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    networks: [monitoring]
+    depends_on:
+      - prometheus
+
+networks:
+  backend:
+    internal: true
+  frontend:
+  monitoring:
+
+volumes:
+  server-data:
+  postgres-data:
+  server-backups:
+  prometheus-data:
+  grafana-data:

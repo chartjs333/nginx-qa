@@ -14,7 +14,7 @@ from pathlib import Path
 import os
 import time
 
-from .transactional_registry import _identity, _json
+from .transactional_registry import _identity, _json, _registry_atomic
 
 QUEUE_NAMES = ("work", "test", "work-design", "test-design", "worker-all",
                "tester-all", "consultant-all")
@@ -527,6 +527,11 @@ class RuntimeStore:
         # The task is always claimed via the ordinary SQL transaction.
         if result is not None or not hasattr(self.registry, "authority_id"):
             return result
+        # Compound dispatch joins an outer registry transaction and may hold
+        # file/advisory/row locks. Never wait on Redis underneath that barrier;
+        # the caller can safely retry SQL after releasing its transaction.
+        if getattr(_registry_atomic, "connection", None) is not None:
+            return None
         from .redis_wakeup import URL_ENV, wait_hint_sync
         url = os.environ.get(URL_ENV, "")
         wait = min(5.0, max(0.0, float(os.environ.get("NGINX_QA_REDIS_WAIT_SECONDS", "0"))))

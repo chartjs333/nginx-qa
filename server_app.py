@@ -1,0 +1,28 @@
+"""ASGI entry point for the Server Edition (shared PostgreSQL authority)."""
+from docker_bootstrap import state_root
+from server_admin import bind_application, checked_store
+
+root = state_root()
+application = bind_application(root)
+checked_store(root)
+app = application.app
+
+# Prometheus scrapes the internal replica IPs directly. The reverse proxy
+# explicitly blocks this route. With one worker per replica RSS is per process;
+# multiple workers in a replica cannot be aggregated by this endpoint.
+@app.get("/internal/metrics", include_in_schema=False)
+def process_metrics():
+    import os
+    import resource
+    from pathlib import Path
+    from fastapi.responses import PlainTextResponse
+
+    rss = int(Path("/proc/self/statm").read_text().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+    usage = resource.getrusage(resource.RUSAGE_SELF)
+    return PlainTextResponse(
+        "# TYPE process_resident_memory_bytes gauge\n"
+        f"process_resident_memory_bytes {rss}\n"
+        "# TYPE process_cpu_seconds_total counter\n"
+        f"process_cpu_seconds_total {usage.ru_utime + usage.ru_stime}\n",
+        media_type="text/plain; version=0.0.4",
+    )
