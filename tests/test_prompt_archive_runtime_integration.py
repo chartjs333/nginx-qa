@@ -51,6 +51,26 @@ class PromptArchiveRuntimeIntegrationTests(unittest.TestCase):
         self.prompt_root = self.root / "prompt"
         self.archive_root = self.root / "archive"
         self.prompt_root.mkdir()
+        (self.prompt_root / "agents").mkdir()
+        # The archive checks that every configured protected root exists.
+        # Never depend on an operator's D:\Prompt folder or settings file.
+        defaults = patch.multiple(
+            main,
+            DEFAULT_SEQUENTIAL_PROMPT_DIRECTORY_TEMPLATE=str(
+                self.prompt_root / "{repository}"
+            ),
+            DEFAULT_SEQUENTIAL_AGENT_LATEST_FILE_TEMPLATE=str(
+                self.prompt_root / "agents" / "{repository}_{agent_phone}-latest.prompt"
+            ),
+        )
+        defaults.start()
+        self.addCleanup(defaults.stop)
+        settings = patch.object(
+            main, "sequential_prompt_settings_path",
+            return_value=self.root / "prompt-settings.json",
+        )
+        settings.start()
+        self.addCleanup(settings.stop)
         self.original_runtime = main.prompt_archive_runtime
         self.original_receipt_path = main.prompt_archive_occurrence_receipt_path
         self.project_prompt_resolver = patch.object(

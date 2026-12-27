@@ -12,6 +12,7 @@ from nginx_qa.runtime_sqlite import RuntimeStore
 from nginx_qa.redis_wakeup import URL_ENV, client, relay_once, stream_key
 from tests.test_runtime_sqlite import SQLiteFixture, KEY, OTHER, queue_item, task
 from tests import test_runtime_delivery as delivery_tests
+from tests import test_runtime_sqlite as sqlite_tests
 from tests.test_runtime_delivery import event_factory
 from tools.migrate_registry_postgres import migrate
 
@@ -108,6 +109,7 @@ class PgFixture(SQLiteFixture):
 
 @unittest.skipUnless(DSN, "real PostgreSQL service not configured")
 class PostgresTests(PgFixture, unittest.TestCase):
+    test_sequential_equal_timestamps_preserve_reviewer_fifo = sqlite_tests.RegistryViewTests.test_sequential_equal_timestamps_preserve_reviewer_fifo
     test_telegram_history_metadata_without_project_hydration = NotificationProjectionTests.test_telegram_history_metadata_without_project_hydration
     test_old_metadata_projection_backfills_one_project_at_a_time = NotificationProjectionTests.test_old_metadata_projection_backfills_one_project_at_a_time
     claim = delivery_tests.DeliveryTests.claim

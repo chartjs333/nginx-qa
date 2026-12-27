@@ -96,6 +96,19 @@ class SQLiteFixture:
 
 
 class RegistryViewTests(SQLiteFixture,unittest.TestCase):
+    def test_sequential_equal_timestamps_preserve_reviewer_fifo(self):
+        with self.registry.transaction(write=True) as con:
+            for key, kind in (("z-reviewer", "reviewer_bootstrap"),
+                              ("a-reviewer", "reviewer_bootstrap"),
+                              ("builder", "graph_node")):
+                self.runtime.enqueue_in(con, "worker-all", queue_item(
+                    key, identity_kind=kind, sequential_identity_queue=True,
+                    conversation_phone="9002", git_context_key=KEY))
+            items = self.runtime.queue_page_in(con, ("worker-all",),
+                {"conversation_phone": "9002"}, limit=3, order="sequential")
+        self.assertEqual([item["id"] for _, _, item in items],
+                         ["z-reviewer", "a-reviewer", "builder"])
+
     def test_selected_write_never_reads_other_project_or_historical_bodies(self):
         expected = copy.deepcopy(self.config["projects"][KEY])
         expected["agent_assignment"]["revision"] += 1

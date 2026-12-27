@@ -107,7 +107,12 @@ class ForwardingTests(unittest.IsolatedAsyncioTestCase):
                     writer.write(b"c"*32);await writer.drain()
                     seen.append(await reader.readexactly(64))
                     writer.write(b"f"*32);await writer.drain()
-                    seen.append(await reader.read())
+                    try:
+                        seen.append(await reader.read())
+                    except ConnectionResetError:
+                        # Refused handshake closes the socket without sending
+                        # the authenticated request. A reset is also EOF.
+                        pass
                 finally:
                     writer.close()
                     # A forged handshake is deliberately disconnected.

@@ -51,9 +51,17 @@ jobs:
           "TMPDIR=$scratch" >> $env:GITHUB_ENV
           git config --global core.autocrlf false
           if ($IsWindows) {
-            # The PSC exact-head benchmark explicitly rejects arbitrary Git
-            # config (including checkout's gc.auto and branch sections).
-            # This is an ephemeral CI checkout, not the user's Git config.
+            # The PSC runner intentionally rejects non-ordinary Git metadata.
+            # Exercise it on a separate, ordinary clone, not the Actions-
+            # managed checkout. Preserve the exact commit and full ancestry.
+            $candidate = Join-Path $env:RUNNER_TEMP "candidate"
+            git clone --no-local --no-hardlinks --no-tags $env:GITHUB_WORKSPACE $candidate
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            git -C $candidate checkout --detach $env:GITHUB_SHA
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            "QA_REGRESSION_ROOT=$candidate" >> $env:GITHUB_ENV
+            # The strict PSC Git reader accepts only this known config.
+            # Never rewrite the user's checkout or relax the benchmark guard.
             $config = @'
           [core]
             repositoryformatversion = 0
@@ -67,7 +75,7 @@ jobs:
             url = https://github.com/chartjs333/nginx-qa.git
             fetch = +refs/heads/*:refs/remotes/origin/*
           '@
-            [IO.File]::WriteAllText((Join-Path (Get-Location) ".git/config"), $config + "`n", [Text.UTF8Encoding]::new($false))
+            [IO.File]::WriteAllText((Join-Path $candidate ".git/config"), $config + "`n", [Text.UTF8Encoding]::new($false))
           }
       - name: Verify frozen archive codec and install dependencies
         shell: pwsh
@@ -79,7 +87,9 @@ jobs:
       - name: Full discovery shard
         shell: pwsh
         run: |
-          micromamba run -n nginx-qa-regression python -u -m tools.run_regression_shard --shards 6 --index ${{ matrix.shard }} 2>&1 | Tee-Object -FilePath regression.log
+          $log = Join-Path $env:GITHUB_WORKSPACE "regression.log"
+          if ($env:QA_REGRESSION_ROOT) { Set-Location $env:QA_REGRESSION_ROOT }
+          micromamba run -n nginx-qa-regression python -u -m tools.run_regression_shard --shards 6 --index ${{ matrix.shard }} 2>&1 | Tee-Object -FilePath $log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}

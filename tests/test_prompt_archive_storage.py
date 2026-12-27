@@ -1112,10 +1112,15 @@ class PromptArchiveStorageTests(unittest.TestCase):
         )
         self.assertEqual(list(outside.iterdir()), [])
         if "swapped" in holder:
-            self.assertEqual(len(list(holder["detached"].glob("*.blob"))), 1)
+            # POSIX permits renaming the pinned directory within the archive.
+            # Only its detached path may contain the verified orphan blob;
+            # the redirected destination and canonical path remain untouched.
+            detached_blobs = list(holder["detached"].glob("*.blob"))
+            self.assertEqual(len(detached_blobs), 1)
+            self.assertEqual(list(root.rglob("*.blob")), detached_blobs)
         else:
             self.assertFalse(holder["detached"].exists())
-        self.assertEqual(list(root.rglob("*.blob")), [])
+            self.assertEqual(list(root.rglob("*.blob")), [])
         self.assertEqual(list(root.rglob("*.tmp")), [])
 
     def test_relocation_after_parent_pin_cannot_write_into_protected_root(self) -> None:

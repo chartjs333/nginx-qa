@@ -156,7 +156,7 @@ class RuntimeStore:
                      "to_agent_id","request_scope","request_id","cycle_id","scope_controlled",
                      "queued_at","identity_kind","assignment_id","sequential_identity")
     QUEUE_ORDER = {"fifo":"rank,position","group":"queued_at,item_id,queue,position",
-                   "sequential":"(identity_kind<>'reviewer_bootstrap'),queued_at,item_id,queue,position"}
+                   "sequential":"(identity_kind<>'reviewer_bootstrap'),queued_at,queue,rank,position,item_id"}
 
     @staticmethod
     def _context(metadata):

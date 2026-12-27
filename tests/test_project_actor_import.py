@@ -3196,11 +3196,25 @@ class ProjectActorImportTests(unittest.IsolatedAsyncioTestCase):
                 },
             ],
         }
-        import_status, imported = await asgi_request(
-            f"/api/v1/projects/{self.PROJECT_PHONE}/agents/import",
-            method="POST",
-            payload=graph_json,
-        )
+        # Force the Windows clock-tie case and UUID order opposite to enqueue
+        # order. The reviewer FIFO must never depend on random UUID sorting.
+        make_item = main.make_queue_item
+
+        def tied_reviewer_item(message, metadata=None):
+            item = make_item(message, metadata)
+            if item["metadata"].get("identity_kind") == "reviewer_bootstrap":
+                item["queued_at"] = "2026-01-02T12:00:00+00:00"
+                item["id"] = ("ffffffff-ffff-4fff-afff-ffffffffffff"
+                              if item["metadata"]["reviewer_index"] == 1
+                              else "00000000-0000-4000-8000-000000000000")
+            return item
+
+        with patch.object(main, "make_queue_item", side_effect=tied_reviewer_item):
+            import_status, imported = await asgi_request(
+                f"/api/v1/projects/{self.PROJECT_PHONE}/agents/import",
+                method="POST",
+                payload=graph_json,
+            )
         self.assertEqual(import_status, 201)
         self.assertIsInstance(imported, dict)
         assert isinstance(imported, dict)

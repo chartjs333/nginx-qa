@@ -1546,6 +1546,11 @@ class PromptArchiveOccurrenceReceiptStore:
         except PromptArchiveStorageError:
             raise
         except OSError:
+            # O_NOFOLLOW | O_DIRECTORY reports ENOTDIR for a symlink on
+            # Linux. Preserve the invalid-reference classification just as
+            # for a redirected leaf; the descriptor is never followed.
+            if _is_redirected(intended):
+                raise _error("PROMPT_ARCHIVE_REFERENCE_INVALID") from None
             raise _error("PROMPT_ARCHIVE_UNAVAILABLE") from None
         child = _PinnedDirectory(intended, descriptor)
         try:

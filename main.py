@@ -35218,9 +35218,9 @@ async def dequeue_sequential_runtime_task(
                 acquired.append(locks[queue_name])
                 previous_queues[queue_name] = deque(queues[queue_name])
 
-            candidates: list[tuple[int, str, str, str, Any]] = []
+            candidates: list[tuple[int, str, str, int, str, Any]] = []
             for queue_name in sorted(GROUP_QUEUE_NAMES):
-                for item in queues[queue_name]:
+                for queue_position, item in enumerate(queues[queue_name]):
                     metadata = queue_item_metadata(item)
                     if (
                         str(metadata.get("conversation_phone") or "").strip()
@@ -35252,16 +35252,20 @@ async def dequeue_sequential_runtime_task(
                                 else 1
                             ),
                             str(queue_item_queued_at(item) or ""),
-                            str(queue_item_id(item) or ""),
                             queue_name,
+                            queue_position,
+                            str(queue_item_id(item) or ""),
                             item,
                         )
                     )
 
             if candidates:
-                _, _, selected_id, selected_queue, selected_item = min(
+                # Equal timestamps are common on Windows. UUIDs are random,
+                # not enqueue order. Keep FIFO position within each queue;
+                # select queue names deterministically across queues.
+                _, _, selected_queue, _, selected_id, selected_item = min(
                     candidates,
-                    key=lambda candidate: (candidate[0], candidate[1], candidate[2]),
+                    key=lambda candidate: candidate[:5],
                 )
                 selected_metadata = queue_item_metadata(selected_item)
                 target_agent = sequential_runtime_target_agent(
