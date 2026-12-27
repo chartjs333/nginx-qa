@@ -3,7 +3,7 @@
   "uid": "nginxqa-server",
   "title": "nginx-qa Server Edition",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "refresh": "15s",
   "time": {
     "from": "now-1h",
@@ -55,6 +55,15 @@
         {
           "refId": "D",
           "expr": "nginxqa_nginx_up",
+          "legendFormat": "__auto",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nginxqa-prometheus"
+          }
+        },
+        {
+          "refId": "E",
+          "expr": "nginxqa_supervisor_up",
           "legendFormat": "__auto",
           "datasource": {
             "type": "prometheus",
@@ -416,6 +425,109 @@
       "fieldConfig": {
         "defaults": {
           "unit": "reqps"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        }
+      }
+    },
+    {
+      "id": 11,
+      "title": "Native supervisor: RAM and limit",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 40
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "nginxqa-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "nginxqa_supervisor_memory_current_bytes",
+          "legendFormat": "cgroup RAM",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nginxqa-prometheus"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "nginxqa_supervisor_memory_limit_bytes",
+          "legendFormat": "RAM limit",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nginxqa-prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        }
+      }
+    },
+    {
+      "id": 12,
+      "title": "Native supervisor: current job and attempts",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 40
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "nginxqa-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "nginxqa_supervisor_job_active",
+          "legendFormat": "active",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nginxqa-prometheus"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "nginxqa_supervisor_job_failed",
+          "legendFormat": "failed",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nginxqa-prometheus"
+          }
+        },
+        {
+          "refId": "C",
+          "expr": "nginxqa_supervisor_attempts",
+          "legendFormat": "attempts",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nginxqa-prometheus"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
         },
         "overrides": []
       },

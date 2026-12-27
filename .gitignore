@@ -49,3 +49,7 @@ server_*.err.log
 Thumbs.db
 .idea/
 .vscode/
+
+# Operator-installed native supervisor jobs are deployment data.
+/deploy/server/supervisor/jobs/*
+!/deploy/server/supervisor/jobs/README.md

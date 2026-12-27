@@ -71,13 +71,64 @@ services:
       postgres:
         condition: service_healthy
 
+  supervisor:
+    image: nginxqa-supervisor:local
+    build:
+      context: .
+      dockerfile: Dockerfile.supervisor
+    # PID 1 is the process-tree fence; do not add init or share the host PID namespace.
+    init: false
+    user: "0:0"
+    restart: unless-stopped
+    read_only: true
+    network_mode: none
+    cgroup: private
+    cpus: "${NGINX_QA_SUPERVISOR_CPUS:-0.5}"
+    mem_limit: "${NGINX_QA_SUPERVISOR_MEMORY_BYTES:-268435456}"
+    memswap_limit: "${NGINX_QA_SUPERVISOR_MEMORY_BYTES:-268435456}"
+    pids_limit: ${NGINX_QA_SUPERVISOR_PIDS:-64}
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID, KILL, CHOWN]
+    security_opt: [no-new-privileges:true]
+    environment:
+      NGINX_QA_SUPERVISOR_CPUS: "${NGINX_QA_SUPERVISOR_CPUS:-0.5}"
+      NGINX_QA_SUPERVISOR_MEMORY_BYTES: "${NGINX_QA_SUPERVISOR_MEMORY_BYTES:-268435456}"
+      NGINX_QA_SUPERVISOR_PIDS: "${NGINX_QA_SUPERVISOR_PIDS:-64}"
+    tmpfs:
+      - /tmp:size=16777216,mode=1777
+    volumes:
+      - supervisor-state:/state
+      - supervisor-control:/control
+      - supervisor-work:/work
+      - ./deploy/server/supervisor/jobs.tsv:/config/jobs.tsv:ro
+      - ./deploy/server/supervisor/jobs:/jobs:ro
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/managed-supervisor", "--ctl", "status"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    stop_grace_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
   app:
     <<: *server
     command: ["serve"]
     restart: unless-stopped
+    environment:
+      <<: *server-env
+      NGINX_QA_SUPERVISOR_TOKEN: "${NGINX_QA_SUPERVISOR_TOKEN:-}"
+    volumes:
+      - server-data:/data
+      - supervisor-control:/control:ro
     deploy:
       replicas: ${NGINX_QA_REPLICAS:-2}
     depends_on:
+      supervisor:
+        condition: service_started
       bootstrap:
         condition: service_completed_successfully
       postgres:
@@ -121,6 +172,9 @@ services:
 
   metrics:
     <<: *server
+    volumes:
+      - server-data:/data
+      - supervisor-control:/control:ro
     command: ["metrics"]
     restart: unless-stopped
     depends_on:
@@ -169,3 +223,6 @@ volumes:
   server-backups:
   prometheus-data:
   grafana-data:
+  supervisor-state:
+  supervisor-control:
+  supervisor-work:

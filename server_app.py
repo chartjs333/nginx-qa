@@ -7,6 +7,9 @@ application = bind_application(root)
 checked_store(root)
 app = application.app
 
+from nginx_qa.native_supervisor_http import router as native_supervisor_router
+app.include_router(native_supervisor_router)
+
 # Prometheus scrapes the internal replica IPs directly. The reverse proxy
 # explicitly blocks this route. With one worker per replica RSS is per process;
 # multiple workers in a replica cannot be aggregated by this endpoint.

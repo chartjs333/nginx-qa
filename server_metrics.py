@@ -77,6 +77,19 @@ def collect():
         emit("nginx_up", 1)
     except Exception:
         emit("nginx_up", 0)
+    try:
+        from nginx_qa.native_supervisor import request
+        supervisor = request("status")
+        emit("supervisor_up", 1)
+        emit("supervisor_job_active", int(supervisor["phase"] in ("pending", "running")))
+        emit("supervisor_job_failed", int(supervisor["phase"] == "failed"))
+        for field in ("attempts", "memory_limit_bytes", "memory_current_bytes",
+                      "cpu_quota_us", "cpu_period_us", "pids_limit"):
+            value = supervisor.get(field)
+            if isinstance(value, int) and value >= 0:
+                emit("supervisor_" + field, value)
+    except Exception:
+        emit("supervisor_up", 0)
     return "\n".join(lines) + "\n"
 
 

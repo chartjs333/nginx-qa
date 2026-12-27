@@ -1,0 +1,17 @@
+FROM gcc:14-bookworm AS build
+WORKDIR /src
+COPY native/managed_supervisor.cpp ./
+RUN g++ -std=c++17 -O2 -Wall -Wextra -Werror -pedantic -D_FORTIFY_SOURCE=2 \
+    -fstack-protector-strong -fPIE -pie -Wl,-z,relro,-z,now \
+    -static-libstdc++ -static-libgcc managed_supervisor.cpp -o /managed-supervisor
+
+FROM debian:bookworm-slim
+RUN groupadd --gid 10001 qa-control \
+    && groupadd --gid 10002 qa-worker \
+    && useradd --uid 10002 --gid 10002 --no-create-home --home-dir /work --shell /usr/sbin/nologin qa-worker \
+    && install -d -m 0700 -o root -g root /state \
+    && install -d -m 0750 -o root -g qa-control /control \
+    && install -d -m 0700 -o qa-worker -g qa-worker /work \
+    && install -d -m 0755 /jobs /config
+COPY --from=build /managed-supervisor /usr/local/bin/managed-supervisor
+ENTRYPOINT ["/usr/local/bin/managed-supervisor"]

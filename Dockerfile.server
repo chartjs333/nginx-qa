@@ -12,7 +12,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 nginxqa \
     && useradd --uid 10001 --gid 10001 --create-home nginxqa \
-    && install -d -m 0700 -o nginxqa -g nginxqa /data /backups
+    && install -d -m 0700 -o nginxqa -g nginxqa /data /backups \
+    && install -d -m 0750 -o root -g nginxqa /control
 COPY --from=pgtools /opt/pg-tools /opt/pg-tools
 RUN LD_LIBRARY_PATH=/opt/pg-tools/lib /opt/pg-tools/bin/pg_dump --version \
     && LD_LIBRARY_PATH=/opt/pg-tools/lib /opt/pg-tools/bin/pg_restore --version

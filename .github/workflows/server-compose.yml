@@ -5,6 +5,11 @@ on:
     paths:
       - compose.server.yaml
       - Dockerfile.server
+      - Dockerfile.supervisor
+      - "native/**"
+      - tools/smoke_native_supervisor.py
+      - tests/test_native_supervisor.py
+      - tests/native_supervisor_probe.c
       - ".dockerignore"
       - "deploy/server/**"
       - "server_*.py"
@@ -41,7 +46,7 @@ jobs:
           python-version: "3.12"
       - name: Generate isolated credentials and offline 434 MB fixture
         run: |
-          python -m pip install psutil
+          python -m pip install psutil httpx -r requirements.txt
           python tools/create_server_env.py
           python -m tools.smoke_server_compose fixture --state "$RUNNER_TEMP/legacy"
           chmod -R a+rX "$RUNNER_TEMP/legacy"
@@ -50,7 +55,11 @@ jobs:
         run: |
           python -m unittest discover -s tests -p test_server_admin.py -v
           docker compose config --quiet
-          docker compose build bootstrap
+          python -m unittest discover -s tests -p test_native_supervisor.py -v
+          gcc -std=c11 -Wall -Wextra -Werror -O2 -static tests/native_supervisor_probe.c -o deploy/server/supervisor/jobs/probe
+          chmod 755 deploy/server/supervisor/jobs/probe
+          printf 'hold\t3\t/jobs/probe\thold\nfail\t3\t/jobs/probe\tfail\ncpu\t3\t/jobs/probe\tcpu\nram\t3\t/jobs/probe\tram\ncomplete\t3\t/jobs/probe\tcomplete\n' > deploy/server/supervisor/jobs.tsv
+          docker compose build bootstrap supervisor
           docker compose up -d --wait --wait-timeout 120 postgres redis
       - name: Import 434 MB and verify authoritative rows
         run: |
@@ -70,6 +79,8 @@ jobs:
           docker compose restart app
           docker compose up -d --wait --wait-timeout 180
           python tools/smoke_docker_compose.py verify --state "$RUNNER_TEMP/delivery.json"
+      - name: Qualify native managed supervisor (real cgroups, recovery, isolation)
+        run: python -m tools.smoke_native_supervisor
       - name: NGINX HTTP load test (1000 POST/GET/ACK cycles)
         run: |
           set -o pipefail
@@ -87,7 +98,7 @@ jobs:
                   return [float(row["value"][1]) for row in rows]
           for _ in range(30):
               try:
-                  probes = {name: query("nginxqa_"+name+"_up") for name in ("postgres","redis","http","nginx")}
+                  probes = {name: query("nginxqa_"+name+"_up") for name in ("postgres","redis","http","nginx","supervisor")}
                   assert all(v == [1] for v in probes.values()), probes
                   assert query('sum(up{job="nginx-qa-app"})') == [2]
                   assert query("nginxqa_redis_wakeup_entries")[0] > 0
@@ -163,6 +174,7 @@ jobs:
             status.json
             load-results.json
             container-memory.txt
+            supervisor-qualification.json
             backup-report.json
             restore-report.json
             restored-status.json

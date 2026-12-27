@@ -27,3 +27,7 @@
 !server_admin.py
 !server_metrics.py
 !tools/migrate_registry_postgres.py
+# Native execution authority only; never include operator jobs or state.
+!Dockerfile.supervisor
+!native/
+!native/managed_supervisor.cpp

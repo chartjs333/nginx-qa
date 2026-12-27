@@ -1,0 +1,2 @@
+# Trusted operator allowlist. TAB-separated: job-id, max-attempts, /jobs/executable, optional arguments.
+# Empty by default: no executable may be launched until explicitly configured.
