@@ -9,6 +9,10 @@ on:
       - "native/**"
       - tools/smoke_native_supervisor.py
       - tools/smoke_native_managed_pool.py
+      - tools/smoke_managed_runtime_v3.py
+      - tests/test_managed_runtime_v3.py
+      - tests/native_v3_workspace_probe.cpp
+      - "schemas/managed-runtime-state-v3.schema.json"
       - tests/test_native_managed_pool.py
       - tests/native_pool_probe.c
       - tests/test_native_supervisor.py
@@ -60,12 +64,13 @@ jobs:
           docker compose config --quiet
           python -m unittest discover -s tests -p test_native_supervisor.py -v
           python -m unittest discover -s tests -p test_native_managed_pool.py -v
+          python -m unittest tests.test_managed_runtime_v3 -v
           gcc -std=c11 -Wall -Wextra -Werror -O2 -static tests/native_supervisor_probe.c -o deploy/server/supervisor/jobs/probe
           chmod 755 deploy/server/supervisor/jobs/probe
           printf 'hold\t3\t/jobs/probe\thold\nfail\t3\t/jobs/probe\tfail\ncpu\t3\t/jobs/probe\tcpu\nram\t3\t/jobs/probe\tram\ncomplete\t3\t/jobs/probe\tcomplete\n' > deploy/server/supervisor/jobs.tsv
           gcc -std=c11 -Wall -Wextra -Werror -O2 -static tests/native_pool_probe.c -o deploy/server/supervisor/jobs/pool-probe
           chmod 755 deploy/server/supervisor/jobs/pool-probe
-          printf 'pool-escape\t3\t/jobs/pool-probe\tescape\npool-isolate\t3\t/jobs/pool-probe\tisolate\npool-fail-once\t3\t/jobs/pool-probe\tfail-once\npool-unhealthy\t3\t/jobs/pool-probe\tunhealthy\npool-cpu\t3\t/jobs/pool-probe\tcpu\npool-ram\t3\t/jobs/pool-probe\tram\n' >> deploy/server/supervisor/jobs.tsv
+          printf 'pool-escape\t3\t/jobs/pool-probe\tescape\npool-isolate\t3\t/jobs/pool-probe\tisolate\npool-fail-once\t3\t/jobs/pool-probe\tfail-once\npool-unhealthy\t3\t/jobs/pool-probe\tunhealthy\npool-cpu\t3\t/jobs/pool-probe\tcpu\npool-ram\t3\t/jobs/pool-probe\tram\npool-v3\t3\t/jobs/pool-probe\tv3\n' >> deploy/server/supervisor/jobs.tsv
           docker compose build bootstrap supervisor
           docker compose up -d --wait --wait-timeout 120 postgres redis
       - name: Import 434 MB and verify authoritative rows
@@ -90,6 +95,8 @@ jobs:
         run: python -m tools.smoke_native_supervisor
       - name: Qualify native managed executor pool (placement, isolation, independent CPU/RAM)
         run: python -m tools.smoke_native_managed_pool
+      - name: Qualify migrated managed v3 sprints on both real C++ executors
+        run: python -m tools.smoke_managed_runtime_v3
       - name: NGINX HTTP load test (1000 POST/GET/ACK cycles)
         run: |
           set -o pipefail
@@ -138,7 +145,7 @@ jobs:
             echo "Backup accepted despite active writers"; exit 1
           fi
           python -m tools.smoke_server_compose backup-seed --state "$RUNNER_TEMP/backup-task.json"
-          docker compose stop nginx app relay metrics
+          docker compose stop nginx app relay metrics managed-v3
           docker compose run --rm -T --no-deps bootstrap backup --name qualification | tee backup-report.json
           mkdir "$RUNNER_TEMP/restore"
           docker compose run --rm -T --no-deps bootstrap export qualification > "$RUNNER_TEMP/restore/backup.tar.gz"

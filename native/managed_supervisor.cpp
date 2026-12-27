@@ -188,7 +188,7 @@ struct State {
             require(f[11] == "0" || f[11] == "1", "invalid health");
             s.healthy = f[11] == "1"; s.reason = f[12];
             require(s.reason == "-" || identifier(s.reason), "invalid terminal reason");
-            require(bool(std::getline(file, s.managed_spec)) && s.managed_spec.size() <= 1024,
+            require(bool(std::getline(file, s.managed_spec)) && s.managed_spec.size() <= 2048,
                     "invalid managed state");
             if (s.managed()) {
                 auto policy = s.policy();
@@ -448,7 +448,7 @@ struct Service {
             auto it=allowed.find(f[1]);
             return it == allowed.end() ? "missing\n" : "available\t"+std::to_string(it->second.max_attempts)+"\n";
         }
-        if (f.size() == 17 && (f[0] == "managed-start" || f[0] == "managed-cancel") &&
+        if ((f.size() == 17 || f.size() == 21) && (f[0] == "managed-start" || f[0] == "managed-cancel") &&
             (f[1] == "-" || identifier(f[1]))) {
             if (!managed_only || !identifier(slot)) return error("managed_only");
             managed_pool::Spec policy;
@@ -498,7 +498,87 @@ struct Service {
         dprintf(STDERR_FILENO, "managed-supervisor: worker %s failed (errno %d)\n", stage, saved);
         _exit(code);
     }
-    [[noreturn]] void execute(const Job& job, pid_t parent) const {
+    // Only the supervisor can traverse the artifact gate. The unprivileged
+    // attempt receives one open, immutable content-addressed bundle descriptor.
+    int open_artifact(const managed_pool::Spec& p) const {
+        if (p.artifact.empty()) return -1;
+        auto root=fs::path(env("NGINX_QA_MANAGED_ARTIFACT_ROOT","/managed-artifacts"));
+        Fd gate(open(root.c_str(), O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC));
+        struct stat st{};
+        require(fstat(gate.fd,&st)==0 && S_ISDIR(st.st_mode),"invalid artifact gate");
+#ifndef SUPERVISOR_TEST
+        require(st.st_uid==0 && st.st_gid==control_gid && (st.st_mode&0777)==0770,
+                "artifact gate is not private");
+#endif
+        int fd=openat(gate.fd,(p.artifact+".bundle").c_str(),O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
+        if(fd<0) throw std::runtime_error("workspace bundle missing");
+        if(fstat(fd,&st)!=0 || !S_ISREG(st.st_mode) || st.st_size<=0 || st.st_size>2147483648LL) {
+            close(fd); throw std::runtime_error("invalid workspace bundle");
+        }
+        return fd;
+    }
+    static void workspace_command(std::vector<std::string> args, const std::vector<char*>& envp,
+                                  bool quiet=false) {
+        std::vector<char*> argv;
+        for(auto& a:args) argv.push_back(a.data());
+        argv.push_back(nullptr);
+        pid_t p=fork();
+        if(p==0) {
+            if(quiet) {
+                int nullfd=open("/dev/null",O_WRONLY|O_CLOEXEC);
+                if(nullfd<0||dup2(nullfd,STDOUT_FILENO)<0||dup2(nullfd,STDERR_FILENO)<0) _exit(126);
+                close(nullfd);
+            }
+            execve(argv[0],argv.data(),envp.data()); _exit(127);
+        }
+        require(p>0,"workspace command fork failed");
+        int code=0; pid_t waited;
+        do { waited=waitpid(p,&code,0); } while(waited<0&&errno==EINTR);
+        require(waited==p&&WIFEXITED(code)&&WEXITSTATUS(code)==0,"workspace command failed");
+    }
+    void stage_git(const managed_pool::Spec& p,int artifact_fd,
+                   const std::vector<char*>& envp) const {
+        const auto root=generation_work(), repo=root/"repo", temp=root/"repo.pending";
+        const auto input=root/"source.bundle", check=root/"source.sha256";
+        auto git=[&](std::vector<std::string> args) {
+            std::vector<std::string> cmd{"/usr/bin/git","-c","core.hooksPath=/dev/null",
+                "-c","protocol.file.allow=always","-c","protocol.ext.allow=never"};
+            cmd.insert(cmd.end(),args.begin(),args.end()); workspace_command(cmd,envp,true);
+        };
+        // No process from a previous attempt survives the namespace fence.
+        // Publish the checkout only after every Git operation succeeds.
+        if(!fs::exists(repo)) {
+            fs::remove_all(temp); fs::remove(input); fs::remove(check);
+            Fd out(open(input.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600));
+            char buf[65536]; ssize_t n;
+            while((n=read(artifact_fd,buf,sizeof buf))!=0) {
+                if(n<0&&errno==EINTR) continue;
+                require(n>0,"bundle read failed"); write_all(out.fd,std::string(buf,size_t(n)));
+            }
+            require(fsync(out.fd)==0,"bundle sync failed");
+            { Fd sum(open(check.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600));
+              write_all(sum.fd,p.artifact+"  "+input.string()+"\n"); }
+            workspace_command({"/usr/bin/sha256sum","--check",check.string()},envp,true);
+            git({"clone","--no-checkout","--no-hardlinks","--",input.string(),temp.string()});
+            git({"-C",temp.string(),"checkout","-B",p.branch,p.head});
+            git({"-C",temp.string(),"remote","remove","origin"});
+            fs::rename(temp,repo);
+            Fd dir(open(root.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC)); require(fsync(dir.fd)==0,"checkout sync failed");
+        }
+        fs::remove(input); fs::remove(check);
+        struct stat st{};
+        require(lstat(repo.c_str(),&st)==0&&S_ISDIR(st.st_mode)&&
+                lstat((repo/".git").c_str(),&st)==0&&S_ISDIR(st.st_mode),"invalid isolated Git workspace");
+        // Preserve work in progress and descendant commits on retry; never
+        // reset a workspace that may contain a completed worker mutation.
+        require(read_line(repo/".git"/"HEAD")=="ref: refs/heads/"+p.branch,"workspace branch changed");
+        git({"-C",repo.string(),"merge-base","--is-ancestor",p.head,"HEAD"});
+        auto current=fs::canonical(repo/p.cwd);
+        auto relative=current.lexically_relative(fs::canonical(repo));
+        require(!relative.empty()&&*relative.begin()!=".."&&fs::is_directory(current),"workspace cwd escape");
+        require(chdir(current.c_str())==0,"workspace cwd failed");
+    }
+    [[noreturn]] void execute(const Job& job, pid_t parent, int artifact_fd) const {
         // All retained descriptors are CLOEXEC; do not pass API or database credentials.
         if (setsid() < 0) worker_error("setsid");
 #ifndef SUPERVISOR_TEST
@@ -528,8 +608,18 @@ struct Service {
                 "NGINX_QA_MANAGED_LAUNCH_NONCE="+p.generation,
                 "NGINX_QA_MANAGED_RUNTIME_ROOT="+generation_work().string()});
         }
+        if(state.managed()&&!state.policy().artifact.empty()) {
+            variables.insert(variables.end(),{"GIT_CONFIG_NOSYSTEM=1","GIT_CONFIG_GLOBAL=/dev/null",
+                "GIT_TERMINAL_PROMPT=0","GIT_TEMPLATE_DIR=/nonexistent",
+                "NGINX_QA_MANAGED_WORKSPACE="+(generation_work()/"repo").string()});
+        }
         std::vector<char*> clean_env; for (auto& v:variables) clean_env.push_back(v.data());
         clean_env.push_back(nullptr);
+        if(artifact_fd>=0) {
+            try { stage_git(state.policy(),artifact_fd,clean_env); }
+            catch(const std::exception&) { worker_error("git workspace",126); }
+            close(artifact_fd);
+        }
         execve(argv[0], argv.data(), clean_env.data());
         worker_error("execve", 127);
     }
@@ -552,9 +642,15 @@ struct Service {
             if (!port_free(int(policy.port))) { failed_attempt("port_unavailable",126); return; }
             next_probe=steady_clock::now(); health_failures=0;
         } else persist(next); // durable before fork, including failed fork or killed PID 1
+        int artifact_fd=-1;
+        if(state.managed()) {
+            try { artifact_fd=open_artifact(state.policy()); }
+            catch(const std::exception&) { failed_attempt("workspace_artifact",126); return; }
+        }
         const pid_t parent = getpid();
         child = fork();
-        if (child == 0) execute(it->second, parent);
+        if (child == 0) execute(it->second, parent,artifact_fd);
+        if(artifact_fd>=0) close(artifact_fd);
         if (child < 0) {
             if (state.managed()) failed_attempt("fork_failed",125);
             else { next=state; next.last_exit=125; next.phase="pending"; persist(next); recycle=true; }

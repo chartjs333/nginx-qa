@@ -178,6 +178,10 @@ struct Run {
             <<",\"process_count\":"<<spec.pids<<",\"wall_time_seconds\":"<<spec.wall
             <<",\"started_epoch\":"<<started<<",\"deadline_epoch\":"<<deadline
             <<",\"namespace_pid\":"<<uid_pid<<",\"stop_requested\":"<<(cancel?"true":"false")
+            <<",\"artifact\":"<<(spec.artifact.empty()?"null":quote(spec.artifact))
+            <<",\"git_head\":"<<(spec.head.empty()?"null":quote(spec.head))
+            <<",\"git_branch\":"<<(spec.branch.empty()?"null":quote(spec.branch))
+            <<",\"git_cwd\":"<<(spec.cwd.empty()?"null":quote(spec.cwd))
             <<",\"checkpoint_sequence\":"<<checkpoint_seq<<",\"checkpoints\":[";
         bool first=true;for(const auto& line:checkpoints){auto e=split(line,'\t');if(!first)s<<",";first=false;
             s<<"{\"seq\":"<<e[0]<<",\"time\":"<<e[1]<<",\"phase\":"<<quote(e[2])
@@ -208,7 +212,7 @@ struct Pool {
         for(const auto& name:{s.project,s.sprint,s.assignment}) {p/=name;if(create)make_dir(p);}
         return p/s.process;
     }
-    bool indexed(const Spec& s) {auto v=read_file(index_path(s,false),1024);return v&&*v==s.wire()+"\n";}
+    bool indexed(const Spec& s) {auto v=read_file(index_path(s,false),2048);return v&&*v==s.wire()+"\n";}
     std::optional<std::string> contact(const std::string& slot,const std::string& command) {
         try {
 #ifdef SUPERVISOR_POOL_TEST
@@ -299,7 +303,7 @@ struct Pool {
         auto existing=load(s.generation);
         if(existing && existing->spec.wire()!=s.wire())return error("generation_conflict");
         auto idx=index_path(s,true);
-        auto prior=read_file(idx,1024);
+        auto prior=read_file(idx,2048);
         if(prior && *prior!=s.wire()+"\n")return error("process_conflict");
         if(!existing){Run r{s};save(r);existing=r;}
         if(!prior)atomic_write(idx,s.wire()+"\n");
@@ -354,7 +358,7 @@ struct Pool {
     std::string command(const std::string& line) {
         auto f=split(line,' ');
         if(f.size()==1&&f[0]=="pool")return pool_status();
-        if(f.size()==16&&f[0]=="prepare") {
+        if((f.size()==16||f.size()==20)&&f[0]=="prepare") {
             std::optional<Spec> parsed;
             try{parsed=Spec::parse(f,1);}catch(const std::invalid_argument&){return error("invalid_command");}
             return prepare(*parsed);

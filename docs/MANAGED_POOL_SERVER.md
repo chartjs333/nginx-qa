@@ -1,5 +1,8 @@
 # Server Edition: native managed executor pool
 
+For migrating old managed Git worktrees and historical checkpoints, see
+[Managed Runtime Schema v3 cutover](MANAGED_RUNTIME_V3.md).
+
 Server Edition includes a dedicated C++ placement and lifecycle authority
 (`supervisor-pool`) and two separate Linux executor containers. The old
 `supervisor` instance and its single-job API remain as a **compatibility

@@ -40,6 +40,18 @@ int main(int argc,char** argv) {
     int check=isolation();if(check){fprintf(stderr,"pool isolation %d\n",check);return 100+check;}
     const char* port=getenv("NGINX_QA_MANAGED_PORT"),*gen=getenv("NGINX_QA_MANAGED_LAUNCH_NONCE");
     if(!port||!gen||!getenv("NGINX_QA_MANAGED_PROJECT_ID")||!getenv("NGINX_QA_MANAGED_ASSIGNMENT_ID"))return 65;
+    if(!strcmp(argv[1],"v3")) {
+        const char *workspace=getenv("NGINX_QA_MANAGED_WORKSPACE");
+        char cwd[4096];
+        if(!workspace||!getcwd(cwd,sizeof cwd)||strcmp(cwd,workspace)||
+           access("service.py",R_OK)!=0||access(".git/HEAD",R_OK)!=0||
+           access("/managed-artifacts",R_OK|X_OK)==0||access("/managed-v3",R_OK|X_OK)==0||
+           getenv("LEGACY_SECRET")||getenv("NGINX_QA_MANAGED_PID"))return 78;
+        FILE *head=fopen(".git/HEAD","r");
+        char branch[256];
+        if(!head||!fgets(branch,sizeof branch,head)||fclose(head)||
+           strcmp(branch,"ref: refs/heads/agent/managed-build\n"))return 79;
+    }
     int launches=0;
     FILE* old=fopen("checkpoint","r");
     if(old){if(fscanf(old,"%d",&launches)!=1)return 66;fclose(old);}

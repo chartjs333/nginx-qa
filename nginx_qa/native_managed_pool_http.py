@@ -29,6 +29,12 @@ class Prepare(BaseModel):
     health_path: Annotated[str, Field(min_length=1, max_length=128)]
     startup_seconds: Annotated[int, Field(strict=True, ge=1, le=300)] = 15
     backoff_seconds: Annotated[int, Field(strict=True, ge=0, le=3600)] = 5
+    # V3 artifacts are admitted only by the cutover controller, not arbitrary
+    # HTTP requests. Nullable fields preserve compatibility with asdict().
+    artifact: None = None
+    git_head: None = None
+    git_branch: None = None
+    git_cwd: None = None
 
 
 class Run(BaseModel):

@@ -54,13 +54,17 @@ class ManagedAttempt:
     health_path: str
     startup_seconds: int = 15
     backoff_seconds: int = 5
+    artifact: str | None = None
+    git_head: str | None = None
+    git_branch: str | None = None
+    git_cwd: str | None = None
 
     def wire(self):
         ids = [_id(value) for value in (self.generation, self.project, self.sprint,
                                         self.assignment, self.process, self.job)]
         if not isinstance(self.health_path, str) or not HEALTH.fullmatch(self.health_path):
             raise ValueError("invalid local health path")
-        return " ".join(ids + [
+        wire = ids + [
             _integer(self.cpu_percent, 1, 6400),
             _integer(self.memory_bytes, 16 * 1024**2, 1024**4),
             _integer(self.process_count, 4, 65536),
@@ -70,7 +74,26 @@ class ManagedAttempt:
             self.health_path,
             _integer(self.startup_seconds, 1, 300),
             _integer(self.backoff_seconds, 0, 3600),
-        ])
+        ]
+        fields = (self.artifact, self.git_head, self.git_branch, self.git_cwd)
+        if any(x is not None for x in fields):
+            if (not all(isinstance(x, str) for x in fields) or
+                    not re.fullmatch(r"[0-9a-f]{64}", self.artifact) or
+                    not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", self.git_head) or
+                    not _relative(self.git_branch, branch=True) or not _relative(self.git_cwd)):
+                raise ValueError("invalid isolated Git workspace")
+            wire.extend(fields)
+        return " ".join(wire)
+
+
+def _relative(value, *, branch=False):
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9/_.-]{1,128}", value):
+        return False
+    if value == "." and not branch:
+        return True
+    return (".." not in value and (not branch or value != "HEAD") and
+            all(p and p[0] not in ".-" and not p.endswith((".", ".lock"))
+                for p in value.split("/")))
 
 
 class NativeManagedProcessAdapter:

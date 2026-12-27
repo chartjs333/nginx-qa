@@ -39,7 +39,7 @@ persistence, configuration, and deployment limitations.
 ### Server Edition (PostgreSQL + Redis)
 
 For a multi-replica single-host server, use the separate
-[Server Edition deployment guide](docs/SERVER_EDITION.md) (including [native C++ Managed Process Supervisor](docs/MANAGED_SUPERVISOR_SERVER.md) and [isolated executor pool](docs/MANAGED_POOL_SERVER.md)). It includes NGINX,
+[Server Edition deployment guide](docs/SERVER_EDITION.md) (including [native C++ Managed Process Supervisor](docs/MANAGED_SUPERVISOR_SERVER.md) and [isolated executor pool](docs/MANAGED_POOL_SERVER.md), and [Managed Runtime Schema v3 cutover](docs/MANAGED_RUNTIME_V3.md)). It includes NGINX,
 PostgreSQL, Redis wakeups, Prometheus/Grafana, offline legacy import, and
 verified backup/restore. It uses separate volumes from the SQLite quickstart.
 

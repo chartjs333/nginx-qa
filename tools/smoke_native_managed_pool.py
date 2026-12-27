@@ -133,7 +133,12 @@ def main():
         assert conf["HostConfig"]["NetworkMode"] == "none" and not conf["HostConfig"]["Privileged"]
         assert conf["HostConfig"]["Memory"] == conf["HostConfig"]["MemorySwap"]
     mount_names = [{m["Name"] for m in conf["Mounts"] if m["Type"] == "volume"} for conf in confs]
-    assert not mount_names[0] & mount_names[1], mount_names
+    # Only the immutable, root-gated v3 input volume may be shared. It is
+    # read-only in both executors; each process UID cannot traverse the gate.
+    shared = mount_names[0] & mount_names[1]
+    gates = [{m["Name"] for m in conf["Mounts"] if m["Type"] == "volume" and
+              m["Destination"] == "/managed-artifacts" and not m["RW"]} for conf in confs]
+    assert len(shared) == 1 and shared == gates[0] == gates[1], (mount_names, gates)
 
     a, b = spec("pool-a-1"), spec("pool-b-1", small=False)
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:

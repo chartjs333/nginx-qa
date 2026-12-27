@@ -1,0 +1,702 @@
+"""Offline v2 cutover and single-host native runtime v3 control plane.
+
+The retired source database is fenced; the native executor sees only a verified
+Git bundle and the fixed native attempt protocol. Exact historical snapshots
+are private audit data, never mounted in an executor.
+"""
+from __future__ import annotations
+
+import argparse
+from contextlib import closing, contextmanager
+from dataclasses import asdict, replace
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import time
+from types import SimpleNamespace
+
+from jsonschema import Draft202012Validator
+from .checkpoint_store import canonical, iter_managed, validate_managed_anchor, validate_record
+from .native_managed_pool import ManagedAttempt, NativeManagedProcessAdapter, export_stopped_host_attempt
+from .native_supervisor import SupervisorRejected, SupervisorUnavailable
+
+SCHEMA = Path(__file__).resolve().parents[1] / "schemas/managed-runtime-state-v3.schema.json"
+TERMINAL = {"completed", "failed", "stopped"}
+DB_NAME = "managed-runtime-v3.sqlite3"
+MAX_BUNDLE = 2 * 1024**3
+
+
+def _require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def digest(value):
+    return hashlib.sha256(canonical(value).encode("utf-8")).hexdigest()
+
+
+def file_digest(path):
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def write_json(path, value):
+    with path.open("x", encoding="utf-8") as f:
+        f.write(canonical(value) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def read_json(path):
+    with path.open(encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _safe_file(root, name):
+    path = root / name
+    _require(path.parent == root and not path.is_symlink() and path.is_file(), "package file missing or unsafe")
+    return path
+
+
+def _records(values, key):
+    result = {}
+    for item in values:
+        value = item[key]
+        _require(value not in result, "duplicate legacy or v3 identity")
+        result[value] = item
+    return result
+
+
+def _select(record, keys):
+    return {k: record[k] for k in keys}
+
+
+def validate_state(state):
+    """Strict schema plus cross-record identities and native capability checks."""
+    validator = Draft202012Validator(read_json(SCHEMA))
+    if not validator.is_valid(state):
+        raise ValueError("invalid managed runtime schema v3")
+    assignments = _records(state["assignments"], "assignment_id")
+    workspaces = _records(state["workspaces"], "workspace_id")
+    leases = _records(state["branch_leases"], "lease_id")
+    keys = [(l["mirror_storage_key"], l["branch"].casefold()) for l in leases.values()
+            if l["status"] == "active" and l["mode"] == "write"]
+    _require(len(keys) == len(set(keys)), "duplicate active write-branch lease")
+    _records(state["integration_workspaces"], "workspace_artifact_id")
+    attempts = _records(state["native_attempts"], "assignment")
+    _records(state["native_attempts"], "generation")
+    _records(state["native_attempts"], "process")
+    active = set(state["active_assignment_ids"])
+    _require(state["legacy_status"] == "active" or not active, "terminal sprint has live assignments")
+    _require(active <= assignments.keys(), "active assignment missing")
+    for a in assignments.values():
+        w = workspaces.get(a["workspace_id"])
+        _require(w and w["assignment_id"] == a["assignment_id"] and
+                 w["source_commit"] == a["source_commit"] and
+                 w["initial_head_commit"] == a["initial_head_commit"], "assignment/workspace mismatch")
+        lease = leases.get(a["branch_lease_id"])
+        if a["branch_lease_id"] is not None:
+            _require(lease and lease["assignment_id"] == a["assignment_id"] and
+                     lease["branch"] == w["legacy_branch"] and
+                     lease["source_commit"] == a["source_commit"] and
+                     lease["initial_head_commit"] == a["initial_head_commit"], "assignment/lease mismatch")
+            _require(lease["status"] == ("released" if a["status"] in ("completed", "failed", "blocked")
+                                         else "active"), "branch lease lifecycle mismatch")
+        else:
+            _require(w["legacy_branch"] is None, "unleased write branch")
+    for a_id in active:
+        _require(assignments[a_id]["status"] in ("prepared", "active", "reviews_pending"), "terminal assignment is active")
+    for a_id, spec in attempts.items():
+        a = assignments.get(a_id)
+        _require(a and a_id in active and state["legacy_status"] == "active", "native attempt not active")
+        w = workspaces[a["workspace_id"]]
+        attempt = ManagedAttempt(**spec)
+        attempt.wire()
+        _require(attempt.project == state["project_id"] and attempt.sprint == state["sprint_id"] and
+                 attempt.artifact == w["artifact"] and attempt.git_head == w["head"] and
+                 attempt.git_branch == w["native_branch"] and attempt.git_cwd == w["cwd"],
+                 "native workspace identity mismatch")
+        _require(w["artifact"] is not None and (w["legacy_branch"] is None or
+                 w["native_branch"] == w["legacy_branch"]), "native attempt missing bundle or write branch")
+    for a_id, a in assignments.items():
+        expected = ("native" if a_id in attempts else "awaiting_job") if a_id in active else "historical"
+        _require(a["migration_state"] == expected, "assignment migration disposition mismatch")
+        w = workspaces[a["workspace_id"]]
+        _require(a_id not in active or w["artifact"] is not None, "active worktree not staged")
+    _require({w["workspace_id"] for w in workspaces.values()} ==
+             {a["workspace_id"] for a in assignments.values()}, "orphan workspace")
+    _require(set(leases) == {a["branch_lease_id"] for a in assignments.values() if a["branch_lease_id"]},
+             "orphan branch lease")
+    return state
+
+
+def _git(root, *args):
+    # No inherited GIT_* values, global credential helpers, filters or remote
+    # network operations. Source is a trusted local, stopped workspace.
+    env = {k: os.environ[k] for k in ("PATH", "SystemRoot", "WINDIR", "TEMP", "TMP") if k in os.environ}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0")
+    result = subprocess.run(["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=" + os.devnull,
+                             "-C", str(root), *args], env=env, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600)
+    _require(result.returncode == 0, "local Git verification/export failed")
+    return result.stdout.decode("utf-8", errors="strict").strip()
+
+
+def export_workspace(record, process, managed_root, artifacts):
+    """Verify actual linked worktree, commit ancestry and clean state, not a host path copy."""
+    root = Path(record["expected_root"]).resolve(strict=True)
+    _require(root.is_relative_to(managed_root) and root != managed_root and
+             root == Path(record["actual_git_toplevel"]).resolve(strict=True), "worktree path mismatch")
+    _require(root == Path(_git(root, "rev-parse", "--show-toplevel")).resolve(strict=True) and
+             Path(_git(root, "rev-parse", "--absolute-git-dir")).resolve(strict=True) ==
+             Path(record["actual_git_dir"]).resolve(strict=True), "Git worktree identity mismatch")
+    _require(not _git(root, "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching"),
+             "dirty, untracked or ignored worktree files require operator review")
+    head = _git(root, "rev-parse", "HEAD")
+    _git(root, "merge-base", "--is-ancestor", record["initial_head_commit"], head)
+    _git(root, "merge-base", "--is-ancestor", record["source_commit"], head)
+    branch = record["assigned_branch"]
+    current = _git(root, "rev-parse", "--abbrev-ref", "HEAD")
+    _require(current == (branch or "HEAD"), "Git branch no longer matches the lease")
+    if branch is None:
+        _require(head == record["initial_head_commit"], "read-only checkout changed")
+        branch = "native-read-" + digest(record["workspace_id"])[:24]
+    _require(not any(line.startswith("160000 ") for line in _git(root, "ls-tree", "-r", head).splitlines()),
+             "submodules must be staged through a separately reviewed migration")
+    cwd = Path(process["cwd"]).resolve(strict=True)
+    _require(cwd.is_dir() and cwd.is_relative_to(root), "legacy cwd escapes verified worktree")
+    relative = cwd.relative_to(root).as_posix()
+    # Git bundle preserves objects/commit IDs; no .git config, worktree admin
+    # directory, hooks, ignored files, credential helper, or remote URL copied.
+    temporary = artifacts / ("pending-" + digest(record["workspace_id"]) + ".bundle")
+    _git(root, "bundle", "create", str(temporary), "HEAD")
+    _require(0 < temporary.stat().st_size <= MAX_BUNDLE, "Git bundle outside size limit")
+    with temporary.open("rb+") as f:
+        os.fsync(f.fileno())
+    artifact = file_digest(temporary)
+    final = artifacts / (artifact + ".bundle")
+    if final.exists():
+        _require(file_digest(final) == artifact, "bundle collision")
+        temporary.unlink()
+    else:
+        temporary.rename(final)
+    return {"artifact": artifact, "head": head, "native_branch": branch, "cwd": relative}
+
+
+def _project_state(state, policy, artifacts):
+    """One validated v2 snapshot -> strict v3 identities, no host capabilities."""
+    _require(state["schema_version"] == 2, "only validated legacy schema v2 may be cut over")
+    project, sprint = state["identity"]["project_id"], state["sprint_id"]
+    assignments = []
+    raw_workspaces = _records(state["workspaces"], "workspace_id")
+    processes = _records(state["processes"], "process_id")
+    ports = _records(state["port_leases"], "lease_id")
+    active = state["active_assignment_ids"] if state["status"] == "active" else []
+    _require(state["status"] != "preparing", "preparing sprint must finish or be aborted on source")
+    _require(all(p["state"] in ("STOPPED", "FAILED") for p in processes.values()) and
+             all(p["status"] == "released" for p in ports.values()), "host ownership is not quiescent")
+    leases = [_select(l, ("lease_id", "assignment_id", "branch", "source_commit", "initial_head_commit",
+                          "status", "mode", "acquired_at", "released_at", "mirror_storage_key"))
+              for l in state["branch_leases"]]
+    workspaces, attempts, used = [], [], set()
+    for raw in state["assignments"]:
+        a = _select(raw, ("assignment_id", "node_id", "occurrence_id", "status", "workspace_id",
+                          "source_commit", "initial_head_commit"))
+        a["branch_lease_id"] = raw.get("branch_lease_id")
+        assignments.append(a)
+        w = raw_workspaces[a["workspace_id"]]
+        w3 = _select(w, ("workspace_id", "assignment_id", "source_commit", "initial_head_commit"))
+        w3.update(legacy_branch=w["assigned_branch"], artifact=None, head=None, native_branch=None, cwd=None)
+        if a["assignment_id"] in active:
+            # Only an explicitly mapped, terminal attempt can be relaunched;
+            # no guessed mapping, no implicit execution of legacy argv.
+            candidates = [p for p in processes.values()
+                          if p["assignment_id"] == a["assignment_id"] and p["process_id"] in policy]
+            _require(len(candidates) <= 1, "active assignment has multiple approved stopped attempts")
+            if candidates:
+                p = candidates[0]
+                _require(p["workspace_id"] == w["workspace_id"], "legacy process workspace mismatch")
+                mapping = policy[p["process_id"]]
+                _require(set(mapping) == {"legacy_command", "job", "port", "health_path", "startup_seconds"},
+                         "invalid explicit native job mapping")
+                used.add(p["process_id"])
+                generation = "v3-" + digest([project, sprint, a["assignment_id"], p["process_id"]])[:48]
+                context = SimpleNamespace(project_id=project, sprint_id=sprint, process=p,
+                                          lease=ports[p["port_lease_id"]], runtime_state=state)
+                spec = export_stopped_host_attempt(context, generation=generation, job=mapping["job"],
+                                                   expected_legacy_command=mapping["legacy_command"],
+                                                   isolated_workspace=True, startup_seconds=mapping["startup_seconds"])
+                _require(mapping["port"] not in {lease["port"] for lease in ports.values()}, "native loopback port must be newly allocated")
+                w3.update(export_workspace(w, p, Path(state["runtime_config"]["managed_root"]).resolve(strict=True),
+                                           artifacts))
+                spec = replace(spec, port=mapping["port"], health_path=mapping["health_path"],
+                               artifact=w3["artifact"], git_head=w3["head"],
+                               git_branch=w3["native_branch"], git_cwd=w3["cwd"])
+                spec.wire()
+                attempts.append(asdict(spec))
+                a["migration_state"] = "native"
+            else:
+                # Agent-only assignments and unmapped/secret-bearing host
+                # attempts retain their worktree and lease, without launching
+                # anything. Operator can provision a fresh native job later.
+                w3.update(export_workspace(w, {"cwd": w["expected_root"]},
+                                           Path(state["runtime_config"]["managed_root"]).resolve(strict=True),
+                                           artifacts))
+                a["migration_state"] = "awaiting_job"
+        else:
+            a["migration_state"] = "historical"
+            # A released workspace may already have been cleaned by the old
+            # engine. Preserve its identity even when no physical tree exists;
+            # if the tree survives, preserve its reviewed Git objects as well.
+            if Path(w["expected_root"]).exists():
+                w3.update(export_workspace(w, {"cwd": w["expected_root"]},
+                                           Path(state["runtime_config"]["managed_root"]).resolve(strict=True),
+                                           artifacts))
+        workspaces.append(w3)
+    state3 = {"schema_version": 3, "runtime_kind": "native-isolated-pool", "project_id": project,
+              "sprint_id": sprint, "legacy_status": state["status"], "legacy_state_sha256": digest(state),
+              "active_assignment_ids": active, "assignments": assignments, "workspaces": workspaces,
+              "branch_leases": leases, "native_attempts": attempts,
+              "integration_workspaces": [
+                  _select(w, ("workspace_artifact_id", "integration_id", "base_commit", "head_commit",
+                              "artifact_status", "mirror_storage_key"))
+                  for w in state["integration_workspaces"]] }
+    return state3, used
+
+
+def _source_projection(connection, state):
+    """Check SQL ownership against the exact validated source runtime, including leases."""
+    for p in state["processes"]:
+        row = connection.execute("SELECT * FROM managed_process_owners WHERE process_id=?", (p["process_id"],)).fetchone()
+        _require(row and row["state"] == p["state"] and row["assignment_id"] == p["assignment_id"] and
+                 row["port_lease_id"] == p["port_lease_id"] and row["pid"] == p.get("pid") and
+                 json.loads(row["process_json"]) == p, "legacy process index mismatch")
+    for p in state["port_leases"]:
+        row = connection.execute("SELECT * FROM managed_port_leases WHERE lease_id=?", (p["lease_id"],)).fetchone()
+        _require(row and row["status"] == p["status"] and row["port"] == p["port"] and
+                 row["assignment_id"] == p["assignment_id"] and row["process_id"] == p["process_id"] and
+                 json.loads(row["lease_json"]) == p, "legacy port index mismatch")
+    for lease in state["branch_leases"]:
+        if lease["mode"] != "write":
+            continue
+        row = connection.execute("SELECT * FROM branch_leases WHERE lease_id=?", (lease["lease_id"],)).fetchone()
+        _require(row and all(row[k] == lease[k] for k in lease), "legacy branch lease index mismatch")
+
+
+def _freeze(connection, package_digest):
+    # Database triggers fence even a previous binary which does not know v3.
+    # All source services (including Git writers) must already be stopped.
+    connection.execute("CREATE TABLE IF NOT EXISTS managed_v3_cutover (digest TEXT PRIMARY KEY)")
+    previous = connection.execute("SELECT digest FROM managed_v3_cutover").fetchone()
+    _require(not previous or previous[0] == package_digest, "source was already fenced for another package")
+    if not previous:
+        connection.execute("INSERT INTO managed_v3_cutover VALUES(?)", (package_digest,))
+    for table in ("managed_projects", "managed_sprints", "managed_process_owners", "managed_port_leases",
+                  "managed_queue_items", "branch_leases", "managed_checkpoint_ledgers", "managed_checkpoint_refs"):
+        if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+            for op in ("INSERT", "UPDATE", "DELETE"):
+                connection.execute(f"CREATE TRIGGER IF NOT EXISTS v3_fence_{table}_{op} BEFORE {op} ON {table} "
+                                   "BEGIN SELECT RAISE(ABORT,'managed runtime retired by v3 cutover'); END")
+
+
+def export_legacy(database, output, policy, *, writers_stopped=False, git_history_reviewed=False):
+    """Export every sprint in a consistent snapshot, then durably retire legacy writes."""
+    _require(writers_stopped is True, "stop all legacy service, agents and Git writers first")
+    _require(git_history_reviewed is True, "review committed Git history for embedded credentials before export")
+    from .managed_import import ManagedImportStore
+    database, output = Path(database).absolute(), Path(output).absolute()
+    _require(database.is_file() and not output.exists(), "source DB missing or output already exists")
+    store = ManagedImportStore(database)
+    store._ensure_initialized()
+    staging = Path(tempfile.mkdtemp(prefix=".managed-v3-", dir=output.parent))
+    fenced = False
+    try:
+        artifacts = staging / "artifacts"
+        artifacts.mkdir(mode=0o700)
+        items, used, expected_leases = [], set(), set()
+        with closing(store._connect()) as con:
+            con.execute("BEGIN IMMEDIATE")
+            _require(not con.execute("SELECT 1 FROM managed_process_owners WHERE state NOT IN ('STOPPED','FAILED')").fetchone()
+                     and not con.execute("SELECT 1 FROM managed_port_leases WHERE status!='released'").fetchone(),
+                     "source has a live process or host port lease")
+            for row in con.execute("SELECT * FROM managed_sprints ORDER BY project_id,sprint_id"):
+                project, sprint = row["project_id"], row["sprint_id"]
+                control, _ = store._load_control(con, project)
+                store._validate_control_snapshot(con, project, control)
+                state = json.loads(row["state_json"])
+                _require(not store._runtime_row_issues(control, row, state, require_indexed=False),
+                         "legacy runtime schema or invariant invalid")
+                _source_projection(con, state)
+                expected_leases.update(l["lease_id"] for l in state["branch_leases"]
+                                       if l["mode"] == "write" and l["status"] == "active")
+                v3, mapped = _project_state(state, policy, artifacts)
+                used |= mapped
+                key = digest([project, sprint])
+                # Exact historical checkpoint content remains in private audit
+                # storage, never in the artifact directory or executor protocol.
+                audit_file = staging / (key + ".checkpoints.jsonl")
+                count = 0
+                with audit_file.open("x", encoding="utf-8", newline="\n") as f:
+                    anchor = validate_managed_anchor(con, project, sprint, state)
+                    records = iter_managed(con, project, sprint) if anchor is not None else (
+                        state.get("execution_audit", {}).get("checkpoints", []))
+                    for count, record in enumerate(records, 1):
+                        validate_record(record, count)
+                        f.write(canonical(record) + "\n")
+                    f.flush()
+                    os.fsync(f.fileno())
+                # Full historical domain snapshot is private, immutable and
+                # not executable. Inline ledger is externalized exactly once.
+                archive = dict(state)
+                archive["execution_audit"] = {**state.get("execution_audit", {}), "checkpoints": []}
+                archive_path = staging / (key + ".legacy.json")
+                write_json(archive_path, archive)
+                v3.update(archive_sha256=file_digest(archive_path), checkpoint_count=count,
+                          checkpoints_sha256=file_digest(audit_file))
+                validate_state(v3)
+                write_json(staging / (key + ".v3.json"), v3)
+                items.append({"key": key, "sha256": digest(v3)})
+            _require(used == set(policy), "unused or duplicate native job mappings")
+            branch_table = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='branch_leases'").fetchone()
+            indexed = {r[0] for r in con.execute("SELECT lease_id FROM branch_leases WHERE status='active'")} if branch_table else set()
+            _require(expected_leases == indexed, "orphan or missing active source branch lease")
+            manifest = {"format": "managed-v3-cutover", "sprints": items}
+            package_digest = digest(manifest)
+            write_json(staging / "manifest.json", manifest)
+            _freeze(con, package_digest)
+            con.commit()
+            fenced = True
+        # No import can begin before the durable source fence commits.
+        write_json(staging / "READY.json", {"manifest_sha256": package_digest})
+        staging.rename(output)
+        if os.name == "posix":
+            fd = os.open(output.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        return {"sprints": len(items), "manifest_sha256": package_digest}
+    finally:
+        if staging.exists() and not fenced:
+            shutil.rmtree(staging)
+
+
+class RuntimeStore:
+    def __init__(self, root, artifacts):
+        self.root, self.artifacts = Path(root), Path(artifacts)
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.artifacts.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.path = self.root / DB_NAME
+        with self.connect() as c:
+            c.executescript("""
+                CREATE TABLE IF NOT EXISTS packages (digest TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS sprints (
+                    project TEXT NOT NULL, sprint TEXT NOT NULL, state_json TEXT NOT NULL,
+                    archive_json TEXT NOT NULL, package_digest TEXT NOT NULL REFERENCES packages(digest),
+                    PRIMARY KEY(project,sprint));
+                CREATE UNIQUE INDEX IF NOT EXISTS v3_one_active_sprint ON sprints(project)
+                    WHERE json_extract(state_json,'$.legacy_status')='active';
+                CREATE TABLE IF NOT EXISTS branch_leases (
+                    lease_id TEXT PRIMARY KEY, mirror_key TEXT NOT NULL, branch_key TEXT NOT NULL,
+                    project TEXT NOT NULL, sprint TEXT NOT NULL, assignment TEXT NOT NULL, status TEXT NOT NULL,
+                    FOREIGN KEY(project,sprint) REFERENCES sprints(project,sprint));
+                CREATE UNIQUE INDEX IF NOT EXISTS branch_active_writer ON branch_leases(mirror_key,branch_key)
+                    WHERE status='active';
+                CREATE TABLE IF NOT EXISTS checkpoints (
+                    project TEXT NOT NULL, sprint TEXT NOT NULL, sequence INTEGER NOT NULL, record_json TEXT NOT NULL,
+                    PRIMARY KEY(project,sprint,sequence), FOREIGN KEY(project,sprint) REFERENCES sprints(project,sprint));
+                CREATE TABLE IF NOT EXISTS attempts (
+                    generation TEXT PRIMARY KEY, project TEXT NOT NULL, sprint TEXT NOT NULL, assignment TEXT NOT NULL,
+                    spec_json TEXT NOT NULL, phase TEXT NOT NULL, snapshot_json TEXT, next_at REAL NOT NULL DEFAULT 0,
+                    UNIQUE(project,sprint,assignment), FOREIGN KEY(project,sprint) REFERENCES sprints(project,sprint));
+                CREATE TABLE IF NOT EXISTS native_checkpoints (
+                    generation TEXT NOT NULL REFERENCES attempts(generation), sequence INTEGER NOT NULL,
+                    record_json TEXT NOT NULL, PRIMARY KEY(generation,sequence));
+                CREATE INDEX IF NOT EXISTS attempts_due ON attempts(next_at,generation)
+                    WHERE phase NOT IN ('completed','failed','stopped');
+            """)
+
+    @contextmanager
+    def connect(self):
+        with closing(sqlite3.connect(self.path, timeout=30)) as c:
+            c.row_factory = sqlite3.Row
+            c.execute("PRAGMA foreign_keys=ON")
+            c.execute("PRAGMA synchronous=FULL")
+            c.execute("PRAGMA journal_mode=WAL")
+            try:
+                yield c
+                c.commit()
+            except BaseException:
+                c.rollback()
+                raise
+
+    def _install_artifact(self, source, sha):
+        _require(len(sha) == 64 and all(x in "0123456789abcdef" for x in sha), "invalid bundle digest")
+        _require(not source.is_symlink() and source.is_dir(), "unsafe artifact package directory")
+        src = _safe_file(source, sha + ".bundle")
+        _require(0 < src.stat().st_size <= MAX_BUNDLE and file_digest(src) == sha, "package bundle corrupt")
+        dest = self.artifacts / (sha + ".bundle")
+        if dest.exists():
+            _require(not dest.is_symlink() and file_digest(dest) == sha, "installed bundle corrupt")
+            return
+        fd, name = tempfile.mkstemp(prefix=".bundle-", dir=self.artifacts)
+        try:
+            with os.fdopen(fd, "wb") as out, src.open("rb") as inp:
+                shutil.copyfileobj(inp, out, 1024 * 1024)
+                out.flush()
+                os.fsync(out.fileno())
+            temp = Path(name)
+            _require(file_digest(temp) == sha, "bundle changed during import")
+            # Parent is root:control 0770 (the executor verifies it). The
+            # worker UID cannot traverse it; PID1 opens one specific file.
+            temp.chmod(0o644)
+            os.replace(temp, dest)
+            if os.name == "posix":
+                dirfd = os.open(self.artifacts, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(dirfd)
+                finally:
+                    os.close(dirfd)
+        finally:
+            Path(name).unlink(missing_ok=True)
+
+    def import_package(self, source):
+        source = Path(source).absolute()
+        manifest = read_json(_safe_file(source, "manifest.json"))
+        sha = digest(manifest)
+        _require(manifest.get("format") == "managed-v3-cutover" and
+                 read_json(_safe_file(source, "READY.json")) == {"manifest_sha256": sha},
+                 "package is incomplete or not fenced")
+        with self.connect() as c:
+            c.execute("BEGIN IMMEDIATE")
+            if c.execute("SELECT 1 FROM packages WHERE digest=?", (sha,)).fetchone():
+                return {"imported": 0, "replay": True}
+            c.execute("INSERT INTO packages VALUES(?)", (sha,))
+            for item in manifest["sprints"]:
+                key = item["key"]
+                _require(len(key) == 64 and all(x in "0123456789abcdef" for x in key), "invalid sprint key")
+                state = validate_state(read_json(_safe_file(source, key + ".v3.json")))
+                project, sprint = state["project_id"], state["sprint_id"]
+                _require(digest([project, sprint]) == key and digest(state) == item["sha256"], "sprint digest mismatch")
+                archive = _safe_file(source, key + ".legacy.json")
+                checkpoints = _safe_file(source, key + ".checkpoints.jsonl")
+                _require(file_digest(archive) == state["archive_sha256"] and
+                         file_digest(checkpoints) == state["checkpoints_sha256"], "historical archive corrupt")
+                archived = read_json(archive)
+                _require(archived.get("schema_version") == 2 and archived.get("sprint_id") == sprint and
+                         archived.get("identity", {}).get("project_id") == project and
+                         archived.get("status") == state["legacy_status"], "legacy archive identity mismatch")
+                _require({a["assignment_id"] for a in archived["assignments"]} ==
+                         {a["assignment_id"] for a in state["assignments"]} and
+                         {w["workspace_id"] for w in archived["workspaces"]} ==
+                         {w["workspace_id"] for w in state["workspaces"]} and
+                         {l["lease_id"] for l in archived["branch_leases"]} ==
+                         {l["lease_id"] for l in state["branch_leases"]}, "legacy archive lineage mismatch")
+                c.execute("INSERT INTO sprints VALUES(?,?,?,?,?)", (project, sprint, canonical(state), canonical(archived), sha))
+                for w in state["workspaces"]:
+                    if w["artifact"]:
+                        self._install_artifact(source / "artifacts", w["artifact"])
+                for lease in state["branch_leases"]:
+                    c.execute("INSERT INTO branch_leases VALUES(?,?,?,?,?,?,?)",
+                              (lease["lease_id"], lease["mirror_storage_key"], lease["branch"].casefold(),
+                               project, sprint, lease["assignment_id"], lease["status"] if lease["mode"] == "write" else "read"))
+                count = 0
+                with checkpoints.open(encoding="utf-8") as f:
+                    for count, line in enumerate(f, 1):
+                        record = json.loads(line)
+                        validate_record(record, count)
+                        _require(record["snapshot"].get("project_id") == project and
+                                 record["snapshot"].get("sprint_id") == sprint, "checkpoint belongs to another sprint")
+                        c.execute("INSERT INTO checkpoints VALUES(?,?,?,?)", (project, sprint, count, canonical(record)))
+                _require(count == state["checkpoint_count"], "checkpoint count mismatch")
+                for spec in state["native_attempts"]:
+                    c.execute("""INSERT INTO attempts(generation,project,sprint,assignment,spec_json,phase)
+                                 VALUES(?,?,?,?,?,'ready')""",
+                              (spec["generation"], project, sprint, spec["assignment"], canonical(spec)))
+            return {"imported": len(manifest["sprints"]), "replay": False}
+
+    def enqueue(self, project, sprint, assignment, policy):
+        """Approve a fresh isolated job for an imported waiting assignment."""
+        fields = {"job", "cpu_percent", "memory_bytes", "process_count", "wall_time_seconds",
+                  "max_attempts", "port", "health_path", "startup_seconds", "backoff_seconds"}
+        _require(set(policy) == fields, "explicit native job policy required")
+        with self.connect() as c:
+            c.execute("BEGIN IMMEDIATE")
+            row = c.execute("SELECT state_json,archive_json FROM sprints WHERE project=? AND sprint=?",
+                            (project, sprint)).fetchone()
+            _require(row is not None, "unknown migrated sprint")
+            state = validate_state(json.loads(row[0]))
+            a = _records(state["assignments"], "assignment_id").get(assignment)
+            _require(a is not None and a["migration_state"] == "awaiting_job", "assignment is not awaiting a job")
+            # A locally allocated port is a fresh capability, not an old
+            # lease. Require a different numeric port as well for cutover.
+            historic = json.loads(row[1])
+            _require(policy["port"] not in {p["port"] for p in historic["port_leases"]},
+                     "native port must differ from legacy host ports")
+            workspace = _records(state["workspaces"], "workspace_id")[a["workspace_id"]]
+            generation = "v3-" + digest([project, sprint, assignment, state["legacy_state_sha256"]])[:48]
+            spec = ManagedAttempt(generation=generation, project=project, sprint=sprint,
+                                  assignment=assignment, process="native-" + digest(generation)[:40],
+                                  artifact=workspace["artifact"], git_head=workspace["head"],
+                                  git_branch=workspace["native_branch"], git_cwd=workspace["cwd"], **policy)
+            spec.wire()
+            state["native_attempts"].append(asdict(spec))
+            a["migration_state"] = "native"
+            validate_state(state)
+            c.execute("UPDATE sprints SET state_json=? WHERE project=? AND sprint=?", (canonical(state), project, sprint))
+            c.execute("""INSERT INTO attempts(generation,project,sprint,assignment,spec_json,phase)
+                         VALUES(?,?,?,?,?,'ready')""", (generation, project, sprint, assignment, canonical(asdict(spec))))
+            return {"generation": generation}
+
+    def dispatch_once(self, adapter=None, *, limit=16):
+        """Bounded reconciler. C++ generation CAS makes uncertain replies replay-safe."""
+        from .git_provider import ManagedFileLock
+        with ManagedFileLock(self.root / ".dispatch.lock", timeout=30):
+            return self._dispatch_locked(adapter or NativeManagedProcessAdapter(), limit=limit)
+
+    def _dispatch_locked(self, adapter, *, limit):
+        _require(type(limit) is int and 1 <= limit <= 128, "invalid dispatch batch")
+        with self.connect() as c:
+            rows = c.execute("""SELECT generation,spec_json,phase FROM attempts
+                WHERE phase NOT IN ('completed','failed','stopped') AND next_at<=?
+                ORDER BY next_at,generation LIMIT ?""", (time.time(), limit)).fetchall()
+        for row in rows:
+            gen, raw, phase = row
+            snapshot = None
+            next_at = time.time() + 3
+            try:
+                spec = ManagedAttempt(**json.loads(raw))
+                # A durable known generation is never silently recreated if
+                # native state disappeared. Only a never-dispatched intent may prepare.
+                if phase == "ready":
+                    snapshot = adapter.prepare(spec)
+                else:
+                    snapshot = adapter.reconcile(gen)
+                _require(snapshot["generation"] == gen and snapshot["project"] == spec.project and
+                         snapshot["sprint"] == spec.sprint and snapshot["assignment"] == spec.assignment and
+                         snapshot["process"] == spec.process and snapshot.get("artifact") == spec.artifact and
+                         snapshot.get("git_head") == spec.git_head and snapshot.get("git_branch") == spec.git_branch and
+                         snapshot.get("git_cwd") == spec.git_cwd, "native snapshot identity mismatch")
+                phase = snapshot["phase"]
+                # Persist prepared before dispatch, preventing replay of an
+                # unknown generation after a controller or native volume loss.
+                if phase == "prepared":
+                    with self.connect() as c:
+                        c.execute("UPDATE attempts SET phase='prepared' WHERE generation=? AND phase='ready'", (gen,))
+                    snapshot = adapter.launch_prepared(gen)
+                    _require(snapshot["generation"] == gen and snapshot["project"] == spec.project and
+                         snapshot["sprint"] == spec.sprint and snapshot["assignment"] == spec.assignment and
+                         snapshot["process"] == spec.process and snapshot.get("artifact") == spec.artifact and
+                         snapshot.get("git_head") == spec.git_head and snapshot.get("git_branch") == spec.git_branch and
+                         snapshot.get("git_cwd") == spec.git_cwd and snapshot["phase"] in
+                         {"prepared", "dispatching", "pending", "running", "healthy", "stopping", "uncertain", *TERMINAL},
+                         "native snapshot identity or phase mismatch")
+                phase = snapshot["phase"]
+            except (ValueError, KeyError, TypeError):
+                snapshot = None
+                phase = "uncertain"
+            except SupervisorRejected as exc:
+                if str(exc) not in ("no_capacity", "no_compatible_executor", "assignment_busy"):
+                    phase = "uncertain"
+            except SupervisorUnavailable:
+                pass
+            with self.connect() as c:
+                # Never overwrite a terminal snapshot with stale nonterminal
+                # observations if two reconcilers happen to overlap.
+                if snapshot:
+                    for record in snapshot.get("checkpoints", []):
+                        seq = record["seq"]
+                        _require(type(seq) is int and 0 < seq <= snapshot["checkpoint_sequence"],
+                                 "invalid native checkpoint sequence")
+                        body = canonical(record)
+                        c.execute("INSERT OR IGNORE INTO native_checkpoints VALUES(?,?,?)", (gen, seq, body))
+                        existing = c.execute("SELECT record_json FROM native_checkpoints WHERE generation=? AND sequence=?",
+                                             (gen, seq)).fetchone()
+                        _require(existing[0] == body, "native checkpoint history changed")
+                c.execute("""UPDATE attempts SET phase=?,snapshot_json=COALESCE(?,snapshot_json),next_at=?
+                             WHERE generation=? AND phase NOT IN ('completed','failed','stopped')""",
+                          (phase, canonical(snapshot) if snapshot else None, next_at, gen))
+        return len(rows)
+
+    def state(self, project, sprint):
+        with self.connect() as c:
+            row = c.execute("SELECT state_json FROM sprints WHERE project=? AND sprint=?", (project, sprint)).fetchone()
+            if row is None:
+                return None
+            state = json.loads(row[0])
+            # Live snapshots are from C++ only (namespace_pid is explicitly
+            # native and never interpreted as a host PID).
+            return {"state": state, "execution": [
+                {"generation": r[0], "phase": r[1], "snapshot": json.loads(r[2]) if r[2] else None}
+                for r in c.execute("SELECT generation,phase,snapshot_json FROM attempts WHERE project=? AND sprint=? ORDER BY generation",
+                                   (project, sprint))]}
+
+    def checkpoints(self, project, sprint, *, after=0, limit=100):
+        """Operator-only paged historical audit access; not an executor API."""
+        _require(type(after) is int and after >= 0 and type(limit) is int and 1 <= limit <= 1000,
+                 "invalid checkpoint pagination")
+        with self.connect() as c:
+            return [{"sequence": row[0], "record": json.loads(row[1])} for row in c.execute(
+                """SELECT sequence,record_json FROM checkpoints WHERE project=? AND sprint=? AND sequence>?
+                   ORDER BY sequence LIMIT ?""", (project, sprint, after, limit))]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    stages = parser.add_subparsers(dest="command", required=True)
+    export = stages.add_parser("export")
+    export.add_argument("--database", type=Path, required=True)
+    export.add_argument("--output", type=Path, required=True)
+    export.add_argument("--job-map", type=Path, required=True)
+    export.add_argument("--writers-stopped", action="store_true", required=True)
+    export.add_argument("--git-history-reviewed", action="store_true", required=True)
+    for name in ("import", "dispatch", "status", "enqueue", "checkpoints"):
+        cmd = stages.add_parser(name)
+        cmd.add_argument("--root", type=Path, default=Path("/managed-v3"))
+        cmd.add_argument("--artifacts", type=Path, default=Path("/managed-artifacts"))
+        if name == "import":
+            cmd.add_argument("--source", type=Path, required=True)
+        elif name == "dispatch":
+            cmd.add_argument("--loop", action="store_true")
+        else:
+            cmd.add_argument("project")
+            cmd.add_argument("sprint")
+            if name == "enqueue":
+                cmd.add_argument("assignment")
+                cmd.add_argument("--policy", type=Path, required=True)
+            elif name == "checkpoints":
+                cmd.add_argument("--after", type=int, default=0)
+                cmd.add_argument("--limit", type=int, default=100)
+    args = parser.parse_args()
+    if args.command == "export":
+        print(json.dumps(export_legacy(args.database, args.output, read_json(args.job_map),
+                                       writers_stopped=args.writers_stopped, git_history_reviewed=args.git_history_reviewed)))
+        return
+    store = RuntimeStore(args.root, args.artifacts)
+    if args.command == "import":
+        result = store.import_package(args.source)
+    elif args.command == "status":
+        result = store.state(args.project, args.sprint)
+    elif args.command == "enqueue":
+        result = store.enqueue(args.project, args.sprint, args.assignment, read_json(args.policy))
+    elif args.command == "checkpoints":
+        result = store.checkpoints(args.project, args.sprint, after=args.after, limit=args.limit)
+    elif args.loop:
+        while True:
+            store.dispatch_once()
+            time.sleep(1)
+    else:
+        result = {"reconciled": store.dispatch_once()}
+    print(json.dumps(result, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

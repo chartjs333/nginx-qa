@@ -1,0 +1,118 @@
+"""Real Docker CI cutover from legacy v2, including a stopped host attempt."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+import tempfile
+import time
+from unittest.mock import patch
+
+from nginx_qa.managed_runtime_v3 import export_legacy
+from nginx_qa.process_supervisor import ManagedProcessSupervisor
+from tests.test_managed_import import ManagedImportFixture
+from tests.test_managed_runtime_v3 import APPROVAL, checkpoint
+from tools.smoke_native_managed_pool import compose, force_restart, http, idle, wait
+
+
+def create_package(output, *, small):
+    fixture = ManagedImportFixture()
+    # Independent repository identities; both retain the same branch name.
+    fixture.project_id = "9101" if small else "9102"
+    fixture.canonical_remote = "example.invalid/acme/" + fixture.project_id
+    fixture.setUp()
+    supervisor = None
+    try:
+        manifest = fixture.manifest
+        manifest["git_address"] = "https://" + fixture.canonical_remote + ".git"
+        manifest["nodes"][0]["workspace"]["process"] = {
+            "command": [sys.executable, "service.py"], "cwd": ".", "environment": {},
+            "health_path": "/health", "restart_policy": "on_failure", "max_restart_attempts": 2,
+            "restart_backoff_seconds": 0,
+            "resource_limits": {"wall_time_seconds": 180, "memory_bytes": 268435456 if small else 536870912,
+                                "cpu_percent": 50 if small else 100, "process_count": 32 if small else 64},
+        }
+        (fixture.source / fixture.manifest_path).write_text(json.dumps(manifest), encoding="utf-8")
+        fixture.git("add", ".", cwd=fixture.source)
+        fixture.git("commit", "-m", "legacy managed process", cwd=fixture.source)
+        fixture.git("push", str(fixture.remote), "main", cwd=fixture.source)
+        # The legacy Linux supervisor cannot launch Windows Job Objects.
+        # Only prepare storage and cancel the PREPARED attempt; never fake
+        # a successful host launch or weaken native container qualification.
+        with patch("nginx_qa.managed_import._aggregate_process_limits_supported", return_value=True):
+            importer = fixture.importer()
+            started = importer.start(fixture.project_id, fixture.request)
+        sprint = started.response["sprint_id"]
+        before = importer.store.runtime_state(fixture.project_id, sprint)
+        process = before["processes"][0]
+        supervisor = ManagedProcessSupervisor(fixture.runtime_config, importer.store, fixture.port_reservations)
+        outcome = supervisor.stop(fixture.project_id, sprint, process["process_id"])
+        assert outcome.state == "FAILED", outcome
+        supervisor.close()
+        supervisor = None
+        fixture.port_reservations.close_all()
+        after = importer.store.runtime_state(fixture.project_id, sprint)
+        assert after["port_leases"][0]["status"] == "released"
+        checkpoint(importer.store, fixture.project_id, sprint)
+        mapping = {process["process_id"]: {"legacy_command": process["command_redacted"], "job": "pool-v3",
+                                           "port": 18080, "health_path": "/health", "startup_seconds": 60}}
+        export_legacy(importer.store.database_path, output, mapping, **APPROVAL)
+        state = json.loads(next(output.glob("*.v3.json")).read_text())
+        assert state["checkpoint_count"] >= 1
+        attempt = state["native_attempts"][0]
+        assert attempt["process"] != process["process_id"] and attempt["port"] != after["port_leases"][0]["port"]
+        # CI-only fixture data. Real migration packages must be privately
+        # readable by UID 10001, not made world-readable.
+        for f in [output, *output.rglob("*")]:
+            f.chmod(0o755 if f.is_dir() else 0o644)
+        return state, attempt
+    finally:
+        if supervisor:
+            supervisor.close()
+        fixture.tearDown()
+
+
+def main():
+    idle("slot-a")
+    idle("slot-b")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        root.chmod(0o755)
+        entries = []
+        for small in (True, False):
+            package = root / ("small" if small else "large")
+            state, spec = create_package(package, small=small)
+            report = json.loads(compose("run", "--rm", "-T", "--no-deps",
+                                        "-v", str(package)+":/import:ro", "managed-v3", "import", "--source", "/import"))
+            assert report["imported"] == 1, report
+            replay = json.loads(compose("run", "--rm", "-T", "--no-deps",
+                                        "-v", str(package)+":/import:ro", "managed-v3", "import", "--source", "/import"))
+            assert replay["replay"] is True, replay
+            entries.append((state, spec))
+        for state, spec in entries:
+            snap = wait(spec["generation"], lambda d: d["phase"] == "healthy", timeout=120)
+            assert snap["artifact"] == spec["artifact"] and snap["git_head"] == spec["git_head"], snap
+            project, sprint = state["project_id"], state["sprint_id"]
+            live = json.loads(compose("exec", "-T", "managed-v3", "python", "-m",
+                                      "nginx_qa.managed_runtime_v3", "status", project, sprint))
+            assert live["state"]["checkpoint_count"] == state["checkpoint_count"]
+            assert live["state"]["branch_leases"][0]["lease_id"] == state["branch_leases"][0]["lease_id"]
+        a, b = [http("runs/" + spec["generation"]) for _, spec in entries]
+        assert a["slot"] == "slot-a" and b["slot"] == "slot-b", (a, b)
+        assert a["port"] == b["port"] == 18080
+        gen = entries[0][1]["generation"]
+        force_restart("executor-a")
+        recovered = wait(gen, lambda d: d["phase"] == "healthy" and d["attempts"] == 2, timeout=120)
+        assert recovered["artifact"] == entries[0][1]["artifact"]
+        compose("restart", "managed-v3")
+        for state, spec in entries:
+            http("stop", {"generation": spec["generation"]}, expected=202)
+            wait(spec["generation"], lambda d: d["phase"] == "stopped")
+        idle("slot-a")
+        idle("slot-b")
+        print("Managed v3 Docker: two migrated legacy sprints, fresh port and generation, exact Git/checkpoint/branch lineage, "
+              "isolated slots, replay and worker crash recovery verified")
+
+
+if __name__ == "__main__":
+    main()

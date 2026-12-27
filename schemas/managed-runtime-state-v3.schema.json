@@ -1,0 +1,610 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nginx-qa.local/schemas/managed-runtime-state-v3.schema.json",
+  "title": "Managed Runtime v3 (native isolated pool cutover)",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "const": 3
+    },
+    "runtime_kind": {
+      "const": "native-isolated-pool"
+    },
+    "project_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+    },
+    "sprint_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+    },
+    "legacy_status": {
+      "enum": [
+        "active",
+        "completed",
+        "failed",
+        "blocked"
+      ]
+    },
+    "legacy_state_sha256": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "archive_sha256": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "checkpoint_count": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "checkpoints_sha256": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "active_assignment_ids": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128,
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+      },
+      "uniqueItems": true
+    },
+    "assignments": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/assignment"
+      }
+    },
+    "workspaces": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/workspace"
+      }
+    },
+    "integration_workspaces": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/integrationWorkspace"
+      }
+    },
+    "branch_leases": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/branchLease"
+      }
+    },
+    "native_attempts": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/attempt"
+      }
+    }
+  },
+  "required": [
+    "schema_version",
+    "runtime_kind",
+    "project_id",
+    "sprint_id",
+    "legacy_status",
+    "legacy_state_sha256",
+    "archive_sha256",
+    "checkpoint_count",
+    "checkpoints_sha256",
+    "active_assignment_ids",
+    "assignments",
+    "workspaces",
+    "integration_workspaces",
+    "branch_leases",
+    "native_attempts"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "assignment": {
+      "type": "object",
+      "properties": {
+        "assignment_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+        },
+        "node_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+        },
+        "occurrence_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+        },
+        "status": {
+          "enum": [
+            "prepared",
+            "active",
+            "reviews_pending",
+            "completed",
+            "failed",
+            "blocked"
+          ]
+        },
+        "workspace_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+        },
+        "source_commit": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "initial_head_commit": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "branch_lease_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "migration_state": {
+          "enum": [
+            "native",
+            "awaiting_job",
+            "historical"
+          ]
+        }
+      },
+      "required": [
+        "assignment_id",
+        "node_id",
+        "occurrence_id",
+        "status",
+        "workspace_id",
+        "source_commit",
+        "initial_head_commit",
+        "branch_lease_id",
+        "migration_state"
+      ],
+      "additionalProperties": false
+    },
+    "workspace": {
+      "type": "object",
+      "properties": {
+        "workspace_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+        },
+        "assignment_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+        },
+        "source_commit": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "initial_head_commit": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "legacy_branch": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "artifact": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "head": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "native_branch": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9/_.-]+$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cwd": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9/_.-]+$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "workspace_id",
+        "assignment_id",
+        "source_commit",
+        "initial_head_commit",
+        "legacy_branch",
+        "artifact",
+        "head",
+        "native_branch",
+        "cwd"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "artifact": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "head": {
+                "type": "null"
+              },
+              "native_branch": {
+                "type": "null"
+              },
+              "cwd": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "head": {
+                "type": "string"
+              },
+              "native_branch": {
+                "type": "string"
+              },
+              "cwd": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "branchLease": {
+      "type": "object",
+      "properties": {
+        "lease_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "assignment_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+        },
+        "branch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "source_commit": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "initial_head_commit": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "status": {
+          "enum": [
+            "active",
+            "released"
+          ]
+        },
+        "mode": {
+          "enum": [
+            "read",
+            "write"
+          ]
+        },
+        "acquired_at": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "released_at": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mirror_storage_key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 71,
+          "pattern": "^mirror-[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "lease_id",
+        "assignment_id",
+        "branch",
+        "source_commit",
+        "initial_head_commit",
+        "status",
+        "mode",
+        "acquired_at",
+        "released_at",
+        "mirror_storage_key"
+      ],
+      "additionalProperties": false
+    },
+    "attempt": {
+      "type": "object",
+      "properties": {
+        "generation": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 96,
+          "pattern": "^[A-Za-z0-9_-]{1,96}$"
+        },
+        "project": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 96,
+          "pattern": "^[A-Za-z0-9_-]{1,96}$"
+        },
+        "sprint": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 96,
+          "pattern": "^[A-Za-z0-9_-]{1,96}$"
+        },
+        "assignment": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 96,
+          "pattern": "^[A-Za-z0-9_-]{1,96}$"
+        },
+        "process": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 96,
+          "pattern": "^[A-Za-z0-9_-]{1,96}$"
+        },
+        "job": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 96,
+          "pattern": "^[A-Za-z0-9_-]{1,96}$"
+        },
+        "cpu_percent": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 6400
+        },
+        "memory_bytes": {
+          "type": "integer",
+          "minimum": 16777216,
+          "maximum": 1099511627776
+        },
+        "process_count": {
+          "type": "integer",
+          "minimum": 4,
+          "maximum": 65536
+        },
+        "wall_time_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400
+        },
+        "max_attempts": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 65535
+        },
+        "health_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^/(?!/)[A-Za-z0-9/_.~\\-]*$"
+        },
+        "startup_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 300
+        },
+        "backoff_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3600
+        },
+        "artifact": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "git_head": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "git_branch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9/_.-]+$"
+        },
+        "git_cwd": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9/_.-]+$"
+        }
+      },
+      "required": [
+        "generation",
+        "project",
+        "sprint",
+        "assignment",
+        "process",
+        "job",
+        "cpu_percent",
+        "memory_bytes",
+        "process_count",
+        "wall_time_seconds",
+        "max_attempts",
+        "port",
+        "health_path",
+        "startup_seconds",
+        "backoff_seconds",
+        "artifact",
+        "git_head",
+        "git_branch",
+        "git_cwd"
+      ],
+      "additionalProperties": false
+    },
+    "integrationWorkspace": {
+      "type": "object",
+      "properties": {
+        "workspace_artifact_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "integration_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+        },
+        "base_commit": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+        },
+        "head_commit": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "artifact_status": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "mirror_storage_key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 71,
+          "pattern": "^mirror-[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "workspace_artifact_id",
+        "integration_id",
+        "base_commit",
+        "head_commit",
+        "artifact_status",
+        "mirror_storage_key"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

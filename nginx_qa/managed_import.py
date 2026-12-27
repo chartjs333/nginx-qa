@@ -598,6 +598,9 @@ class ManagedImportStore:
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
+            if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='managed_v3_cutover'").fetchone():
+                if connection.execute("SELECT 1 FROM managed_v3_cutover").fetchone():
+                    raise RuntimeError("managed runtime retired by v3 cutover")
             yield connection
             connection.commit()
         except BaseException:

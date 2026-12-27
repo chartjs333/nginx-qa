@@ -130,6 +130,7 @@ services:
       - executor-a-state:/state
       - executor-a-control:/control
       - executor-a-work:/poolwork
+      - managed-artifacts:/managed-artifacts:ro
       - ./deploy/server/supervisor/jobs.tsv:/config/jobs.tsv:ro
       - ./deploy/server/supervisor/jobs:/jobs:ro
 
@@ -149,6 +150,7 @@ services:
       - executor-b-state:/state
       - executor-b-control:/control
       - executor-b-work:/poolwork
+      - managed-artifacts:/managed-artifacts:ro
       - ./deploy/server/supervisor/jobs.tsv:/config/jobs.tsv:ro
       - ./deploy/server/supervisor/jobs:/jobs:ro
 
@@ -188,6 +190,31 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+
+  managed-v3:
+    image: nginxqa-server:local
+    user: "10001:10001"
+    init: true
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    entrypoint: ["python", "-m", "nginx_qa.managed_runtime_v3"]
+    command: ["dispatch", "--loop"]
+    restart: unless-stopped
+    # This controller requires no PostgreSQL/Redis credentials or network.
+    environment: {}
+    network_mode: none
+    volumes:
+      - managed-v3-state:/managed-v3
+      - managed-artifacts:/managed-artifacts
+      - supervisor-pool-control:/pool-control:ro
+    depends_on:
+      supervisor-pool:
+        condition: service_started
+    cpus: 0.5
+    mem_limit: 256m
+    pids_limit: 32
 
   app:
     <<: *server
@@ -313,3 +340,5 @@ volumes:
   executor-b-work:
   supervisor-pool-state:
   supervisor-pool-control:
+  managed-v3-state:
+  managed-artifacts:
