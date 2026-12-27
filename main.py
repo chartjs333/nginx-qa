@@ -2131,6 +2131,24 @@ def write_json_file_atomic(target_path: Path, data: Any) -> None:
             pass
 
 
+def read_json_file_atomic(target_path: Path, *, timeout_seconds: float = 5.0) -> Any:
+    """Read a legacy snapshot while another thread atomically replaces it.
+
+    Windows can deny an open during the very short replacement window.
+    Retrying only access failures mirrors the bounded writer retry; malformed
+    JSON, missing files and persistent I/O failures remain distinguishable.
+    """
+    deadline = time_module.monotonic() + timeout_seconds
+    while True:
+        try:
+            with target_path.open("r", encoding="utf-8") as file:
+                return json.load(file)
+        except PermissionError:
+            if time_module.monotonic() >= deadline:
+                raise
+            time_module.sleep(0.05)
+
+
 def write_git_config_file(data: dict[str, Any]) -> None:
     # Audit checkpoints are written WITH execution mutations, never by GET.
     # Old snapshots are not reconstructed from a newer graph pointer.
@@ -13035,11 +13053,10 @@ def read_queue_runtime_state(queue_name: str) -> list[dict[str, Any]]:
     if store is not None:
         return [validate_persisted_queue_item(item,queue_name) for item in store.read_queue(queue_name)]
     state_path = queue_runtime_state_path(queue_name)
-    if not state_path.exists():
-        return []
     try:
-        with state_path.open("r", encoding="utf-8") as file:
-            data = json.load(file)
+        data = read_json_file_atomic(state_path)
+    except FileNotFoundError:
+        return []
     except json.JSONDecodeError as exc:
         raise RuntimeError(
             f"Queue runtime state is invalid JSON: {state_path}"
@@ -13148,11 +13165,10 @@ def read_scheduled_runtime_state() -> dict[str, dict[str, Any]]:
     if store is not None:
         return {key:validate_persisted_scheduled_task(task) for key,task in store.read_scheduled().items()}
     state_path = scheduled_runtime_state_path()
-    if not state_path.exists():
-        return {}
     try:
-        with state_path.open("r", encoding="utf-8") as file:
-            data = json.load(file)
+        data = read_json_file_atomic(state_path)
+    except FileNotFoundError:
+        return {}
     except json.JSONDecodeError as exc:
         raise RuntimeError(
             f"Scheduled runtime state is invalid JSON: {state_path}"

@@ -261,6 +261,43 @@ class QueuePersistenceTests(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(len(matching), 1)
 
+    def test_legacy_snapshot_reads_retry_transient_access_denials(self) -> None:
+        timestamp = datetime.now(timezone.utc).isoformat()
+        item = {"id": "queue-item", "queued_at": timestamp,
+                "message": "durable payload", "metadata": {}}
+        task = {"id": "scheduled-item", "queue": "worker-all",
+                "schedule_mode": "pass", "created_at": timestamp,
+                "message": "durable scheduled payload", "metadata": {}}
+        main.write_queue_runtime_state("worker-all", [item])
+        main.write_scheduled_runtime_state({task["id"]: task})
+        original_open = Path.open
+        for path, read, expected in (
+            (main.queue_runtime_state_path("worker-all"),
+             lambda: main.read_queue_runtime_state("worker-all"), [item]),
+            (main.scheduled_runtime_state_path(),
+             main.read_scheduled_runtime_state, {task["id"]: task}),
+        ):
+            with self.subTest(path=path):
+                opens = 0
+
+                def temporarily_denied(candidate, *args, **kwargs):
+                    nonlocal opens
+                    if candidate == path:
+                        opens += 1
+                        if opens <= 2:
+                            raise PermissionError("simulated atomic replacement")
+                    return original_open(candidate, *args, **kwargs)
+
+                with patch.object(Path, "open", temporarily_denied):
+                    self.assertEqual(read(), expected)
+                self.assertEqual(opens, 3)
+
+    def test_legacy_snapshot_does_not_hide_permanent_access_denial(self) -> None:
+        path = main.scheduled_runtime_state_path()
+        with patch.object(Path, "open", side_effect=PermissionError("access denied")):
+            with self.assertRaises(PermissionError):
+                main.read_json_file_atomic(path, timeout_seconds=0)
+
     def test_corrupt_queue_state_fails_closed(self) -> None:
         state_path = main.queue_runtime_state_path("worker-all")
         state_path.parent.mkdir(parents=True, exist_ok=True)
