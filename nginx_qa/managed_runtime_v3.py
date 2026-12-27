@@ -556,6 +556,8 @@ class RuntimeStore:
             from .managed_v3_workflow import init_tables as init_workflow
             init_publication(c)
             init_workflow(c)
+            from .managed_v3_agent import init_tables as init_agent
+            init_agent(c)
 
     @contextmanager
     def connect(self):
@@ -819,7 +821,7 @@ def main():
     preflight = stages.add_parser("preflight")
     preflight.add_argument("--database", type=Path, required=True)
     preflight.add_argument("--stop-service", action="append", default=[])
-    for name in ("import", "dispatch", "status", "enqueue", "checkpoints", "workflow-status", "submit-result", "submit-review", "publish", "retry-publication", "resolve-integration", "retry-integration"):
+    for name in ("import", "dispatch", "status", "enqueue", "checkpoints", "workflow-status", "submit-result", "submit-review", "publish", "retry-publication", "resolve-integration", "retry-integration", "stage-agent-result"):
         cmd = stages.add_parser(name)
         cmd.add_argument("--root", type=Path, default=Path("/managed-v3"))
         cmd.add_argument("--artifacts", type=Path, default=Path("/managed-artifacts"))
@@ -838,6 +840,9 @@ def main():
             if name == "enqueue":
                 cmd.add_argument("assignment")
                 cmd.add_argument("--policy", type=Path, required=True)
+            elif name == "stage-agent-result":
+                cmd.add_argument("assignment")
+                cmd.add_argument("--bundle", type=Path, required=True)
             elif name == "submit-result":
                 cmd.add_argument("assignment")
                 cmd.add_argument("outcome")
@@ -883,6 +888,9 @@ def main():
         result = {"retry":True}
     elif args.command == "workflow-status":
         result = workflow.status(store,args.project,args.sprint)
+    elif args.command == "stage-agent-result":
+        from .managed_v3_agent import stage_agent_result
+        result=stage_agent_result(store,args.project,args.sprint,args.assignment,args.bundle)
     elif args.command == "submit-result":
         result = workflow.submit_result(store,args.project,args.sprint,args.assignment,args.outcome,bundle=args.bundle,result_root=args.results)
     elif args.command == "resolve-integration":

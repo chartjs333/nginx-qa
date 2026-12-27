@@ -56,6 +56,16 @@ jobs:
         run: |
           python -m pip install psutil httpx -r requirements.txt
           python tools/create_server_env.py
+          python - <<'PYCI'
+          import hashlib,json,os,secrets
+          from pathlib import Path
+          seed=secrets.token_hex(32)
+          with open(os.environ["GITHUB_ENV"],"a") as out:
+              out.write("QA_V3_AGENT_SEED="+seed+"\n")
+          print("::add-mask::"+seed)
+          roles={p:hashlib.sha256(hashlib.sha256((seed+p).encode()).hexdigest().encode()).hexdigest() for p in ("2864","2891","2892")}
+          Path("deploy/server/managed-agent-auth/roles.json").write_text(json.dumps(roles))
+          PYCI
           python -m tools.smoke_server_compose fixture --state "$RUNNER_TEMP/legacy"
           chmod -R a+rX "$RUNNER_TEMP/legacy"
           sha256sum "$RUNNER_TEMP/legacy/port_git_map.json" > "$RUNNER_TEMP/source.sha256"
@@ -65,7 +75,7 @@ jobs:
           docker compose config --quiet
           python -m unittest discover -s tests -p test_native_supervisor.py -v
           python -m unittest discover -s tests -p test_native_managed_pool.py -v
-          python -m unittest tests.test_managed_runtime_v3 tests.test_managed_v3_delivery -v
+          python -m unittest tests.test_managed_runtime_v3 tests.test_managed_v3_delivery tests.test_managed_v3_agent_http tests.test_managed_v3_recovery tests.test_managed_v3_secret_policy -v
           gcc -std=c11 -Wall -Wextra -Werror -O2 -static tests/native_supervisor_probe.c -o deploy/server/supervisor/jobs/probe
           chmod 755 deploy/server/supervisor/jobs/probe
           printf 'hold\t3\t/jobs/probe\thold\nfail\t3\t/jobs/probe\tfail\ncpu\t3\t/jobs/probe\tcpu\nram\t3\t/jobs/probe\tram\ncomplete\t3\t/jobs/probe\tcomplete\n' > deploy/server/supervisor/jobs.tsv
@@ -146,7 +156,7 @@ jobs:
             echo "Backup accepted despite active writers"; exit 1
           fi
           python -m tools.smoke_server_compose backup-seed --state "$RUNNER_TEMP/backup-task.json"
-          docker compose stop nginx app relay metrics managed-v3
+          docker compose stop nginx app relay metrics managed-v3 managed-v3-agent-api
           docker compose run --rm -T --no-deps bootstrap backup --name qualification | tee backup-report.json
           mkdir "$RUNNER_TEMP/restore"
           docker compose run --rm -T --no-deps bootstrap export qualification > "$RUNNER_TEMP/restore/backup.tar.gz"

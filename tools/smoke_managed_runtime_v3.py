@@ -2,6 +2,10 @@
 from __future__ import annotations
 
 import json
+import os
+import hashlib
+import urllib.request
+import urllib.error
 from pathlib import Path
 import sys
 import tempfile
@@ -139,12 +143,38 @@ def main():
         wait(spec["generation"],lambda d:d["phase"]=="completed",timeout=120)
         controller_terminal(state,spec,"completed")
         p,s=state["project_id"],state["sprint_id"]
-        result=cli("submit-result",p,s,spec["assignment"],"DONE")
-        assert not result["replay"],result
+        seed=os.environ["QA_V3_AGENT_SEED"]
+        def agent(phone,payload,expected=200,authorized=True):
+            token=hashlib.sha256((seed+phone).encode()).hexdigest()
+            headers={"Content-Type":"application/json"}
+            if authorized:
+                headers["X-Nginx-QA-Scope-Token"]=token
+            url="http://127.0.0.1:8025/api/v1/projects/"+p+"/agents/"+phone+"/whoami"
+            try:
+                with urllib.request.urlopen(urllib.request.Request(url,data=json.dumps(payload).encode(),headers=headers),timeout=90) as response:
+                    code,body=response.status,json.load(response)
+            except urllib.error.HTTPError as exc:
+                code,body=exc.code,json.load(exc)
+            assert code==expected,(code,expected,body)
+            return body
+        identity=agent("2864",{"message":"Who am I?"})
+        assert identity["assignment"]["assignment_id"]==spec["assignment"]
+        agent("2864",{},expected=403,authorized=False)
+        terminal=cli("status",p,s)["execution"][0]["snapshot"]
+        bundle="/managed-results/"+terminal["slot"]+"/"+spec["generation"]+".bundle"
+        heads=compose("exec","-T","managed-v3","git","bundle","list-heads",bundle).splitlines()
+        head=next(line.split()[0] for line in heads if line.split()[1:]==["HEAD"])
+        payload={"assignment_id":spec["assignment"],"status":"DONE","result":"native result verified",
+                 "from_commit":identity["assignment"]["initial_head_commit"],"git_commit":head,
+                 "git_branch":identity["workspace"]["assigned_branch"]}
+        assert agent("2864",payload)["status"]=="REVIEWS_PENDING"
+        assert agent("2864",payload)["status"]=="ALREADY_ACCEPTED"
         status=cli("workflow-status",p,s)
         assert len(status["active_reviews"])==2,status
         for review in status["active_reviews"]:
-            cli("submit-review",p,s,review["assignment_id"],review["reviewer_id"],"APPROVE")
+            payload={"assignment_id":review["assignment_id"],"status":"APPROVE"}
+            assert agent(review["reviewer_phone"],payload)["status"]=="REVIEW_ACCEPTED"
+            assert agent(review["reviewer_phone"],payload)["deduplicated"]
         deadline=time.monotonic()+60
         while time.monotonic()<deadline:
             if cli("status",p,s)["state"]["legacy_status"]=="completed":

@@ -16,7 +16,7 @@ RUN apt-get update \
     && install -d -m 0750 -o root -g nginxqa /control \
     && install -d -m 0750 -o root -g nginxqa /managed-results /managed-results/slot-a /managed-results/slot-b \
     && install -d -m 0770 -o root -g nginxqa /managed-artifacts \
-    && install -d -m 0700 -o nginxqa -g nginxqa /managed-v3 /pool-control
+    && install -d -m 0700 -o nginxqa -g nginxqa /managed-v3 /pool-control /agent-control
 COPY --from=pgtools /opt/pg-tools /opt/pg-tools
 RUN LD_LIBRARY_PATH=/opt/pg-tools/lib /opt/pg-tools/bin/pg_dump --version \
     && LD_LIBRARY_PATH=/opt/pg-tools/lib /opt/pg-tools/bin/pg_restore --version

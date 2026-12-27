@@ -41,6 +41,8 @@ def validate_snapshot(database, artifacts):
                 raise ValueError("completed native result has not been archived; submit result before backup")
         if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v3_publications'").fetchone():
             artifacts_needed.update(row[0] for row in c.execute("SELECT artifact FROM v3_publications"))
+        if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v3_agent_staged'").fetchone():
+            artifacts_needed.update(row[0] for row in c.execute("SELECT artifact FROM v3_agent_staged"))
         for sha in artifacts_needed:
             if not BUNDLE.fullmatch(sha + ".bundle"):
                 raise ValueError("invalid managed artifact identity")

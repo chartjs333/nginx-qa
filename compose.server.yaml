@@ -229,6 +229,35 @@ services:
     mem_limit: 256m
     pids_limit: 32
 
+  managed-v3-agent-api:
+    image: nginxqa-server:local
+    user: "10001:10001"
+    init: true
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    entrypoint: ["python", "-m", "nginx_qa.managed_v3_agent_http"]
+    restart: unless-stopped
+    network_mode: none
+    environment:
+      NGINX_QA_MANAGED_SECRET_POLICY: /secret-policy/policy.json
+    volumes:
+      - managed-v3-state:/managed-v3
+      - managed-artifacts:/managed-artifacts
+      - managed-v3-agent-control:/agent-control
+      - executor-a-results:/managed-results/slot-a:ro
+      - executor-b-results:/managed-results/slot-b:ro
+      - ${NGINX_QA_MANAGED_AGENT_AUTH_DIR:-./deploy/server/managed-agent-auth}:/agent-auth:ro
+      - ${NGINX_QA_MANAGED_WORKFLOW_DIR:-./deploy/server/managed-workflow}:/workflow:ro
+      - ${NGINX_QA_MANAGED_SECRET_POLICY_DIR:-./deploy/server/managed-secret-policy}:/secret-policy:ro
+    depends_on:
+      managed-v3:
+        condition: service_started
+    cpus: 0.5
+    mem_limit: 256m
+    pids_limit: 32
+
   managed-v3-publisher:
     image: nginxqa-server:local
     profiles: ["managed-publish"]
@@ -260,14 +289,18 @@ services:
     restart: unless-stopped
     environment:
       <<: *server-env
+      NGINX_QA_V3_AGENT_SOCKET: /agent-control/agent.sock
       NGINX_QA_SUPERVISOR_TOKEN: "${NGINX_QA_SUPERVISOR_TOKEN:-}"
     volumes:
+      - managed-v3-agent-control:/agent-control:ro
       - server-data:/data
       - supervisor-control:/control:ro
       - supervisor-pool-control:/pool-control:ro
     deploy:
       replicas: ${NGINX_QA_REPLICAS:-2}
     depends_on:
+      managed-v3-agent-api:
+        condition: service_started
       supervisor:
         condition: service_started
       supervisor-pool:
@@ -380,6 +413,7 @@ volumes:
   supervisor-pool-state:
   supervisor-pool-control:
   managed-v3-state:
+  managed-v3-agent-control:
   managed-artifacts:
   executor-a-results:
   executor-b-results:

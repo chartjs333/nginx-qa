@@ -31,3 +31,9 @@ def process_metrics():
         f"process_cpu_seconds_total {usage.ru_utime + usage.ru_stime}\n",
         media_type="text/plain; version=0.0.4",
     )
+
+
+import os
+if os.environ.get("NGINX_QA_V3_AGENT_SOCKET"):
+    from nginx_qa.managed_v3_agent_http import AgentProxy
+    app.add_middleware(AgentProxy,path=os.environ["NGINX_QA_V3_AGENT_SOCKET"])

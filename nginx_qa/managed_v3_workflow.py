@@ -14,7 +14,7 @@ import time
 
 from .managed_continuity import (
     ManagedContinuityRuntime, _allowed_outcomes, _graph_revision, _node,
-    _outcome_target, _stable_id,
+    _outcome_target, _stable_id, _recovery_settles_context, _is_rework_limit_context,
 )
 from .managed_git_safety import git, git_env, PATTERNS
 from .managed_runtime_v3 import _require, canonical, digest, validate_state, TERMINAL
@@ -59,13 +59,49 @@ def initial_domain(archive):
     } for a in archive["assignments"]}
     domain["blockers"] = []
     domain["integrations"] = []
-    # Unresolved legacy recovery and integration artifacts are retained in the
-    # audit archive, not silently interpreted as ready native work.
-    if any(i.get("status") in ("PREPARED","CONFLICT","FAILED") for i in archive.get("integrations",[])):
-        domain["blockers"].append({"reason":"LEGACY_INTEGRATION_REQUIRES_RECOVERY"})
-    if any(i.get("status") in ("open","pending","active") for i in archive.get("coordinator_contexts",[])):
-        domain["blockers"].append({"reason":"LEGACY_COORDINATOR_REQUIRES_RECOVERY"})
+    prepare_legacy_recovery(domain, archive)
     return domain
+
+
+def prepare_legacy_recovery(domain, archive):
+    """Upgrade pre-existing v3 domains from immutable, validated source records.
+
+    Prepared integration intents have not consumed tokens. Retry them from
+    pinned parent artifacts; conflict/failed intents preserve their exact
+    reserved token identities. Never replay an old host workspace effect.
+    """
+    if domain.get("legacy_recovery_version")==1:
+        return
+    domain["legacy_recovery_version"]=1
+    domain["blockers"]=[b for b in domain["blockers"] if b["reason"] not in
+                        ("LEGACY_INTEGRATION_REQUIRES_RECOVERY","LEGACY_COORDINATOR_REQUIRES_RECOVERY")]
+    domain["legacy_integrations"]=[]
+    for item in archive.get("integrations",[]):
+        if item.get("status") not in ("PREPARED","CONFLICT","FAILED"):
+            continue
+        intent={k:item.get(k) for k in ("integration_id","workspace_artifact_id","target_node_id",
+                "target_graph_revision","trigger_token_ids","parents","status","strategy",
+                "author_name","author_email","author_timestamp","committer_name","committer_email",
+                "committer_timestamp","commit_message","integration_commit")}
+        domain["legacy_integrations"].append(intent)
+        if item["status"]!="PREPARED":
+            reason="INTEGRATION_CONFLICT" if item["status"]=="CONFLICT" else "INTEGRATION_ARTIFACT_UNAVAILABLE"
+            domain["blockers"].append({"reason":reason,"target":item["target_node_id"],
+                                       "tokens":item["trigger_token_ids"]})
+    # Contexts do not carry a status field in v2; completion is determined
+    # by the durable recovery ledger. Block every unresolved one (including
+    # pending decisions), not just imaginary open/pending status strings.
+    domain["legacy_recoveries"]=[]
+    for context in archive.get("coordinator_contexts",[]):
+        if _is_rework_limit_context(context):
+            continue
+        matching=[r for r in archive.get("recovery_records",[]) if r.get("context_id")==context["context_id"]]
+        if any(_recovery_settles_context(archive,r) for r in matching):
+            continue
+        pending=[r for r in matching if r.get("status")=="pending"]
+        domain["legacy_recoveries"].append({"context":context["context_id"],
+             "pending":[r["recovery_id"] for r in pending],"status":"pending"})
+        domain["blockers"].append({"reason":"LEGACY_COORDINATOR_REQUIRES_RECOVERY","context":context["context_id"]})
 
 
 def load(c, project, sprint):
@@ -74,6 +110,7 @@ def load(c, project, sprint):
     state, archive = validate_state(json.loads(row[0])),json.loads(row[1])
     old = c.execute("SELECT body FROM v3_workflows WHERE project=? AND sprint=?",(project,sprint)).fetchone()
     domain = json.loads(old[0]) if old else initial_domain(archive)
+    prepare_legacy_recovery(domain, archive)
     return state,archive,domain
 
 
@@ -113,7 +150,7 @@ def settle(c,state,domain,assignment,status):
         c.execute("UPDATE branch_leases SET status='released' WHERE lease_id=?",(l["lease_id"],))
 
 
-def submit_result(store, project, sprint, assignment, outcome, *, bundle=None, result_root=None):
+def submit_result(store, project, sprint, assignment, outcome, *, bundle=None, result_root=None, expected_head=None, request_fingerprint=None):
     with store.connect() as c:
         c.execute("BEGIN IMMEDIATE")
         state,archive,domain=load(c,project,sprint)
@@ -121,6 +158,9 @@ def submit_result(store, project, sprint, assignment, outcome, *, bundle=None, r
         previous=[x for x in domain["result_receipts"] if x["assignment_id"]==assignment]
         if previous:
             _require(len(previous)==1 and previous[0]["outcome"]==outcome,"result conflict")
+            if request_fingerprint is not None:
+                _require(previous[0].get("request_fingerprint")==request_fingerprint and
+                         previous[0]["result_commit"]==expected_head,"result conflict")
             if bundle is not None:
                 from .managed_runtime_v3 import file_digest
                 existing=c.execute("SELECT artifact FROM v3_results WHERE project=? AND sprint=? AND assignment=?",
@@ -133,9 +173,11 @@ def submit_result(store, project, sprint, assignment, outcome, *, bundle=None, r
         node=_node(domain,meta["graph_revision"],a["node_id"])
         _require(outcome in _allowed_outcomes(node),"invalid assignment outcome")
         artifact,head,generation=capture_result(store,c,state,archive,a,bundle=bundle,result_root=result_root)
+        _require(expected_head is None or expected_head==head,"result HEAD mismatch")
         key=managed_result_key(assignment,outcome,head)
         domain["result_receipts"].append({"result_key":key,"assignment_id":assignment,"outcome":outcome,
-            "result_commit":head,"from_commit":a["initial_head_commit"],"artifact":artifact,"accepted_at":now()})
+            "result_commit":head,"from_commit":a["initial_head_commit"],"artifact":artifact,"accepted_at":now(),
+            **({"request_fingerprint":request_fingerprint} if request_fingerprint is not None else {})})
         reviewers=graph["execution"]["reviewers"]
         _require(len(reviewers)==2,"review quorum must be two")
         for index,reviewer in enumerate(reviewers,1):
@@ -210,12 +252,17 @@ def create_assignment(store,c,state,archive,domain,*,node_id,occurrence,revision
     return aid
 
 
-def merge_inputs(store, inputs):
+def merge_inputs(store, inputs, *, frozen=None):
     """Deterministic ordered, no-fast-forward merge using only isolated objects.
     No checkout, external merge drivers, remote credentials or Git hooks.
     """
     if len({head for _,head in inputs})==1:
+        _require(not frozen,"legacy merge parents unexpectedly identical")
         return inputs[0]
+    if frozen:
+        _require(len(inputs)==2 and len({head for _,head in inputs})==2 and frozen.get("strategy")=="merge_no_ff",
+                 "LEGACY_MULTI_PARENT_REQUIRES_REVIEW")
+        _require([head for _,head in inputs]==[p["commit"] for p in frozen["parents"]],"legacy integration parents changed")
     first, head=inputs[0]
     with bundle_repo(store.artifacts/(first+".bundle"),head=head,scratch=store.scratch) as (repo,current):
         env=git_env()
@@ -233,8 +280,15 @@ def merge_inputs(store, inputs):
             tree=merge.stdout.decode("ascii").splitlines()[0]
             date="@"+str(max(int(git(repo,"show","-s","--format=%ct",commit).stdout) for commit in (current,other)))+" +0000"
             env.update(GIT_AUTHOR_DATE=date,GIT_COMMITTER_DATE=date)
-            current=git(repo,"commit-tree",tree,"-p",current,"-p",other,"-m","Managed integration",
-                        env=env).stdout.decode("ascii").strip()
+            message="Managed integration"
+            if frozen:
+                env.update(GIT_AUTHOR_NAME=frozen["author_name"],GIT_AUTHOR_EMAIL=frozen["author_email"],
+                           GIT_AUTHOR_DATE=frozen["author_timestamp"],GIT_COMMITTER_NAME=frozen["committer_name"],
+                           GIT_COMMITTER_EMAIL=frozen["committer_email"],GIT_COMMITTER_DATE=frozen["committer_timestamp"])
+                message=frozen["commit_message"]
+            current=git(repo,"commit-tree",tree,"-p",current,"-p",other,"-m",message,env=env).stdout.decode("ascii").strip()
+            if frozen and frozen.get("integration_commit"):
+                _require(frozen["integration_commit"]==current,"legacy integration commit changed")
         git(repo,"update-ref","refs/heads/result",current)
         git(repo,"symbolic-ref","HEAD","refs/heads/result")
         with tempfile.TemporaryDirectory(prefix="v3-merge-",dir=store.scratch) as name:
@@ -319,10 +373,20 @@ def schedule_join(store,c,state,archive,domain,*,target,selected,inputs,artifact
     if divergent:
         iid=managed_integration_id(sprint,revision,target,ids)
         wid=managed_integration_workspace_id(sprint,revision,target,ids)
-        state["integration_workspaces"].append({"workspace_artifact_id":wid,"integration_id":iid,
+        projection={"workspace_artifact_id":wid,"integration_id":iid,
             "base_commit":inputs[0][1],"head_commit":head,"artifact_status":"completed",
-            "mirror_storage_key":archive["repository"]["mirror_storage_key"]})
+            "mirror_storage_key":archive["repository"]["mirror_storage_key"]}
+        old=next((w for w in state["integration_workspaces"] if w["workspace_artifact_id"]==wid),None)
+        if old:
+            _require(old["integration_id"]==iid and old["base_commit"]==inputs[0][1],"legacy integration lineage mismatch")
+            old.update(projection)
+        else:
+            state["integration_workspaces"].append(projection)
         domain["integrations"].append({"id":iid,"artifact":artifact,"head":head,"tokens":ids})
+        for intent in domain.get("legacy_integrations",[]):
+            if intent["integration_id"]==iid:
+                intent.update(status="COMMITTED",integration_commit=head)
+
     save(c,state,domain,{"kind":"ASSIGNMENT_SCHEDULED","node":target,"occurrence":occ})
     return occ
 
@@ -351,7 +415,14 @@ def reconcile_one(store,project,sprint,policies):
                 divergent=len({head for _,head in inputs})>1
                 if divergent and node["workspace"].get("join_strategy","require_same_commit")!="merge_no_ff":
                     raise ValueError("JOIN_COMMIT_DIVERGENCE")
-                artifact,head=merge_inputs(store,inputs)
+                frozen=next((i for i in domain.get("legacy_integrations",[]) if
+                             i["target_node_id"]==target and i["status"]=="PREPARED" and i["trigger_token_ids"]==ids),None)
+                pending=[i for i in domain.get("legacy_integrations",[]) if i["target_node_id"]==target and i["status"]=="PREPARED"]
+                _require(not pending or frozen is not None,"legacy integration token selection changed")
+                if frozen:
+                    _require(frozen["target_graph_revision"]==revision and
+                             [x["result_key"] for x in frozen["parents"]]==keys,"legacy integration intent changed")
+                artifact,head=merge_inputs(store,inputs,frozen=frozen)
             except ValueError as exc:
                 # A durable explicit blocker, never consume tokens or discard
                 # a parent result on Git conflict or unavailable artifact.

@@ -371,7 +371,7 @@ still be restored, but do not contain managed data.
 
    ```sh
    umask 077
-   docker compose --env-file .env.server -f compose.server.yaml stop nginx app relay metrics managed-v3
+   docker compose --env-file .env.server -f compose.server.yaml stop nginx app relay metrics managed-v3 managed-v3-agent-api
    # If enabled:
    docker compose --env-file .env.server -f compose.server.yaml --profile managed-publish stop managed-v3-publisher
    docker compose --env-file .env.server -f compose.server.yaml run --rm -T --no-deps bootstrap backup --name before-rollout
@@ -412,3 +412,88 @@ Full legacy Coordinator recovery, repair and historical unresolved integration
 resumption, and authenticated v3 agent protocol parity require additional
 qualification before declaring a production cutover complete. Test local
 publication against a bare Git origin before enabling a real remote token.
+
+
+## Agent HTTP compatibility and staging qualification
+
+The private `managed-v3-agent-api` service connects to app replicas via a
+Unix socket, without egress or executor credentials. It supports the legacy
+phone-specific POST whoami request and legacy result/review JSON schemas.
+Imported v3 projects never fall through to v2 after transport failure.
+Unknown project IDs are passed to the existing HTTP handler. The default
+role credential configuration is empty and therefore denies v3 access.
+
+Provision fresh strong random role tokens independently of legacy PID/port
+state. Set `NGINX_QA_MANAGED_AGENT_AUTH_DIR` to a private directory outside the
+checkout containing `roles.json`, a map of logical phone strings to SHA-256
+hex digests of their individual tokens. Agents send the original tokens in
+`X-Nginx-QA-Scope-Token`. Do not use phone numbers as credentials. Rotate by
+updating the private file and restarting the sidecar. Native results are
+verified against the terminal slot bundle. An operator can stage an agent-only
+bundle with `managed-v3 stage-agent-result PROJECT SPRINT ASSIGNMENT --bundle /private/result.bundle`;
+the JSON request must refer to that exact commit. This port does not yet
+support arbitrary remote result discovery, result summary persistence, global
+repository discovery, managed agent queue delivery, scope amendments/ACK,
+Coordinator submissions and Graph Repair. Governed assignments fail closed
+instead of skipping scope checks. Use the old runtime only before cutover;
+this is not full parity and is not a production cutover authorization.
+
+The controller can retry a frozen two-parent PREPARED legacy merge with the
+original commit metadata, reserving and consuming the exact parent tokens
+in one transaction. Already persisted legacy conflict/failed integrations
+remain explicit token-bound blockers. Old host Git workspaces are never
+mutated. Unresolved Coordinator contexts are detected from the actual
+recovery ledger, not a nonexistent context status field. Multi-parent
+legacy merge replay and Coordinator recovery actions require further work.
+
+### Secret policy
+
+Built-ins include private-key headers, known token formats, credential URLs,
+connection strings, unquoted/quoted environment credentials, and bounded
+entropy candidates. Exact hex object IDs are excluded from the generic
+entropy heuristic, not from named credential rules. Binary objects still
+receive signature and assignment checks. The optional trusted JSON policy
+is supplied via `NGINX_QA_MANAGED_SECRET_POLICY` on the source and through
+`NGINX_QA_MANAGED_SECRET_POLICY_DIR` (containing policy.json) in Server Edition.
+Use the same reviewed policy at each stage. Example:
+
+```json
+{"rules":{"custom-organization":"ORG-[A-Z0-9]{32}"},"allowlist":[]}
+```
+
+An allowlist entry requires `rule`, exact `match_sha256` (of the matched bytes,
+not object SHA), and nonempty `reason`. Never allowlist a real secret. Rules
+are trusted operator regexes; review their runtime complexity. Reports are
+redacted and include the policy digest. Detection remains heuristic: no
+proof of absence of encrypted, encoded, fragmented or unknown-format secrets,
+no secret verification against providers. Oversized objects, unreadable
+history and invalid policy fail closed.
+
+### External Git smoke
+
+Run the manually dispatched `Managed v3 external publication staging`
+workflow in the protected `managed-publication-staging` environment, using an
+explicit dedicated staging repository (do not use a production repository).
+Variables: STAGING_HTTPS_URL and STAGING_SSH_URL, pointing to the same repo.
+Secrets: STAGING_TOKEN, STAGING_SSH_KEY, STAGING_KNOWN_HOSTS,
+STAGING_DENIED_TOKEN, STAGING_DENIED_SSH_KEY. Use a write-scoped credential for
+each positive case and a read-only or invalid credential for each negative
+case. Verify known_hosts independently; the smoke does not disable SSH host
+verification. The script creates a random disposable branch per transport,
+checks first push, idempotent replay, stale lease conflict, fast-forward,
+access denial, and CAS cleanup. Network failures remain durable retry states;
+Git authorization/access failures become explicit blocked states. Local bare
+Git tests do not substitute for real staging qualification.
+
+### Isolated local regression
+
+Choose a writable temporary directory outside all repositories. Run:
+
+```sh
+python -m tools.run_isolated_regression --temp-root /path/to/isolated/temp
+```
+
+The runner validates all ancestors using the production workspace guard and
+sets TEMP/TMP/TMPDIR for its child only. It never modifies the user's repository
+or patches the isolation check. For Windows use an isolated drive/directory
+outside a parent Git repository. CI retains its existing isolated temp setup.
