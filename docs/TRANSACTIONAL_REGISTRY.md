@@ -471,9 +471,12 @@ The Windows-focused lifecycle, memory and queue regression step and the
 434 MB benchmark step both completed successfully. The run also performs
 full unittest discovery and publishes its logs as an artifact.
 
-Linux full-discovery diagnostics: the original commit `97e31d5` was
-rechecked in a separate copy against 365 selected failing test methods
-from the current full run; all 365 reproduced on the original commit.
-Typical causes were hard-coded Windows roots, ancestor Git isolation
-checks in the sandbox, and the frozen zlib version. This is not a claim
-that full Linux or Windows discovery is green.
+Linux full discovery ran 1,538 tests in 329.199 seconds:
+92 failures, 568 errors and 99 skips (including subtest errors).
+There were 494 distinct failing test methods. All 494 were rerun
+against the original `97e31d5` inputs in a separate copy, and every
+one reproduced. The corrected lifespan tests and all seven new
+memory tests passed during full discovery. Typical existing causes
+were hard-coded Windows roots, ancestor Git isolation checks in the
+sandbox, and the frozen zlib version. This is not a claim that full
+Linux or Windows discovery is green.
