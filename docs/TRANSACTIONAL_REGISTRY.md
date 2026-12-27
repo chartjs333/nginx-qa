@@ -423,6 +423,10 @@ than silently printing zero. Values are in MiB (1,048,576 bytes).
 Aggregate RSS can count shared pages more than once and excludes the
 benchmark parent, OS, and non-worker processes. Sampling can miss peaks
 shorter than the interval. The benchmark records sample count and interval.
+Workers remain resident behind a finish barrier until the final sample,
+so normal process teardown cannot race measurement. On Linux the sampled
+RSS and the kernel's per-process peak may differ slightly because they come
+from different accounting interfaces.
 
 On Windows, use a temporary directory outside every Git working tree.
 For example in PowerShell, after confirming the directory is not inside
@@ -442,3 +446,34 @@ Do not remove an ancestor `.git` directory merely to run tests; choose a
 different, isolated temp directory. The Windows qualification workflow
 runs on pushes to the development branch and does not deploy or merge
 anything.
+
+
+#### Linux qualification with aggregate measurements (2026-12-27)
+
+Synthetic source: 434,000,000 bytes, 100 projects, 1,000 HTTP POST/GET/ACK
+tasks for each configuration. Migration took 9.78 seconds in the test
+environment. Measured with the new RSS sampler and completion barrier.
+
+| Workers | Tasks/s | p95 ms | Max worker peak RSS MiB | Sampled aggregate peak RSS MiB |
+|---:|---:|---:|---:|---:|
+| 1 | 16.0 | 75.193 | 109.82 | 110.18 |
+| 4 | 18.6 | 371.164 | 115.53 | 389.22 |
+| 8 | 19.7 | 722.049 | 108.02 | 710.77 |
+
+All 3,000 unique deliveries were ACKed, with no remaining work or
+duplicates during normal processing. A crashed worker's task was
+redelivered with the same ID and attempt number 2. The SQLite integrity
+check returned `ok`; the original source SHA-256 was unchanged.
+
+Windows qualification for implementation commit `d67c9a0`:
+[GitHub Actions run 52062745591](https://github.com/chartjs333/nginx-qa/actions/runs/52062745591).
+The Windows-focused lifecycle, memory and queue regression step and the
+434 MB benchmark step both completed successfully. The run also performs
+full unittest discovery and publishes its logs as an artifact.
+
+Linux full-discovery diagnostics: the original commit `97e31d5` was
+rechecked in a separate copy against 365 selected failing test methods
+from the current full run; all 365 reproduced on the original commit.
+Typical causes were hard-coded Windows roots, ancestor Git isolation
+checks in the sandbox, and the frozen zlib version. This is not a claim
+that full Linux or Windows discovery is green.
