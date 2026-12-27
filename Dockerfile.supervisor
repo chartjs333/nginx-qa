@@ -19,6 +19,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /
     && install -d -m 0711 -o root -g root /poolwork \
     && install -d -m 0700 -o 10001 -g 10001 /pool-state /pool-control \
     && install -d -m 0750 -o root -g qa-control /executors/slot-a /executors/slot-b \
+    && install -d -m 0750 -o root -g qa-control /managed-results \
     && install -d -m 0770 -o root -g qa-control /managed-artifacts \
     && install -d -m 0755 /jobs /config
 COPY --from=build /managed-supervisor /usr/local/bin/managed-supervisor

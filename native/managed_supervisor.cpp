@@ -676,6 +676,97 @@ struct Service {
             recycle = true;
         }
     }
+    // Called only at PID1 startup, after the previous namespace and every
+    // descendant have been fenced. The exporter executes as the old worker,
+    // with exactly one open output descriptor (not access to the result gate).
+    void export_completed_workspace() {
+        if (!state.managed() || state.phase != "completed" || state.policy().artifact.empty()) return;
+        const auto gate_path = fs::path(env("NGINX_QA_MANAGED_RESULT_ROOT", "/managed-results"));
+#ifdef SUPERVISOR_TEST
+        if (!fs::exists(gate_path)) return;
+#endif
+        Fd gate(open(gate_path.c_str(), O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC));
+        struct stat st{};
+        require(fstat(gate.fd,&st)==0 && S_ISDIR(st.st_mode), "invalid result gate");
+#ifndef SUPERVISOR_TEST
+        require(st.st_uid==0 && st.st_gid==control_gid && (st.st_mode&0777)==0750,
+                "result gate is not private");
+#endif
+        const auto name=state.generation+".bundle", temp=state.generation+".pending",
+                   failed=state.generation+".failed";
+        if (fstatat(gate.fd,name.c_str(),&st,AT_SYMLINK_NOFOLLOW)==0 ||
+            fstatat(gate.fd,failed.c_str(),&st,AT_SYMLINK_NOFOLLOW)==0) return;
+        unlinkat(gate.fd,temp.c_str(),0);
+        Fd out(openat(gate.fd,temp.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600));
+        const auto repo=generation_work()/"repo";
+        const auto policy=state.policy();
+        pid_t p=fork();
+        if(p==0) {
+            if(setsid()<0) _exit(126);
+#ifndef SUPERVISOR_TEST
+            const auto uid=uid_t(state.assigned_uid);
+            if(setgroups(0,nullptr)<0||setgid(uid)<0||setuid(uid)<0||geteuid()!=uid) _exit(126);
+#endif
+            if(prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0)<0) _exit(126);
+            struct rlimit limit{2147483648ULL,2147483648ULL};
+            if(setrlimit(RLIMIT_FSIZE,&limit)<0) _exit(126);
+            signal(SIGTERM,SIG_DFL); signal(SIGPIPE,SIG_DFL);
+            int nullfd=open("/dev/null",O_WRONLY|O_CLOEXEC);
+            if(nullfd<0||dup2(nullfd,STDERR_FILENO)<0) _exit(126);
+            close(nullfd);
+            std::vector<std::string> variables{"PATH=/usr/bin:/bin", "HOME=/nonexistent",
+                "GIT_CONFIG_NOSYSTEM=1","GIT_CONFIG_GLOBAL=/dev/null","GIT_TERMINAL_PROMPT=0",
+                "GIT_NO_REPLACE_OBJECTS=1","GIT_ALLOW_PROTOCOL=file"};
+            std::vector<char*> envp; for(auto& v:variables) envp.push_back(v.data()); envp.push_back(nullptr);
+            try {
+                require(read_line(repo/".git"/"HEAD")=="ref: refs/heads/"+policy.branch,"wrong result branch");
+                auto git=[&](std::vector<std::string> args, bool quiet) {
+                    std::vector<std::string> cmd{"/usr/bin/git","-c","core.hooksPath=/dev/null",
+                         "-c","core.fsmonitor=false","-C",repo.string()};
+                    cmd.insert(cmd.end(),args.begin(),args.end()); workspace_command(cmd,envp,quiet);
+                };
+                git({"merge-base","--is-ancestor",policy.head,"HEAD"},true);
+                git({"diff-index","--quiet","HEAD","--"},true);
+                if(dup2(out.fd,STDOUT_FILENO)<0) _exit(126);
+                git({"bundle","create","-","HEAD"},false);
+                _exit(0);
+            } catch(...) { _exit(126); }
+        }
+        int status=0; bool success=false;
+        if(p>0) {
+            auto end=steady_clock::now()+seconds(120);
+            while(!shutdown_requested&&steady_clock::now()<end) {
+                const auto waited=waitpid(p,&status,WNOHANG);
+                if(waited==p) { success=WIFEXITED(status)&&WEXITSTATUS(status)==0; break; }
+                if(waited<0&&errno!=EINTR) break;
+                usleep(100000);
+            }
+            // Always kill any remaining exporter process group. No next
+            // generation starts until this exporter has finished.
+            kill(-p,SIGKILL); kill(p,SIGKILL);
+            while(waitpid(p,&status,0)<0&&errno==EINTR) {}
+        }
+#ifndef SUPERVISOR_TEST
+        // Git configuration belongs to the old worker and could have started
+        // helpers outside the exporter session. PID1 is alone in this dedicated
+        // namespace; drain every descendant before publishing its output.
+        require(getpid()==1,"result export requires isolated PID1");
+        if(kill(-1,SIGKILL)<0) require(errno==ESRCH,"result descendant fence failed");
+        while(waitpid(-1,&status,0)>=0||errno==EINTR) {}
+        require(errno==ECHILD,"result descendant reap failed");
+#endif
+        if(shutdown_requested) { unlinkat(gate.fd,temp.c_str(),0); return; }
+        success=success&&fstat(out.fd,&st)==0&&st.st_size>0&&st.st_size<=2147483648LL;
+        if(!success) {
+            require(ftruncate(out.fd,0)==0,"result error marker");
+        }
+#ifndef SUPERVISOR_TEST
+        require(fchown(out.fd,0,control_gid)==0,"result owner");
+#endif
+        require(fchmod(out.fd,0640)==0&&fsync(out.fd)==0&&
+            renameat(gate.fd,temp.c_str(),gate.fd,(success?name:failed).c_str())==0&&fsync(gate.fd)==0,
+            "result publication failed");
+    }
     void serve(bool stdio = false) {
         Fd lock(open((state_dir / "lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600));
         require(flock(lock.fd, LOCK_EX | LOCK_NB) == 0, "another supervisor owns this state");
@@ -686,6 +777,7 @@ struct Service {
         require(managed_only || !state.managed(), "managed state on compatibility executor");
         bind_work_volume();
         recover();
+        export_completed_workspace();
 #ifdef SUPERVISOR_TEST
         if (stdio) {
             while (!shutdown_requested && !recycle) {

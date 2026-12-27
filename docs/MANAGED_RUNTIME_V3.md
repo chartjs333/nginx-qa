@@ -86,6 +86,7 @@ python -m nginx_qa.managed_runtime_v3 export \
   --database /absolute/path/to/managed-import.sqlite3 \
   --output /absolute/path/to/migration-package \
   --job-map /absolute/path/to/reviewed-jobs.json \
+  --scan-report /absolute/path/to/redacted-git-scan.json \
   --writers-stopped --git-history-reviewed
 ```
 
@@ -198,3 +199,211 @@ branches to external remotes, running new review/rework transitions, and
 migrating live host processes remain outside this release. In particular,
 a healthy or completed native process is not proof that a sprint's
 business result is accepted. Multi-host failover is not qualified.
+
+
+## v3 delivery, safe publication and portable backup
+
+This implementation retains the private immutable v2 archive. The v3
+controller owns new graph events, reviews, assignments, branch leases, result
+bundles and publication intents in its SQLite database. Neither legacy PID,
+host-port ownership, credentials nor old commands are handed to isolated
+workers. The two-slot capacity and independent resource ceilings are unchanged.
+
+### 1. Cutover safety (source machine)
+
+1. Take a verified offline backup of the **source** database, Git mirrors and
+   worktrees. Stop the old API, scheduler, agent services, process supervisor,
+   Git writers and any service managers/timers that might restart them. Drain
+   the legacy runtime using its own shutdown/stop commands so process and port
+   records are STOPPED/FAILED and released. Do not kill a PID copied from a
+   receipt: the operating system may have reused it.
+2. Run the following with the same OS account (or an appropriately privileged
+   account) as the old services, on the source host, not inside the new
+   container. Optionally name the actual systemd service(s) (Linux) or Windows
+   service name(s) with repeated `--stop-service` switches to request a graceful
+   service-manager stop. Omit the switches if you stopped services manually.
+
+   ```sh
+   python -m nginx_qa.managed_runtime_v3 preflight --database /absolute/path/to/managed-import.sqlite3
+   # Linux example: replace legacy-nginx-qa.service with the real unit name.
+   python -m nginx_qa.managed_runtime_v3 preflight --database /absolute/path/to/managed-import.sqlite3 --stop-service legacy-nginx-qa.service
+   ```
+
+   Preflight checks indexed records, local process table (recorded PIDs,
+   command lines and accessible working directories) and legacy listener ports.
+   The export repeats those checks inside its write transaction immediately
+   before fencing. It cannot prove that an arbitrary external writer or a
+   hidden process in another PID namespace is stopped; disable restarts,
+   scheduled tasks and any other hosts yourself. A reused PID or port may
+   conservatively block export: investigate rather than bypass the check.
+3. Execute the export command above with a new `--scan-report` filename and
+   explicit job mapping. Git history scanning is mandatory, including objects
+   reachable from exported HEADs and the exact accepted commits required by
+   live review/join tokens. Deleted files and commit messages are scanned too.
+   The report contains object IDs and rule names only. Known token formats,
+   private keys, credential URLs and recognizable literal credentials block
+   export before the retirement fence; an unreadable or oversized object also
+   fails closed. A detector is **not** proof of absence of every possible
+   secret: separately review unrelated refs, rotate discovered credentials,
+   and run your organization's full history scanner. Do not rewrite a
+   leased history blindly. Resolve discrepancies and regenerate the package.
+4. Transfer/import the package as described above, keeping its ACL private.
+   Never run the source writers after the retired fence. If an unfinished
+   legacy integration or Coordinator repair needs intervention, it remains
+   blocked for review rather than replaying old host-side effects.
+
+### 2. Workflow controller (destination)
+
+Mount your operator-reviewed configuration directory with
+`NGINX_QA_MANAGED_WORKFLOW_DIR` (default: deploy/server/managed-workflow).
+The default configuration intentionally runs no guessed job or outcome.
+
+```json
+{
+  "outcomes": {"approved-finite-build": "DONE"},
+  "nodes": {
+    "build": {
+      "job": "approved-finite-build",
+      "cpu_percent": 50,
+      "memory_bytes": 268435456,
+      "process_count": 32,
+      "wall_time_seconds": 120,
+      "max_attempts": 3,
+      "port": 18080,
+      "health_path": "/health",
+      "startup_seconds": 30,
+      "backoff_seconds": 5
+    }
+  }
+}
+```
+
+Use actual node/job IDs and an allowlisted finite job serving its required
+loopback health endpoint, committing its tracked output on its assigned branch,
+and exiting successfully. A job's outcome mapping is an explicit operating
+policy, not an inferred review approval. PID1 exports a Git bundle only after
+the preceding executor namespace has exited; its root-owned result directory
+is not accessible to the worker. The controller verifies hash, commit ancestry,
+read-only assignments and history before accepting a bundle. Dirty tracked
+output fails export; untracked files are not included in a Git result.
+The controller records result, two review tasks and publication intent
+transactionally; approval requires the two distinct configured reviewer records.
+Rejection requires feedback, starts rework from the rejected immutable commit
+subject to graph limits, and atomically transfers the branch lease. Routing uses
+the frozen graph and legacy token selection; all-parent joins wait for every
+parent and either require equal commits or create a no-FF merge. Conflicts
+remain explicit blockers, with input tokens preserved.
+
+Operator commands (not a public agent authentication interface):
+
+```sh
+docker compose --env-file .env.server -f compose.server.yaml exec managed-v3 python -m nginx_qa.managed_runtime_v3 workflow-status PROJECT SPRINT
+docker compose --env-file .env.server -f compose.server.yaml exec managed-v3 python -m nginx_qa.managed_runtime_v3 submit-result PROJECT SPRINT ASSIGNMENT DONE
+docker compose --env-file .env.server -f compose.server.yaml exec managed-v3 python -m nginx_qa.managed_runtime_v3 submit-review PROJECT SPRINT REVIEW_ID REVIEWER_ID APPROVE --config /workflow/workflow.json
+# REJECT requires --feedback-file /path/to/private-feedback.txt.
+```
+
+For agent-only assignments, an operator can submit a verified local bundle with
+`--bundle`. For a native attempt the trusted executor result gate is the only
+accepted bundle source. The operator must verify the actual reviewer's identity
+before invoking the command; reviewer ID is not a credential. The previous
+v2 HTTP agent/Coordinator recovery/graph repair API has not been transparently
+ported to these commands. Do not treat the v3 path as qualified for unattended
+legacy recovery or for agents that only speak the retired v2 HTTP protocol.
+
+### 3. Publication service
+
+Create a **private directory outside the Git checkout** readable by UID 10001.
+Set `NGINX_QA_MANAGED_PUBLICATION_DIR` in .env.server to that directory. Add
+`targets.json` mapping the exact frozen canonical repository identity:
+
+```json
+{
+  "github.com/your-org/your-repo": {
+    "url": "https://github.com/your-org/your-repo.git",
+    "allow_create": true,
+    "token_file": "/publication/token"
+  }
+}
+```
+
+Use a narrowly scoped repository write token in the separate file, never in
+the URL or configuration value, and restrict file access. For SSH use an
+`ssh://git@host/org/repo.git` URL and configure `ssh_key` and
+`known_hosts` with independently verified host keys; no insecure verification
+fallback is supported. Only the publisher gets these mounts and egress
+network; the v3 controller and both workers have no network. Enable explicitly:
+
+```sh
+docker compose --env-file .env.server -f compose.server.yaml --profile managed-publish up -d managed-v3-publisher
+```
+
+The durable outbox publishes only the leased branch, checks that the result
+descends from its expected commit, uses an exact remote-head CAS and never
+force-overwrites divergent work. An already-matching branch is acknowledged
+without another push; network failure retries with bounded exponential backoff.
+Publications for the same repository/branch are ordered. Conflicts are
+reported and block later publications on that branch. Inspect with
+`workflow-status`. This publishes branches/commits, not provider-specific
+PR/MR requests. Review/rework decisions and publication acknowledgement are
+separate durable statuses; a completed sprint does not mean its push succeeded.
+
+### 4. Server Edition backup / clean restore
+
+Server backup format 2 includes the managed v3 SQLite authority and verified
+content-addressed artifact bundles alongside PostgreSQL and legacy files.
+The bootstrap container mounts both volumes. Existing format 1 backups can
+still be restored, but do not contain managed data.
+
+1. Prevent new assignments and drain running native tasks. Reconcile until
+   all native attempts are terminal and completed results have been imported
+   into the controller. Stop application replicas, relay, NGINX, metrics,
+   managed-v3 controller and (if enabled) managed-v3-publisher. Keep PostgreSQL
+   running. The backup refuses an active application lock, a nonterminal
+   native attempt or an unarchived completed result. It takes the controller
+   and publication locks, an SQLite write barrier, and a consistent SQLite
+   Backup API snapshot; bundle digests and database integrity are verified.
+2. Run:
+
+   ```sh
+   docker compose --env-file .env.server -f compose.server.yaml stop nginx app relay metrics managed-v3
+   # If enabled:
+   docker compose --env-file .env.server -f compose.server.yaml --profile managed-publish stop managed-v3-publisher
+   docker compose --env-file .env.server -f compose.server.yaml run --rm -T --no-deps bootstrap backup --name before-rollout
+   docker compose --env-file .env.server -f compose.server.yaml run --rm -T --no-deps bootstrap export before-rollout > before-rollout.tar.gz
+   ```
+
+   Verify the reported SHA-256 against the exported archive; encrypt and
+   transfer it to independent storage. Credentials are not backed up by this
+   mechanism. Historical snapshots may still contain sensitive application
+   data; treat the archive as confidential.
+3. Restore only in a new Compose project with fresh PostgreSQL **and fresh
+   managed controller, artifact, pool, executor-state and work volumes**.
+   Start only PostgreSQL/Redis, not managed-v3 (which initializes its database).
+   The restore command validates archive inventory and managed DB/artifacts
+   before restoring; it refuses non-empty managed destinations. Example:
+
+   ```sh
+   docker compose --project-name nginxqa-restored --env-file .env.server -f compose.server.yaml up -d --wait postgres redis
+   docker compose --project-name nginxqa-restored --env-file .env.server -f compose.server.yaml run --rm -T --no-deps -v /absolute/backup-dir:/import:ro bootstrap restore --archive /import/before-rollout.tar.gz --confirm-empty
+   ```
+
+   Reprovision private publisher credentials and workflow configuration. Start
+   the service, inspect sprint state, checkpoints, review/publish queues,
+   registry counts and pending ACKs, and test on the restored project before
+   replacing the old instance. Do not reuse old executor PID trees, UID state,
+   host ports or mutable uncommitted workspaces; only verified portable Git
+   artifacts and historical terminal records are restored. Online backup of
+   active native process trees is deliberately unsupported; it must fail
+   rather than report an inconsistent backup.
+
+### Qualification boundary
+
+The v3 transition/controller layer is Python (logic reused from legacy pure
+graph helpers); the isolated execution and result export are native C++.
+The current implementation covers quorum review, rework cap, single/multi
+parent routing, immutable merge results and conservative failure blockers.
+Full legacy Coordinator recovery, repair and historical unresolved integration
+resumption, and authenticated v3 agent protocol parity require additional
+qualification before declaring a production cutover complete. Test local
+publication against a bare Git origin before enabling a real remote token.

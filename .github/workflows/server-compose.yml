@@ -11,6 +11,7 @@ on:
       - tools/smoke_native_managed_pool.py
       - tools/smoke_managed_runtime_v3.py
       - tests/test_managed_runtime_v3.py
+      - tests/test_managed_v3_delivery.py
       - tests/native_v3_workspace_probe.cpp
       - "schemas/managed-runtime-state-v3.schema.json"
       - tests/test_native_managed_pool.py
@@ -64,13 +65,13 @@ jobs:
           docker compose config --quiet
           python -m unittest discover -s tests -p test_native_supervisor.py -v
           python -m unittest discover -s tests -p test_native_managed_pool.py -v
-          python -m unittest tests.test_managed_runtime_v3 -v
+          python -m unittest tests.test_managed_runtime_v3 tests.test_managed_v3_delivery -v
           gcc -std=c11 -Wall -Wextra -Werror -O2 -static tests/native_supervisor_probe.c -o deploy/server/supervisor/jobs/probe
           chmod 755 deploy/server/supervisor/jobs/probe
           printf 'hold\t3\t/jobs/probe\thold\nfail\t3\t/jobs/probe\tfail\ncpu\t3\t/jobs/probe\tcpu\nram\t3\t/jobs/probe\tram\ncomplete\t3\t/jobs/probe\tcomplete\n' > deploy/server/supervisor/jobs.tsv
           gcc -std=c11 -Wall -Wextra -Werror -O2 -static tests/native_pool_probe.c -o deploy/server/supervisor/jobs/pool-probe
           chmod 755 deploy/server/supervisor/jobs/pool-probe
-          printf 'pool-escape\t3\t/jobs/pool-probe\tescape\npool-isolate\t3\t/jobs/pool-probe\tisolate\npool-fail-once\t3\t/jobs/pool-probe\tfail-once\npool-unhealthy\t3\t/jobs/pool-probe\tunhealthy\npool-cpu\t3\t/jobs/pool-probe\tcpu\npool-ram\t3\t/jobs/pool-probe\tram\npool-v3\t3\t/jobs/pool-probe\tv3\n' >> deploy/server/supervisor/jobs.tsv
+          printf 'pool-escape\t3\t/jobs/pool-probe\tescape\npool-isolate\t3\t/jobs/pool-probe\tisolate\npool-fail-once\t3\t/jobs/pool-probe\tfail-once\npool-unhealthy\t3\t/jobs/pool-probe\tunhealthy\npool-cpu\t3\t/jobs/pool-probe\tcpu\npool-ram\t3\t/jobs/pool-probe\tram\npool-v3\t3\t/jobs/pool-probe\tv3\npool-v3-complete\t3\t/jobs/pool-probe\tv3-complete\n' >> deploy/server/supervisor/jobs.tsv
           docker compose build bootstrap supervisor
           docker compose up -d --wait --wait-timeout 120 postgres redis
       - name: Import 434 MB and verify authoritative rows
@@ -165,6 +166,7 @@ jobs:
           docker compose up -d --wait --wait-timeout 120 postgres redis
           docker compose run --rm -T --no-deps -v "$RUNNER_TEMP/restore:/import:ro" bootstrap restore --archive /import/backup.tar.gz --confirm-empty | tee restore-report.json
           docker compose up -d --wait --wait-timeout 180 nginx relay
+          docker compose run --rm -T --no-deps --entrypoint python managed-v3 -c 'from nginx_qa.managed_runtime_v3 import RuntimeStore; from nginx_qa.managed_v3_workflow import status; s=RuntimeStore("/managed-v3","/managed-artifacts"); c=s.connect(); db=c.__enter__(); row=db.execute("SELECT sprint FROM sprints WHERE project=?",("9103",)).fetchone(); assert row; sprint=row[0]; assert s.state("9103",sprint)["state"]["legacy_status"]=="completed"; assert len(status(s,"9103",sprint)["publications"])==1; c.__exit__(None,None,None)'
           docker compose run --rm -T --no-deps bootstrap status > restored-status.json
           python -c 'import json; a=json.load(open("status.json")); b=json.load(open("restored-status.json")); assert a["authority_id"]==b["authority_id"] and b["projects"]==100 and b["source_bytes"]==434000000'
           python -m tools.smoke_server_compose backup-verify --url http://127.0.0.1:18025 --state "$RUNNER_TEMP/backup-task.json"

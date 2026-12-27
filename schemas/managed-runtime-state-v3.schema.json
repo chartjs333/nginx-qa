@@ -92,6 +92,37 @@
       "items": {
         "$ref": "#/$defs/attempt"
       }
+    },
+    "result_artifacts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "result_key",
+          "assignment_id",
+          "head",
+          "artifact"
+        ],
+        "properties": {
+          "result_key": {
+            "type": "string",
+            "pattern": "^result-[0-9a-f]{64}$"
+          },
+          "assignment_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+          },
+          "head": {
+            "type": "string",
+            "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+          },
+          "artifact": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      }
     }
   },
   "required": [

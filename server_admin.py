@@ -26,6 +26,7 @@ from urllib.parse import quote
 from docker_bootstrap import MUTABLE_BINDINGS, state_root
 from nginx_qa.postgres_registry import FORMAT, SCHEMA_ENV, PostgresRegistry
 from nginx_qa.redis_wakeup import URL_ENV
+from nginx_qa import managed_v3_backup
 from nginx_qa.runtime_sqlite import RuntimeStore, runtime_sources
 from nginx_qa.transactional_registry import (
     MARKER, POSTGRES_ENV, REGISTRY_ENV, configured_registry, source_identity, _json,
@@ -35,7 +36,7 @@ from tools.migrate_registry_postgres import migrate as migrate_postgres
 
 SCHEMA = "nginx_qa_registry"
 LOCK = ".server-operation.lock"
-BACKUP_VERSION = 1
+BACKUP_VERSION = 2
 DB_NAME = "nginxqa"
 DB_ROLE = "nginxqa"
 BACKUP_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}\Z")
@@ -264,6 +265,9 @@ def state_inventory(root):
     for dirname in ("legacy", "prompts"):
         for path, value in safe_tree(root / dirname).items():
             result[f"{dirname}/{path}"] = value
+    if (root / "managed").exists():
+        for path, value in safe_tree(root / "managed").items():
+            result[f"managed/{path}"] = value
     return result
 
 
@@ -276,29 +280,32 @@ def create_backup(root, name):
     inventory = state_inventory(root)
     with tempfile.TemporaryDirectory(prefix=".backup-", dir=target.parent) as temporary:
         temp = Path(temporary)
-        dump = temp / "registry.dump"
-        pg_tool("pg_dump", ["--format=custom", "--no-owner", "--no-acl",
-                            "--schema", SCHEMA, "--file", str(dump)])
-        if state_inventory(root) != inventory or authority_values(store) != before:
-            raise RuntimeError("State changed during backup")
-        manifest = {"version": BACKUP_VERSION, "schema": SCHEMA,
-                    "authority_id": store.authority_id, "sources": before["sources"],
-                    "runtime_sources": before["runtime_sources"],
-                    "files": {**inventory, "registry.dump": fingerprint(dump)}}
-        manifest_path = temp / "manifest.json"
-        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-        archive = temp / "backup.tar.gz"
-        with tarfile.open(archive, "w:gz", compresslevel=3) as tar:
-            tar.add(manifest_path, arcname="manifest.json", recursive=False)
-            tar.add(dump, arcname="registry.dump", recursive=False)
-            for dirname in ("legacy", "prompts"):
-                tar.add(root / dirname, arcname=dirname)
-        if state_inventory(root) != inventory:
-            raise RuntimeError("State changed while archiving")
-        with archive.open("rb") as file:
-            os.fsync(file.fileno())
-        # No overwrite, even if an operator created the name concurrently.
-        os.link(archive, target)
+        with managed_v3_backup.snapshot(managed_v3_backup.configured_paths(), temp / "managed") as has_managed:
+            dump = temp / "registry.dump"
+            pg_tool("pg_dump", ["--format=custom", "--no-owner", "--no-acl",
+                                "--schema", SCHEMA, "--file", str(dump)])
+            if state_inventory(root) != inventory or authority_values(store) != before:
+                raise RuntimeError("State changed during backup")
+            manifest = {"version": BACKUP_VERSION, "schema": SCHEMA,
+                        "authority_id": store.authority_id, "sources": before["sources"],
+                        "runtime_sources": before["runtime_sources"],
+                        "files": {**inventory, **({"managed/" + k: v for k, v in safe_tree(temp / "managed").items()} if has_managed else {}), "registry.dump": fingerprint(dump)}}
+            manifest_path = temp / "manifest.json"
+            manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+            archive = temp / "backup.tar.gz"
+            with tarfile.open(archive, "w:gz", compresslevel=3) as tar:
+                tar.add(manifest_path, arcname="manifest.json", recursive=False)
+                tar.add(dump, arcname="registry.dump", recursive=False)
+                for dirname in ("legacy", "prompts"):
+                    tar.add(root / dirname, arcname=dirname)
+                if has_managed:
+                    tar.add(temp / "managed", arcname="managed")
+            if state_inventory(root) != inventory:
+                raise RuntimeError("State changed while archiving")
+            with archive.open("rb") as file:
+                os.fsync(file.fileno())
+            # No overwrite, even if an operator created the name concurrently.
+            os.link(archive, target)
     return {"backup": target.name, "bytes": target.stat().st_size, "sha256": sha256(target)}
 
 
@@ -310,7 +317,7 @@ def extract_verified(archive, target):
             path = PurePosixPath(member.name)
             if (path.is_absolute() or ".." in path.parts or not path.parts
                     or path.as_posix() != member.name or member.name in members
-                    or path.parts[0] not in {"legacy", "prompts", "manifest.json", "registry.dump"}
+                    or path.parts[0] not in {"legacy", "prompts", "manifest.json", "registry.dump", "managed"}
                     or (path.parts[0] in {"manifest.json", "registry.dump"} and
                         (len(path.parts) != 1 or not member.isfile()))
                     or not (member.isfile() or member.isdir())):
@@ -319,11 +326,18 @@ def extract_verified(archive, target):
             tar.extract(member, target, filter="data")
     manifest = json.loads((target / "manifest.json").read_text(encoding="utf-8"))
     if (set(manifest) != {"version", "schema", "authority_id", "sources", "runtime_sources", "files"}
-            or manifest["version"] != BACKUP_VERSION or manifest["schema"] != SCHEMA):
+            or manifest["version"] not in (1, BACKUP_VERSION) or manifest["schema"] != SCHEMA):
         raise RuntimeError("Unsupported backup manifest")
     actual = {**state_inventory(target), "registry.dump": fingerprint(target / "registry.dump")}
     if actual != manifest["files"]:
         raise RuntimeError("Backup file checksum or inventory mismatch")
+    if (target / "managed").exists():
+        if manifest["version"] != BACKUP_VERSION:
+            raise RuntimeError("managed payload requires backup format v2")
+        managed = target / "managed"
+        if {p.name for p in managed.iterdir()} != {managed_v3_backup.DB_NAME, "artifacts"}:
+            raise RuntimeError("unexpected managed backup members")
+        managed_v3_backup.validate_snapshot(managed / managed_v3_backup.DB_NAME, managed / "artifacts")
     expected_marker = {"format": FORMAT, "schema": SCHEMA, "authority_id": manifest["authority_id"]}
     if json.loads(marker_path(target).read_text(encoding="utf-8")) != expected_marker:
         raise RuntimeError("Backup authority marker mismatch")
@@ -335,6 +349,11 @@ def restore_backup(root, archive):
     with tempfile.TemporaryDirectory(prefix=".restore-", dir="/backups") as temp:
         staging = Path(temp)
         manifest, marker = extract_verified(archive, staging)
+        managed_paths = managed_v3_backup.configured_paths()
+        if (staging / "managed").exists():
+            managed_v3_backup.check_restore_destination(managed_paths)
+        elif managed_paths:
+            managed_v3_backup.check_restore_destination(managed_paths)
         pg_tool("pg_restore", ["--exit-on-error", "--single-transaction", "--no-owner",
                                "--no-acl", "--dbname", DB_NAME, str(staging / "registry.dump")])
         # Never publish the marker until the restored database and state agree.
@@ -363,6 +382,8 @@ def restore_backup(root, archive):
                         (_json(runtime_sources(*paths)),))
         store.check_authority(config, history, pending)
         RuntimeStore(store).check_authority(*paths)
+        if (staging / "managed").exists():
+            managed_v3_backup.restore_snapshot(staging / "managed", managed_paths)
         with marker_path(root).open("x", encoding="utf-8") as file:
             json.dump(marker, file)
             file.flush()

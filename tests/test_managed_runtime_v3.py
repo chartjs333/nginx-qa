@@ -2,6 +2,7 @@
 import copy
 from dataclasses import asdict
 import json
+from contextlib import closing
 import os
 from pathlib import Path
 import shutil
@@ -65,7 +66,7 @@ class ActualLegacyCutoverTests(legacy.ManagedImportFixture):
         # Source DB cannot be mutated by upgraded or older binaries.
         with self.assertRaises(RuntimeError):
             importer.store.mutate_runtime_state(self.project_id, sprint, lambda s, c: None)
-        with sqlite3.connect(importer.store.database_path) as c:
+        with closing(sqlite3.connect(importer.store.database_path)) as c:
             with self.assertRaises(sqlite3.IntegrityError):
                 c.execute("UPDATE branch_leases SET status='released'")
         target = RuntimeStore(self.base / "target", self.base / "artifacts")
@@ -236,6 +237,17 @@ class ProjectionTests(unittest.TestCase):
         (repo / "worker-progress").write_text("not reset")
         subprocess.run(cmd, env=env, check=True)
         self.assertEqual((repo / "worker-progress").read_text(), "not reset")
+        self.git("config","user.name","Native Test",cwd=repo)
+        self.git("config","user.email","native@example.invalid",cwd=repo)
+        self.git("add","worker-progress",cwd=repo)
+        self.git("commit","-m","native result",cwd=repo)
+        result_gate=self.root/"result-gate"
+        result_gate.mkdir()
+        subprocess.run(cmd,env={**env,"NGINX_QA_MANAGED_RESULT_ROOT":str(result_gate)},check=True)
+        from nginx_qa.managed_v3_publication import bundle_repo
+        with bundle_repo(result_gate/"generation.bundle") as (bare,head):
+            self.assertEqual(head,self.git("rev-parse","HEAD",cwd=repo))
+            self.assertEqual(self.git("show",head+":worker-progress",cwd=bare),"not reset")
         bundle = self.artifacts / (w["artifact"] + ".bundle")
         with bundle.open("ab") as f:
             f.write(b"corrupt")

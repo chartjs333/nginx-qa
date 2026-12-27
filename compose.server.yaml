@@ -64,7 +64,13 @@ services:
     <<: *server
     command: ["init"]
     restart: "no"
+    environment:
+      <<: *server-env
+      NGINX_QA_MANAGED_V3_ROOT: /managed-v3
+      NGINX_QA_MANAGED_V3_ARTIFACTS: /managed-artifacts
     volumes:
+      - managed-v3-state:/managed-v3
+      - managed-artifacts:/managed-artifacts
       - server-data:/data
       - server-backups:/backups
     depends_on:
@@ -131,6 +137,7 @@ services:
       - executor-a-control:/control
       - executor-a-work:/poolwork
       - managed-artifacts:/managed-artifacts:ro
+      - managed-results:/managed-results
       - ./deploy/server/supervisor/jobs.tsv:/config/jobs.tsv:ro
       - ./deploy/server/supervisor/jobs:/jobs:ro
 
@@ -151,6 +158,7 @@ services:
       - executor-b-control:/control
       - executor-b-work:/poolwork
       - managed-artifacts:/managed-artifacts:ro
+      - managed-results:/managed-results
       - ./deploy/server/supervisor/jobs.tsv:/config/jobs.tsv:ro
       - ./deploy/server/supervisor/jobs:/jobs:ro
 
@@ -200,7 +208,7 @@ services:
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     entrypoint: ["python", "-m", "nginx_qa.managed_runtime_v3"]
-    command: ["dispatch", "--loop"]
+    command: ["dispatch", "--loop", "--config", "/workflow/workflow.json"]
     restart: unless-stopped
     # This controller requires no PostgreSQL/Redis credentials or network.
     environment: {}
@@ -209,11 +217,36 @@ services:
       - managed-v3-state:/managed-v3
       - managed-artifacts:/managed-artifacts
       - supervisor-pool-control:/pool-control:ro
+      - managed-results:/managed-results:ro
+      - ${NGINX_QA_MANAGED_WORKFLOW_DIR:-./deploy/server/managed-workflow}:/workflow:ro
     depends_on:
       supervisor-pool:
         condition: service_started
     cpus: 0.5
     mem_limit: 256m
+    pids_limit: 32
+
+  managed-v3-publisher:
+    image: nginxqa-server:local
+    profiles: ["managed-publish"]
+    user: "10001:10001"
+    init: true
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    entrypoint: ["python", "-m", "nginx_qa.managed_runtime_v3"]
+    command: ["publish", "--loop", "--config", "/publication/targets.json"]
+    restart: unless-stopped
+    environment: {}
+    networks: [publication-egress]
+    volumes:
+      - managed-v3-state:/managed-v3
+      - managed-artifacts:/managed-artifacts:ro
+      - ${NGINX_QA_MANAGED_PUBLICATION_DIR:-./deploy/server/managed-publication}:/publication:ro
+    cpus: 0.5
+    mem_limit: 256m
+    memswap_limit: 256m
     pids_limit: 32
 
   app:
@@ -318,6 +351,7 @@ services:
       - prometheus
 
 networks:
+  publication-egress:
   backend:
     internal: true
   frontend:
@@ -342,3 +376,4 @@ volumes:
   supervisor-pool-control:
   managed-v3-state:
   managed-artifacts:
+  managed-results:

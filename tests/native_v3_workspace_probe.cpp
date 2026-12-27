@@ -24,6 +24,10 @@ int main(int argc, char** argv) {
         service.stage_git(policy,artifact.fd,envp);
         require(fs::current_path()==fs::canonical(work/generation/"repo"/policy.cwd),"bad cwd");
         require(fs::exists(argv[7]),"tracked file missing");
+        if (std::getenv("NGINX_QA_MANAGED_RESULT_ROOT")) {
+            service.state.phase="completed";
+            service.export_completed_workspace();
+        }
         return 0;
     } catch(const std::exception& e) {
         std::cerr<<e.what()<<'\n';return 1;

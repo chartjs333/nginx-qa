@@ -108,6 +108,8 @@ class NativeManagedProcessAdapter:
         self.timeout = timeout
 
     def _request(self, command):
+        if not hasattr(socket, "AF_UNIX"):
+            raise SupervisorUnavailable("managed pool requires Unix domain sockets")
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
                 # Placement may inspect both slots and a bounded number of IPC calls.

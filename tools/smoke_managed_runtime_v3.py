@@ -15,10 +15,10 @@ from tests.test_managed_runtime_v3 import APPROVAL, checkpoint
 from tools.smoke_native_managed_pool import compose, force_restart, http, idle, wait
 
 
-def create_package(output, *, small):
+def create_package(output, *, small, complete=False):
     fixture = ManagedImportFixture()
     # Independent repository identities; both retain the same branch name.
-    fixture.project_id = "9101" if small else "9102"
+    fixture.project_id = "9103" if complete else ("9101" if small else "9102")
     fixture.canonical_remote = "example.invalid/acme/" + fixture.project_id
     fixture.setUp()
     supervisor = None
@@ -54,7 +54,7 @@ def create_package(output, *, small):
         after = importer.store.runtime_state(fixture.project_id, sprint)
         assert after["port_leases"][0]["status"] == "released"
         checkpoint(importer.store, fixture.project_id, sprint)
-        mapping = {process["process_id"]: {"legacy_command": process["command_redacted"], "job": "pool-v3",
+        mapping = {process["process_id"]: {"legacy_command": process["command_redacted"], "job": "pool-v3-complete" if complete else "pool-v3",
                                            "port": 18080, "health_path": "/health", "startup_seconds": 60}}
         export_legacy(importer.store.database_path, output, mapping, **APPROVAL)
         state = json.loads(next(output.glob("*.v3.json")).read_text())
@@ -115,6 +115,44 @@ def main():
             wait(spec["generation"], lambda d: d["phase"] == "stopped")
         idle("slot-a")
         idle("slot-b")
+        # Wait for the SQLite controller, not just the C++ pool. Backups
+        # must refuse while any native attempt remains nonterminal there.
+        def cli(*args):
+            return json.loads(compose("exec","-T","managed-v3","python","-m","nginx_qa.managed_runtime_v3",*args))
+        def controller_terminal(state, spec, phase):
+            deadline=time.monotonic()+60
+            while time.monotonic()<deadline:
+                current=cli("status",state["project_id"],state["sprint_id"])
+                if any(x["generation"]==spec["generation"] and x["phase"]==phase for x in current["execution"]):
+                    return
+                time.sleep(1)
+            raise AssertionError("v3 controller did not persist terminal state")
+        for state,spec in entries:
+            controller_terminal(state,spec,"stopped")
+        # A real finite job commits output; the restarted root PID1 exports
+        # only committed Git objects before the slot can be reassigned.
+        package=root/"complete"
+        state,spec=create_package(package,small=True,complete=True)
+        report=json.loads(compose("run","--rm","-T","--no-deps","-v",str(package)+":/import:ro",
+                                  "managed-v3","import","--source","/import"))
+        assert report["imported"]==1,report
+        wait(spec["generation"],lambda d:d["phase"]=="completed",timeout=120)
+        controller_terminal(state,spec,"completed")
+        p,s=state["project_id"],state["sprint_id"]
+        result=cli("submit-result",p,s,spec["assignment"],"DONE")
+        assert not result["replay"],result
+        status=cli("workflow-status",p,s)
+        assert len(status["active_reviews"])==2,status
+        for review in status["active_reviews"]:
+            cli("submit-review",p,s,review["assignment_id"],review["reviewer_id"],"APPROVE")
+        deadline=time.monotonic()+60
+        while time.monotonic()<deadline:
+            if cli("status",p,s)["state"]["legacy_status"]=="completed":
+                break
+            time.sleep(1)
+        else:
+            raise AssertionError("native result did not reach terminal graph node")
+        print("Managed v3 Docker completed result and review quorum verified")
         print("Managed v3 Docker: two migrated legacy sprints, fresh port and generation, exact Git/checkpoint/branch lineage, "
               "isolated slots, replay and worker crash recovery verified")
 

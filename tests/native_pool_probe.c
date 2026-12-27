@@ -40,18 +40,20 @@ int main(int argc,char** argv) {
     int check=isolation();if(check){fprintf(stderr,"pool isolation %d\n",check);return 100+check;}
     const char* port=getenv("NGINX_QA_MANAGED_PORT"),*gen=getenv("NGINX_QA_MANAGED_LAUNCH_NONCE");
     if(!port||!gen||!getenv("NGINX_QA_MANAGED_PROJECT_ID")||!getenv("NGINX_QA_MANAGED_ASSIGNMENT_ID"))return 65;
-    if(!strcmp(argv[1],"v3")) {
+    int complete=!strcmp(argv[1],"v3-complete");
+    if(!strcmp(argv[1],"v3")||complete) {
         const char *workspace=getenv("NGINX_QA_MANAGED_WORKSPACE");
         char cwd[4096];
         if(!workspace||!getcwd(cwd,sizeof cwd)||strcmp(cwd,workspace)||
            access("service.py",R_OK)!=0||access(".git/HEAD",R_OK)!=0||
-           access("/managed-artifacts",R_OK|X_OK)==0||access("/managed-v3",R_OK|X_OK)==0||
+           access("/managed-results",R_OK|X_OK)==0||access("/managed-artifacts",R_OK|X_OK)==0||access("/managed-v3",R_OK|X_OK)==0||
            getenv("LEGACY_SECRET")||getenv("NGINX_QA_MANAGED_PID"))return 78;
         FILE *head=fopen(".git/HEAD","r");
         char branch[256];
         if(!head||!fgets(branch,sizeof branch,head)||fclose(head)||
            strcmp(branch,"ref: refs/heads/agent/managed-build\n"))return 79;
     }
+    if(complete && system("printf 'completed native output\n' > result.txt && git add result.txt && git -c user.name=CI -c user.email=ci@example.invalid commit -m result >/dev/null")!=0) return 80;
     int launches=0;
     FILE* old=fopen("checkpoint","r");
     if(old){if(fscanf(old,"%d",&launches)!=1)return 66;fclose(old);}
@@ -72,6 +74,7 @@ int main(int argc,char** argv) {
     if(!strcmp(argv[1],"escape")){pid_t pid=fork();if(pid<0)return 75;if(!pid){close(sock);if(setsid()<0)_exit(76);hold();}}
     const char* healthy="HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n";
     const char* bad="HTTP/1.0 503 Unavailable\r\nContent-Length: 0\r\n\r\n";
+    int served=0;
     for(;;) {
         int client=accept(sock,NULL,NULL);
         if(client<0){if(errno==EINTR)continue;return 77;}
@@ -79,5 +82,6 @@ int main(int argc,char** argv) {
         if(received>0){const char* response=!strcmp(argv[1],"unhealthy")?bad:healthy;
             if(write(client,response,strlen(response))<0 && errno!=EPIPE){close(client);continue;}}
         close(client);while(waitpid(-1,NULL,WNOHANG)>0){}
+        if(complete&&++served>=4) {close(sock);return 0;}
     }
 }

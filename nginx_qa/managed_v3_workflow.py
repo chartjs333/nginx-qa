@@ -1,0 +1,424 @@
+"""Native v3 review/rework/graph scheduling; no old host process/port operations.
+
+Graph routing and join-token selection use the same pure functions as managed
+continuity. All new durable effects share the v3 SQLite write transaction.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import tempfile
+import time
+
+from .managed_continuity import (
+    ManagedContinuityRuntime, _allowed_outcomes, _graph_revision, _node,
+    _outcome_target, _stable_id,
+)
+from .managed_git_safety import git, git_env, PATTERNS
+from .managed_runtime_v3 import _require, canonical, digest, validate_state, TERMINAL
+from .branch_leases import deterministic_branch_lease_id
+from .managed_v3_publication import capture_result, bundle_repo, install_bundle
+from .native_managed_pool import ManagedAttempt
+from .sprint_types import managed_occurrence_id, managed_result_key, managed_transition_token_id, managed_integration_id, managed_integration_workspace_id, review_request_fingerprint
+
+
+def now():
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00","Z")
+
+
+def init_tables(c):
+    c.execute("""CREATE TABLE IF NOT EXISTS v3_workflows(
+        project TEXT NOT NULL,sprint TEXT NOT NULL,body TEXT NOT NULL,
+        PRIMARY KEY(project,sprint), FOREIGN KEY(project,sprint) REFERENCES sprints(project,sprint))""")
+    new_due = not c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v3_workflow_due'").fetchone()
+    c.execute("""CREATE TABLE IF NOT EXISTS v3_workflow_due(
+        project TEXT NOT NULL,sprint TEXT NOT NULL,next_at REAL NOT NULL DEFAULT 0,
+        error TEXT, attempts INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(project,sprint), FOREIGN KEY(project,sprint) REFERENCES sprints(project,sprint))""")
+    c.execute("CREATE INDEX IF NOT EXISTS v3_workflow_due_order ON v3_workflow_due(next_at,project,sprint)")
+    if new_due:
+        c.execute("""INSERT OR IGNORE INTO v3_workflow_due(project,sprint)
+            SELECT project,sprint FROM sprints WHERE json_extract(state_json,'$.legacy_status')='active'""")
+    c.execute("""CREATE TABLE IF NOT EXISTS v3_result_due(
+        generation TEXT PRIMARY KEY REFERENCES attempts(generation), next_at REAL NOT NULL,
+        attempts INTEGER NOT NULL,error TEXT)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS v3_workflow_events(
+        project TEXT NOT NULL,sprint TEXT NOT NULL,seq INTEGER NOT NULL,body TEXT NOT NULL,
+        PRIMARY KEY(project,sprint,seq), FOREIGN KEY(project,sprint) REFERENCES sprints(project,sprint))""")
+
+
+def initial_domain(archive):
+    """Retain graph/receipts, not old process, host workspace, token or secret records."""
+    _require(isinstance(archive.get("workflow"),dict), "legacy workflow unavailable")
+    fields = ("graph_revision","graph_revisions","workflow","result_receipts","review_assignments","reviews")
+    domain = {k: archive[k] for k in fields}
+    domain["assignment_meta"] = {a["assignment_id"]: {
+        "graph_revision": a["graph_revision"], "rework_cycle": a.get("rework_cycle",0),
+    } for a in archive["assignments"]}
+    domain["blockers"] = []
+    domain["integrations"] = []
+    # Unresolved legacy recovery and integration artifacts are retained in the
+    # audit archive, not silently interpreted as ready native work.
+    if any(i.get("status") in ("PREPARED","CONFLICT","FAILED") for i in archive.get("integrations",[])):
+        domain["blockers"].append({"reason":"LEGACY_INTEGRATION_REQUIRES_RECOVERY"})
+    if any(i.get("status") in ("open","pending","active") for i in archive.get("coordinator_contexts",[])):
+        domain["blockers"].append({"reason":"LEGACY_COORDINATOR_REQUIRES_RECOVERY"})
+    return domain
+
+
+def load(c, project, sprint):
+    row = c.execute("SELECT state_json,archive_json FROM sprints WHERE project=? AND sprint=?",(project,sprint)).fetchone()
+    _require(row is not None, "unknown sprint")
+    state, archive = validate_state(json.loads(row[0])),json.loads(row[1])
+    old = c.execute("SELECT body FROM v3_workflows WHERE project=? AND sprint=?",(project,sprint)).fetchone()
+    domain = json.loads(old[0]) if old else initial_domain(archive)
+    return state,archive,domain
+
+
+def save(c,state,domain,event=None):
+    validate_state(state)
+    project,sprint=state["project_id"],state["sprint_id"]
+    c.execute("UPDATE sprints SET state_json=? WHERE project=? AND sprint=?",(canonical(state),project,sprint))
+    c.execute("""INSERT INTO v3_workflows VALUES(?,?,?) ON CONFLICT(project,sprint)
+                DO UPDATE SET body=excluded.body""",(project,sprint,canonical(domain)))
+    if state["legacy_status"] != "active":
+        c.execute("DELETE FROM v3_workflow_due WHERE project=? AND sprint=?",(project,sprint))
+    else:
+        c.execute("UPDATE v3_workflow_due SET next_at=0 WHERE project=? AND sprint=?",(project,sprint))
+    if event:
+        seq=c.execute("SELECT COALESCE(MAX(seq),0)+1 FROM v3_workflow_events WHERE project=? AND sprint=?",
+                      (project,sprint)).fetchone()[0]
+        c.execute("INSERT INTO v3_workflow_events VALUES(?,?,?,?)",(project,sprint,seq,canonical({"at":now(),**event})))
+
+
+def record(items,key,value):
+    matches=[x for x in items if x[key]==value]
+    _require(len(matches)==1,"workflow identity missing or duplicated")
+    return matches[0]
+
+
+def settle(c,state,domain,assignment,status):
+    aid=assignment["assignment_id"]
+    live=c.execute("SELECT phase FROM attempts WHERE project=? AND sprint=? AND assignment=?",
+                   (state["project_id"],state["sprint_id"],aid)).fetchone()
+    _require(not live or live[0] in TERMINAL,"native process tree not terminal")
+    assignment.update(status=status,migration_state="historical")
+    state["active_assignment_ids"].remove(aid)
+    state["native_attempts"]=[a for a in state["native_attempts"] if a["assignment"]!=aid]
+    if assignment["branch_lease_id"]:
+        l=record(state["branch_leases"],"lease_id",assignment["branch_lease_id"])
+        l.update(status="released",released_at=now())
+        c.execute("UPDATE branch_leases SET status='released' WHERE lease_id=?",(l["lease_id"],))
+
+
+def submit_result(store, project, sprint, assignment, outcome, *, bundle=None, result_root=None):
+    with store.connect() as c:
+        c.execute("BEGIN IMMEDIATE")
+        state,archive,domain=load(c,project,sprint)
+        a=record(state["assignments"],"assignment_id",assignment)
+        previous=[x for x in domain["result_receipts"] if x["assignment_id"]==assignment]
+        if previous:
+            _require(len(previous)==1 and previous[0]["outcome"]==outcome,"result conflict")
+            if bundle is not None:
+                from .managed_runtime_v3 import file_digest
+                existing=c.execute("SELECT artifact FROM v3_results WHERE project=? AND sprint=? AND assignment=?",
+                                   (project,sprint,assignment)).fetchone()
+                _require(existing and existing[0]==file_digest(Path(bundle)),"result bundle conflict")
+            return {"result_key":previous[0]["result_key"],"replay":True}
+        _require(a["status"]=="active" and state["legacy_status"]=="active","assignment not active")
+        meta=domain["assignment_meta"][assignment]
+        graph=_graph_revision(domain,meta["graph_revision"])["definition"]
+        node=_node(domain,meta["graph_revision"],a["node_id"])
+        _require(outcome in _allowed_outcomes(node),"invalid assignment outcome")
+        artifact,head,generation=capture_result(store,c,state,archive,a,bundle=bundle,result_root=result_root)
+        key=managed_result_key(assignment,outcome,head)
+        domain["result_receipts"].append({"result_key":key,"assignment_id":assignment,"outcome":outcome,
+            "result_commit":head,"from_commit":a["initial_head_commit"],"artifact":artifact,"accepted_at":now()})
+        reviewers=graph["execution"]["reviewers"]
+        _require(len(reviewers)==2,"review quorum must be two")
+        for index,reviewer in enumerate(reviewers,1):
+            domain["review_assignments"].append({"assignment_id":_stable_id("review",key,index,compact=True),
+                "source_assignment_id":assignment,"result_key":key,"result_commit":head,
+                "reviewer_id":reviewer["id"],"reviewer_phone":reviewer["phone"],"reviewer_index":index,
+                "status":"active","decision":None})
+        a["status"]="reviews_pending"
+        record(domain["workflow"]["occurrences"],"occurrence_id",a["occurrence_id"])["state"]="reviews_pending"
+        save(c,state,domain,{"kind":"RESULT_ACCEPTED","assignment":assignment,"result_key":key})
+        return {"result_key":key,"replay":False}
+
+
+def input_bundle(store,c,state,domain,key):
+    receipt=record(domain["result_receipts"],"result_key",key)
+    aid=receipt["assignment_id"]
+    row=c.execute("SELECT artifact,head FROM v3_results WHERE project=? AND sprint=? AND assignment=?",
+                  (state["project_id"],state["sprint_id"],aid)).fetchone()
+    if row:
+        _require(row[1]==receipt["result_commit"],"receipt result mismatch")
+        return row[0],row[1]
+    # Migrated legacy receipt: only an exact verified worktree HEAD is usable.
+    a=record(state["assignments"],"assignment_id",aid)
+    w=record(state["workspaces"],"workspace_id",a["workspace_id"])
+    _require(w["artifact"] and w["head"]==receipt["result_commit"],"legacy accepted result artifact unavailable")
+    return w["artifact"],w["head"]
+
+
+def create_assignment(store,c,state,archive,domain,*,node_id,occurrence,revision,source_kind,
+                      result_keys,artifact,head,cycle=0,policy=None):
+    graph=_graph_revision(domain,revision)["definition"]
+    node=_node(domain,revision,node_id)
+    project,sprint=state["project_id"],state["sprint_id"]
+    aid=_stable_id("assignment",sprint,occurrence,node_id,revision,source_kind,cycle,",".join(result_keys),compact=True)
+    wid=_stable_id("workspace",project,sprint,node_id,aid)
+    workspace=node["workspace"]
+    access=workspace["access"]
+    branch=(workspace.get("git") or graph["git"])["assigned_branch"] if access=="write" else None
+    mirror=archive["repository"]["mirror_storage_key"]
+    lease_id=None
+    if branch:
+        # Unique global write branch ownership enforced by the v3 index.
+        lease_id=deterministic_branch_lease_id(mirror,branch,aid)
+        c.execute("INSERT INTO branch_leases VALUES(?,?,?,?,?,?,?)",(lease_id,mirror,branch.casefold(),project,sprint,aid,"active"))
+        state["branch_leases"].append({"lease_id":lease_id,"assignment_id":aid,"branch":branch,
+            "source_commit":head,"initial_head_commit":head,"mode":"write","status":"active",
+            "acquired_at":now(),"released_at":None,"mirror_storage_key":mirror})
+    native_branch=branch or "native-read-"+digest(wid)[:24]
+    a={"assignment_id":aid,"node_id":node_id,"occurrence_id":occurrence,"status":"active",
+       "workspace_id":wid,"source_commit":head,"initial_head_commit":head,"branch_lease_id":lease_id,
+       "migration_state":"awaiting_job"}
+    state["assignments"].append(a)
+    state["active_assignment_ids"].append(aid)
+    state["workspaces"].append({"workspace_id":wid,"assignment_id":aid,"source_commit":head,
+        "initial_head_commit":head,"legacy_branch":branch,"artifact":artifact,"head":head,
+        "native_branch":native_branch,"cwd":"."})
+    domain["assignment_meta"][aid]={"graph_revision":revision,"rework_cycle":cycle}
+    if policy:
+        # Only operator-supplied fixed native job allowlist semantics, no frozen
+        # Python argv/environment or legacy host-port/PID used.
+        _require(policy["port"] not in {p["port"] for p in archive["port_leases"]},"legacy host port cannot be reused")
+        gen="v3-"+digest([project,sprint,aid,state["legacy_state_sha256"]])[:48]
+        attempt=ManagedAttempt(generation=gen,project=project,sprint=sprint,assignment=aid,
+            process="native-"+digest(gen)[:40],artifact=artifact,git_head=head,git_branch=native_branch,
+            git_cwd=".",**policy)
+        attempt.wire()
+        spec=asdict(attempt)
+        state["native_attempts"].append(spec)
+        a["migration_state"]="native"
+        c.execute("INSERT INTO attempts(generation,project,sprint,assignment,spec_json,phase) VALUES(?,?,?,?,?,'ready')",
+                  (gen,project,sprint,aid,canonical(spec)))
+    return aid
+
+
+def merge_inputs(store, inputs):
+    """Deterministic ordered, no-fast-forward merge using only isolated objects.
+    No checkout, external merge drivers, remote credentials or Git hooks.
+    """
+    if len({head for _,head in inputs})==1:
+        return inputs[0]
+    first, head=inputs[0]
+    with bundle_repo(store.artifacts/(first+".bundle"),head=head) as (repo,current):
+        env=git_env()
+        env.update(GIT_AUTHOR_NAME="nginx-qa integration",GIT_AUTHOR_EMAIL="integration@nginxqa.invalid",
+                   GIT_COMMITTER_NAME="nginx-qa integration",GIT_COMMITTER_EMAIL="integration@nginxqa.invalid",
+                   GIT_AUTHOR_DATE="2000-01-01T00:00:00+00:00",GIT_COMMITTER_DATE="2000-01-01T00:00:00+00:00")
+        for index,(artifact,other) in enumerate(inputs[1:],1):
+            if other==current:
+                continue
+            ref="refs/heads/input"+str(index)
+            git(repo,"fetch","--no-tags",str((store.artifacts/(artifact+".bundle")).absolute()),"HEAD:"+ref)
+            merge=git(repo,"merge-tree","--write-tree",current,other,allowed=(0,1))
+            if merge.returncode:
+                raise ValueError("INTEGRATION_CONFLICT")
+            tree=merge.stdout.decode("ascii").splitlines()[0]
+            current=git(repo,"commit-tree",tree,"-p",current,"-p",other,"-m","Managed integration",
+                        env=env).stdout.decode("ascii").strip()
+        git(repo,"update-ref","refs/heads/result",current)
+        git(repo,"symbolic-ref","HEAD","refs/heads/result")
+        with tempfile.TemporaryDirectory(prefix="v3-merge-") as name:
+            bundle=Path(name)/"result.bundle"
+            git(repo,"bundle","create",str(bundle),"HEAD")
+            return install_bundle(store,bundle,source_commit=head)
+
+
+def review(store,project,sprint,review_id,reviewer,decision,feedback="",*,policies=None):
+    _require(decision in ("APPROVE","REJECT") and (decision!="REJECT" or bool(feedback.strip())),"invalid review decision")
+    _require(len(feedback)<=16384 and not any(p.search(feedback.encode()) for p in PATTERNS.values()),
+             "review feedback contains a possible credential or is too long")
+    policies=policies or {}
+    with store.connect() as c:
+        c.execute("BEGIN IMMEDIATE")
+        state,archive,domain=load(c,project,sprint)
+        r=record(domain["review_assignments"],"assignment_id",review_id)
+        _require(r["reviewer_id"]==reviewer,"reviewer identity mismatch")
+        fingerprint=review_request_fingerprint(review_id,decision,feedback.strip())
+        if r["status"]=="decided":
+            _require(r["decision"]==decision and r.get("v3_fingerprint",r.get("request_fingerprint"))==fingerprint,"review conflict")
+            return {"replay":True}
+        _require(r["status"]=="active","review is no longer active")
+        a=record(state["assignments"],"assignment_id",r["source_assignment_id"])
+        _require(a["status"]=="reviews_pending","source not awaiting reviews")
+        receipt=record(domain["result_receipts"],"result_key",r["result_key"])
+        r.update(status="decided",decision=decision,v3_fingerprint=fingerprint,decided_at=now())
+        domain["reviews"].append({"assignment_id":review_id,"result_key":r["result_key"],"decision":decision,
+                                  "feedback":feedback.strip(),"decided_at":now()})
+        peers=[x for x in domain["review_assignments"] if x["result_key"]==r["result_key"]]
+        meta=domain["assignment_meta"][a["assignment_id"]]
+        revision=meta["graph_revision"]
+        occurrence=record(domain["workflow"]["occurrences"],"occurrence_id",a["occurrence_id"])
+        if decision=="REJECT":
+            for peer in peers:
+                if peer["status"]=="active":
+                    peer["status"]="cancelled"
+            cycle=meta["rework_cycle"]+1
+            maximum=_graph_revision(domain,revision)["definition"]["execution"]["max_rework_cycles"]
+            if cycle>maximum:
+                settle(c,state,domain,a,"blocked")
+                occurrence["state"]="blocked"
+                domain["blockers"].append({"reason":"REWORK_LIMIT_EXCEEDED","assignment":a["assignment_id"]})
+            else:
+                artifact,head=input_bundle(store,c,state,domain,r["result_key"])
+                settle(c,state,domain,a,"completed")
+                occurrence["state"]="active"
+                create_assignment(store,c,state,archive,domain,node_id=a["node_id"],occurrence=a["occurrence_id"],
+                    revision=revision,source_kind="rework_result",result_keys=[r["result_key"]],
+                    artifact=artifact,head=head,cycle=cycle,policy=policies.get(a["node_id"]))
+        elif sum(p.get("decision")=="APPROVE" for p in peers)==2:
+            settle(c,state,domain,a,"completed")
+            occurrence["state"]="completed"
+            target=_outcome_target(_graph_revision(domain,revision)["definition"],a["node_id"],receipt["outcome"])
+            terminal=_node(domain,domain["graph_revision"],target).get("type")=="terminal"
+            domain["workflow"]["transition_tokens"].append({
+                "token_id":managed_transition_token_id(sprint,a["occurrence_id"],r["result_key"],target),
+                "source_occurrence_id":a["occurrence_id"],"source_node_id":a["node_id"],"source_graph_revision":revision,
+                "result_key":r["result_key"],"target_node_id":target,
+                "target_graph_revision":domain["graph_revision"] if terminal else None,
+                "status":"terminal" if terminal else "available","consumed_by_occurrence_id":None,"created_at":now()})
+        save(c,state,domain,{"kind":"REVIEW_DECIDED","review":review_id,"decision":decision})
+        return {"replay":False}
+
+
+def reconcile_one(store,project,sprint,policies):
+    with store.connect() as c:
+        c.execute("BEGIN IMMEDIATE")
+        state,archive,domain=load(c,project,sprint)
+        if state["legacy_status"]!="active":
+            return False
+        if any(b["reason"].startswith("LEGACY_") for b in domain["blockers"]):
+            return False
+        revision=domain["graph_revision"]
+        tokens=domain["workflow"]["transition_tokens"]
+        for target in sorted({t["target_node_id"] for t in tokens if t["status"]=="available"}):
+            if any(b.get("target")==target for b in domain["blockers"]):
+                continue
+            selected=ManagedContinuityRuntime._ready_tokens(domain,target)
+            if not selected:
+                continue
+            keys=[t["result_key"] for t in selected]
+            ids=[t["token_id"] for t in selected]
+            node=_node(domain,revision,target)
+            try:
+                inputs=[input_bundle(store,c,state,domain,key) for key in keys]
+                divergent=len({head for _,head in inputs})>1
+                if divergent and node["workspace"].get("join_strategy","require_same_commit")!="merge_no_ff":
+                    raise ValueError("JOIN_COMMIT_DIVERGENCE")
+                artifact,head=merge_inputs(store,inputs)
+            except ValueError as exc:
+                # A durable explicit blocker, never consume tokens or discard
+                # a parent result on Git conflict or unavailable artifact.
+                reason=str(exc) if str(exc) in {"INTEGRATION_CONFLICT","JOIN_COMMIT_DIVERGENCE"} else "INTEGRATION_ARTIFACT_UNAVAILABLE"
+                domain["blockers"].append({"reason":reason,"tokens":ids,"target":target})
+                save(c,state,domain,{"kind":"INTEGRATION_BLOCKED","reason":reason,"target":target})
+                return True
+            occurrences=domain["workflow"]["occurrences"]
+            generation=max((o["generation"] for o in occurrences if o["node_id"]==target),default=0)+1
+            occ=managed_occurrence_id(sprint,revision,target,generation,ids)
+            create_assignment(store,c,state,archive,domain,node_id=target,occurrence=occ,revision=revision,
+                source_kind="integration_result" if divergent else "accepted_result",result_keys=keys,
+                artifact=artifact,head=head,policy=policies.get(target))
+            occurrences.append({"occurrence_id":occ,"node_id":target,"generation":generation,"state":"active",
+                                "graph_revision":revision,"trigger_token_ids":ids})
+            for token in selected:
+                token.update(status="consumed",consumed_by_occurrence_id=occ,target_graph_revision=revision)
+            if divergent:
+                iid=managed_integration_id(sprint,revision,target,ids)
+                wid=managed_integration_workspace_id(sprint,revision,target,ids)
+                state["integration_workspaces"].append({"workspace_artifact_id":wid,"integration_id":iid,
+                    "base_commit":inputs[0][1],"head_commit":head,"artifact_status":"completed",
+                    "mirror_storage_key":archive["repository"]["mirror_storage_key"]})
+                domain["integrations"].append({"id":iid,"artifact":artifact,"head":head,"tokens":ids})
+            save(c,state,domain,{"kind":"ASSIGNMENT_SCHEDULED","node":target,"occurrence":occ})
+            return True
+        if not state["active_assignment_ids"] and not any(t["status"]=="available" for t in tokens):
+            terminal=[_node(domain,t["target_graph_revision"],t["target_node_id"]).get("status")
+                      for t in tokens if t["status"]=="terminal"]
+            if terminal or domain["blockers"]:
+                state["legacy_status"]="failed" if "FAILED" in terminal else ("blocked" if "BLOCKED_EXTERNAL" in terminal or domain["blockers"] else "completed")
+                save(c,state,domain,{"kind":"SPRINT_TERMINAL","status":state["legacy_status"]})
+                return True
+        return False
+
+
+def reconcile(store,config,result_root,*,limit=16):
+    policies=config.get("nodes",{})
+    outcomes=config.get("outcomes",{})
+    _require(type(limit) is int and 1<=limit<=128,"invalid workflow batch")
+    with store.connect() as c:
+        # Visit least-recently reconciled rows via the durable due index.
+        sprints=c.execute("""SELECT d.project,d.sprint FROM v3_workflow_due d JOIN sprints s
+            ON s.project=d.project AND s.sprint=d.sprint
+            WHERE d.next_at<=? AND json_extract(s.state_json,'$.legacy_status')='active'
+            ORDER BY d.next_at,d.project,d.sprint LIMIT ?""",(time.time(),limit)).fetchall()
+        due=[]
+        if outcomes:
+            due=c.execute("""SELECT a.project,a.sprint,a.assignment,a.generation,a.spec_json,
+                COALESCE(d.attempts,0) attempts
+                FROM attempts a LEFT JOIN v3_result_due d ON a.generation=d.generation
+                WHERE a.phase='completed' AND json_extract(a.spec_json,'$.job') IN
+                    (SELECT value FROM json_each(?))
+                AND COALESCE(d.next_at,0)<=?
+                AND NOT EXISTS(SELECT 1 FROM v3_results r
+                    WHERE r.project=a.project AND r.sprint=a.sprint AND r.assignment=a.assignment)
+                ORDER BY COALESCE(d.next_at,0),a.generation LIMIT ?""",
+                (canonical(list(outcomes)),time.time(),limit)).fetchall()
+    for row in due:
+        spec=json.loads(row["spec_json"])
+        try:
+            submit_result(store,row["project"],row["sprint"],row["assignment"],outcomes[spec["job"]],result_root=result_root)
+            with store.connect() as c:
+                c.execute("DELETE FROM v3_result_due WHERE generation=?",(row["generation"],))
+        except (ValueError,OSError):
+            with store.connect() as c:
+                c.execute("""INSERT INTO v3_result_due VALUES(?,?,?,?)
+                    ON CONFLICT(generation) DO UPDATE SET next_at=excluded.next_at,attempts=excluded.attempts,error=excluded.error""",
+                    (row["generation"],time.time()+min(300,2**min(row["attempts"]+1,8)),
+                     row["attempts"]+1,"RESULT_VERIFICATION_OR_EXPORT_FAILED"))
+    progress=0
+    for project,sprint in sprints:
+        error=None
+        try:
+            progress+=int(reconcile_one(store,project,sprint,policies))
+        except (ValueError,OSError,RuntimeError) as exc:
+            error="WORKFLOW_RECONCILIATION_FAILED"
+        except Exception as exc:
+            import sqlite3
+            if not isinstance(exc,sqlite3.IntegrityError):
+                raise
+            error="WORKFLOW_LEASE_CONFLICT"
+        with store.connect() as c:
+            c.execute("""UPDATE v3_workflow_due SET next_at=?,error=?,
+                attempts=CASE WHEN ? IS NULL THEN 0 ELSE attempts+1 END WHERE project=? AND sprint=?""",
+                (time.time()+(30 if error else 2),error,error,project,sprint))
+    return progress
+
+
+def status(store,project,sprint):
+    with store.connect() as c:
+        state,_,domain=load(c,project,sprint)
+        return {"active_reviews":[r for r in domain["review_assignments"] if r["status"]=="active"],
+                "blockers":domain["blockers"],"tokens":domain["workflow"]["transition_tokens"],
+                "result_errors":[dict(r) for r in c.execute("""SELECT d.* FROM v3_result_due d JOIN attempts a
+                    ON a.generation=d.generation WHERE a.project=? AND a.sprint=?""",(project,sprint))],
+                "failed_attempts":[dict(r) for r in c.execute("SELECT generation,assignment,phase FROM attempts WHERE project=? AND sprint=? AND phase IN ('failed','uncertain','stopped')",(project,sprint))],
+                "workflow_errors":[dict(r) for r in c.execute("SELECT error,attempts FROM v3_workflow_due WHERE project=? AND sprint=? AND error IS NOT NULL",(project,sprint))],
+                "publications":[dict(r) for r in c.execute("SELECT id,assignment,branch,head,status,attempts,error FROM v3_publications WHERE project=? AND sprint=?",(project,sprint))]}

@@ -91,6 +91,8 @@ def validate_state(state):
             if l["status"] == "active" and l["mode"] == "write"]
     _require(len(keys) == len(set(keys)), "duplicate active write-branch lease")
     _records(state["integration_workspaces"], "workspace_artifact_id")
+    for result in _records(state.get("result_artifacts", []), "result_key").values():
+        _require(result["assignment_id"] in assignments, "legacy result artifact has no assignment")
     attempts = _records(state["native_attempts"], "assignment")
     _records(state["native_attempts"], "generation")
     _records(state["native_attempts"], "process")
@@ -222,6 +224,7 @@ def _project_state(state, policy, artifacts):
                           if p["assignment_id"] == a["assignment_id"] and p["process_id"] in policy]
             _require(len(candidates) <= 1, "active assignment has multiple approved stopped attempts")
             if candidates:
+                _require(a["status"] != "reviews_pending", "review-pending legacy assignment must not relaunch")
                 p = candidates[0]
                 _require(p["workspace_id"] == w["workspace_id"], "legacy process workspace mismatch")
                 mapping = policy[p["process_id"]]
@@ -272,6 +275,58 @@ def _project_state(state, policy, artifacts):
     return state3, used
 
 
+def _legacy_result_artifacts(state, projected, artifacts):
+    """Carry exact commits needed by unfinished legacy review/join tokens.
+
+    A cleaned historical worktree is not an excuse to drop a live graph
+    dependency. Fall back to the frozen repository mirror, never to a remote.
+    """
+    reviews = {r["result_key"] for r in state.get("review_assignments", []) if r["status"] == "active"}
+    tokens = {t["result_key"] for t in (state.get("workflow") or {}).get("transition_tokens", [])
+              if t["status"] == "available"}
+    needed = reviews | tokens
+    result = []
+    assignments = _records(projected["assignments"], "assignment_id")
+    workspaces = _records(projected["workspaces"], "workspace_id")
+    for receipt in state.get("result_receipts", []):
+        if receipt["result_key"] not in needed:
+            continue
+        a = assignments[receipt["assignment_id"]]
+        w = workspaces[a["workspace_id"]]
+        head = receipt["result_commit"]
+        if w["artifact"] and w["head"] == head:
+            artifact = w["artifact"]
+        else:
+            from .managed_git_safety import git
+            mirror = Path(state["repository"]["mirror_path"]).resolve(strict=True)
+            mirror_root = (Path(state["runtime_config"]["managed_root"]) / "repositories").resolve(strict=True)
+            _require(mirror == mirror_root / (state["repository"]["mirror_storage_key"] + ".git")
+                     and _git(mirror, "rev-parse", "--is-bare-repository") == "true",
+                     "legacy result mirror identity mismatch")
+            with tempfile.TemporaryDirectory(prefix="v3-legacy-result-") as temp:
+                repo = Path(temp)
+                git(repo, "init", "--bare", "--template=", "--object-format=" + ("sha256" if len(head)==64 else "sha1"))
+                git(repo, "fetch", "--no-tags", str(mirror), head + ":refs/heads/result")
+                git(repo, "symbolic-ref", "HEAD", "refs/heads/result")
+                git(repo, "merge-base", "--is-ancestor", a["initial_head_commit"], head)
+                bundle = artifacts / ("receipt-" + digest(receipt["result_key"]) + ".bundle")
+                git(repo, "bundle", "create", str(bundle), "HEAD")
+                _require(0 < bundle.stat().st_size <= MAX_BUNDLE, "legacy result bundle too large")
+                with bundle.open("rb+") as f:
+                    os.fsync(f.fileno())
+                artifact = file_digest(bundle)
+                dest = artifacts / (artifact + ".bundle")
+                if dest.exists():
+                    _require(file_digest(dest)==artifact,"legacy result bundle collision")
+                    bundle.unlink()
+                else:
+                    bundle.rename(dest)
+        result.append({"result_key":receipt["result_key"],"assignment_id":a["assignment_id"],
+                       "head":head,"artifact":artifact})
+    _require({r["result_key"] for r in result} == needed,"legacy review or join result receipt missing")
+    return result
+
+
 def _source_projection(connection, state):
     """Check SQL ownership against the exact validated source runtime, including leases."""
     for p in state["processes"]:
@@ -307,11 +362,13 @@ def _freeze(connection, package_digest):
                                    "BEGIN SELECT RAISE(ABORT,'managed runtime retired by v3 cutover'); END")
 
 
-def export_legacy(database, output, policy, *, writers_stopped=False, git_history_reviewed=False):
+def export_legacy(database, output, policy, *, writers_stopped=False, git_history_reviewed=False, scan_report=None):
     """Export every sprint in a consistent snapshot, then durably retire legacy writes."""
     _require(writers_stopped is True, "stop all legacy service, agents and Git writers first")
     _require(git_history_reviewed is True, "review committed Git history for embedded credentials before export")
     from .managed_import import ManagedImportStore
+    from .managed_cutover_preflight import verify_quiescent
+    from .managed_git_safety import scan_bundle, write_report, HistoryBlocked
     database, output = Path(database).absolute(), Path(output).absolute()
     _require(database.is_file() and not output.exists(), "source DB missing or output already exists")
     store = ManagedImportStore(database)
@@ -327,6 +384,7 @@ def export_legacy(database, output, policy, *, writers_stopped=False, git_histor
             _require(not con.execute("SELECT 1 FROM managed_process_owners WHERE state NOT IN ('STOPPED','FAILED')").fetchone()
                      and not con.execute("SELECT 1 FROM managed_port_leases WHERE status!='released'").fetchone(),
                      "source has a live process or host port lease")
+            verify_quiescent(database, (json.loads(row[0]) for row in con.execute("SELECT state_json FROM managed_sprints")))
             for row in con.execute("SELECT * FROM managed_sprints ORDER BY project_id,sprint_id"):
                 project, sprint = row["project_id"], row["sprint_id"]
                 control, _ = store._load_control(con, project)
@@ -338,6 +396,7 @@ def export_legacy(database, output, policy, *, writers_stopped=False, git_histor
                 expected_leases.update(l["lease_id"] for l in state["branch_leases"]
                                        if l["mode"] == "write" and l["status"] == "active")
                 v3, mapped = _project_state(state, policy, artifacts)
+                v3["result_artifacts"] = _legacy_result_artifacts(state, v3, artifacts)
                 used |= mapped
                 key = digest([project, sprint])
                 # Exact historical checkpoint content remains in private audit
@@ -368,6 +427,17 @@ def export_legacy(database, output, policy, *, writers_stopped=False, git_histor
             branch_table = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='branch_leases'").fetchone()
             indexed = {r[0] for r in con.execute("SELECT lease_id FROM branch_leases WHERE status='active'")} if branch_table else set()
             _require(expected_leases == indexed, "orphan or missing active source branch lease")
+            scans = []
+            for bundle in sorted(artifacts.glob("*.bundle")):
+                report = scan_bundle(bundle)
+                scans.append({"artifact": bundle.stem, **report})
+            report = {"clean": all(s["clean"] for s in scans), "bundles": scans}
+            write_report(scan_report, report)
+            if not report["clean"]:
+                raise HistoryBlocked(report)
+            # Recheck immediately before retiring writes. All service managers
+            # must remain disabled during cutover; SQLite fences DB writers.
+            verify_quiescent(database, (json.loads(row[0]) for row in con.execute("SELECT state_json FROM managed_sprints")))
             manifest = {"format": "managed-v3-cutover", "sprints": items}
             package_digest = digest(manifest)
             write_json(staging / "manifest.json", manifest)
@@ -423,6 +493,10 @@ class RuntimeStore:
                 CREATE INDEX IF NOT EXISTS attempts_due ON attempts(next_at,generation)
                     WHERE phase NOT IN ('completed','failed','stopped');
             """)
+            from .managed_v3_publication import init_tables as init_publication
+            from .managed_v3_workflow import init_tables as init_workflow
+            init_publication(c)
+            init_workflow(c)
 
     @contextmanager
     def connect(self):
@@ -480,6 +554,7 @@ class RuntimeStore:
             if c.execute("SELECT 1 FROM packages WHERE digest=?", (sha,)).fetchone():
                 return {"imported": 0, "replay": True}
             c.execute("INSERT INTO packages VALUES(?)", (sha,))
+            scanned = set()
             for item in manifest["sprints"]:
                 key = item["key"]
                 _require(len(key) == 64 and all(x in "0123456789abcdef" for x in key), "invalid sprint key")
@@ -501,9 +576,32 @@ class RuntimeStore:
                          {l["lease_id"] for l in archived["branch_leases"]} ==
                          {l["lease_id"] for l in state["branch_leases"]}, "legacy archive lineage mismatch")
                 c.execute("INSERT INTO sprints VALUES(?,?,?,?,?)", (project, sprint, canonical(state), canonical(archived), sha))
+                if state["legacy_status"] == "active":
+                    c.execute("INSERT INTO v3_workflow_due(project,sprint) VALUES(?,?)",(project,sprint))
                 for w in state["workspaces"]:
                     if w["artifact"]:
+                        if (w["artifact"],w["head"]) not in scanned:
+                            from .managed_git_safety import scan_bundle, HistoryBlocked
+                            bundle = _safe_file(source / "artifacts", w["artifact"] + ".bundle")
+                            _require(file_digest(bundle) == w["artifact"], "package bundle corrupt")
+                            report = scan_bundle(bundle, expected_head=w["head"])
+                            if not report["clean"]:
+                                raise HistoryBlocked(report)
+                            scanned.add((w["artifact"],w["head"]))
                         self._install_artifact(source / "artifacts", w["artifact"])
+                for result in state.get("result_artifacts",[]):
+                    from .managed_git_safety import scan_bundle, HistoryBlocked
+                    receipt = next((r for r in archived["result_receipts"] if r["result_key"]==result["result_key"]),None)
+                    _require(receipt and receipt["result_commit"]==result["head"] and
+                             receipt["assignment_id"]==result["assignment_id"],"legacy result lineage mismatch")
+                    bundle = _safe_file(source / "artifacts",result["artifact"]+".bundle")
+                    _require(file_digest(bundle)==result["artifact"],"legacy result artifact corrupt")
+                    report=scan_bundle(bundle,expected_head=result["head"])
+                    if not report["clean"]:
+                        raise HistoryBlocked(report)
+                    self._install_artifact(source / "artifacts",result["artifact"])
+                    c.execute("INSERT INTO v3_results VALUES(?,?,?,?,?,NULL)",
+                              (project,sprint,result["assignment_id"],result["artifact"],result["head"]))
                 for lease in state["branch_leases"]:
                     c.execute("INSERT INTO branch_leases VALUES(?,?,?,?,?,?,?)",
                               (lease["lease_id"], lease["mirror_storage_key"], lease["branch"].casefold(),
@@ -535,7 +633,7 @@ class RuntimeStore:
             _require(row is not None, "unknown migrated sprint")
             state = validate_state(json.loads(row[0]))
             a = _records(state["assignments"], "assignment_id").get(assignment)
-            _require(a is not None and a["migration_state"] == "awaiting_job", "assignment is not awaiting a job")
+            _require(a is not None and a["migration_state"] == "awaiting_job" and a["status"] in ("active", "prepared"), "assignment is not awaiting a job")
             # A locally allocated port is a fresh capability, not an old
             # lease. Require a different numeric port as well for cutover.
             historic = json.loads(row[1])
@@ -658,29 +756,54 @@ def main():
     export.add_argument("--job-map", type=Path, required=True)
     export.add_argument("--writers-stopped", action="store_true", required=True)
     export.add_argument("--git-history-reviewed", action="store_true", required=True)
-    for name in ("import", "dispatch", "status", "enqueue", "checkpoints"):
+    export.add_argument("--scan-report", type=Path, required=True)
+    preflight = stages.add_parser("preflight")
+    preflight.add_argument("--database", type=Path, required=True)
+    preflight.add_argument("--stop-service", action="append", default=[])
+    for name in ("import", "dispatch", "status", "enqueue", "checkpoints", "workflow-status", "submit-result", "submit-review", "publish"):
         cmd = stages.add_parser(name)
         cmd.add_argument("--root", type=Path, default=Path("/managed-v3"))
         cmd.add_argument("--artifacts", type=Path, default=Path("/managed-artifacts"))
         if name == "import":
             cmd.add_argument("--source", type=Path, required=True)
-        elif name == "dispatch":
+        elif name in ("dispatch", "publish"):
             cmd.add_argument("--loop", action="store_true")
+            cmd.add_argument("--config", type=Path)
+            if name == "dispatch":
+                cmd.add_argument("--results", type=Path, default=Path("/managed-results"))
         else:
             cmd.add_argument("project")
             cmd.add_argument("sprint")
             if name == "enqueue":
                 cmd.add_argument("assignment")
                 cmd.add_argument("--policy", type=Path, required=True)
+            elif name == "submit-result":
+                cmd.add_argument("assignment")
+                cmd.add_argument("outcome")
+                cmd.add_argument("--bundle", type=Path)
+                cmd.add_argument("--results", type=Path, default=Path("/managed-results"))
+            elif name == "submit-review":
+                cmd.add_argument("review")
+                cmd.add_argument("reviewer")
+                cmd.add_argument("decision", choices=("APPROVE","REJECT"))
+                cmd.add_argument("--feedback-file", type=Path)
+                cmd.add_argument("--config", type=Path)
             elif name == "checkpoints":
                 cmd.add_argument("--after", type=int, default=0)
                 cmd.add_argument("--limit", type=int, default=100)
     args = parser.parse_args()
+    if args.command == "preflight":
+        from .managed_cutover_preflight import preflight, stop_services
+        stop_services(args.stop_service)
+        print(json.dumps(preflight(args.database)))
+        return
     if args.command == "export":
         print(json.dumps(export_legacy(args.database, args.output, read_json(args.job_map),
-                                       writers_stopped=args.writers_stopped, git_history_reviewed=args.git_history_reviewed)))
+                                       writers_stopped=args.writers_stopped, git_history_reviewed=args.git_history_reviewed, scan_report=args.scan_report)))
         return
     store = RuntimeStore(args.root, args.artifacts)
+    from . import managed_v3_workflow as workflow
+    from .managed_v3_publication import publish_once
     if args.command == "import":
         result = store.import_package(args.source)
     elif args.command == "status":
@@ -689,12 +812,25 @@ def main():
         result = store.enqueue(args.project, args.sprint, args.assignment, read_json(args.policy))
     elif args.command == "checkpoints":
         result = store.checkpoints(args.project, args.sprint, after=args.after, limit=args.limit)
-    elif args.loop:
-        while True:
-            store.dispatch_once()
-            time.sleep(1)
+    elif args.command == "workflow-status":
+        result = workflow.status(store,args.project,args.sprint)
+    elif args.command == "submit-result":
+        result = workflow.submit_result(store,args.project,args.sprint,args.assignment,args.outcome,bundle=args.bundle,result_root=args.results)
+    elif args.command == "submit-review":
+        config = read_json(args.config) if args.config else {}
+        feedback = args.feedback_file.read_text(encoding="utf-8") if args.feedback_file else ""
+        result = workflow.review(store,args.project,args.sprint,args.review,args.reviewer,args.decision,feedback,policies=config.get("nodes",{}))
     else:
-        result = {"reconciled": store.dispatch_once()}
+        config = read_json(args.config) if args.config else {}
+        while True:
+            if args.command == "publish":
+                result = {"processed":publish_once(store,config)}
+            else:
+                result = {"reconciled":store.dispatch_once(),
+                          "workflow":workflow.reconcile(store,config,args.results)}
+            if not args.loop:
+                break
+            time.sleep(1)
     print(json.dumps(result, ensure_ascii=False))
 
 

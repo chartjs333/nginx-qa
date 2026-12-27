@@ -1,0 +1,225 @@
+"""Real Git and SQLite tests of v3 workflow, publication, backup and preflight."""
+import json
+from contextlib import closing
+import copy
+from pathlib import Path
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from nginx_qa import managed_v3_workflow as workflow
+from nginx_qa import managed_v3_backup as backup
+from nginx_qa.managed_cutover_preflight import verify_quiescent
+from nginx_qa.managed_git_safety import HistoryBlocked, scan_history
+from nginx_qa.managed_runtime_v3 import RuntimeStore, export_legacy, digest
+from nginx_qa.managed_v3_publication import publish_once, install_bundle
+from tests import test_managed_import as legacy
+from tests.test_managed_runtime_v3 import APPROVAL, POLICY
+
+
+class ManagedWorkflowTests(legacy.ManagedImportFixture):
+    push_manifest=legacy.TransactionalSprintImporterTests.push_manifest
+
+    def migrate(self):
+        importer=self.importer()
+        sprint=importer.start(self.project_id,self.request).response["sprint_id"]
+        initial=importer.store.runtime_state(self.project_id,sprint)
+        package=self.base/"package"
+        export_legacy(importer.store.database_path,package,{},**APPROVAL)
+        store=RuntimeStore(self.base/"v3-store",self.base/"v3-artifacts")
+        store.import_package(package)
+        return store,sprint,initial
+
+    def result_bundle(self,store,sprint,assignment,change="job output",filename="result.txt"):
+        state=store.state(self.project_id,sprint)["state"]
+        a=next(x for x in state["assignments"] if x["assignment_id"]==assignment)
+        w=next(x for x in state["workspaces"] if x["workspace_id"]==a["workspace_id"])
+        target=Path(tempfile.mkdtemp(dir=self.base))
+        self.git("clone",str(store.artifacts/(w["artifact"]+".bundle")),str(target/"repo"))
+        repo=target/"repo"
+        self.git("checkout","-B",w["native_branch"],w["head"],cwd=repo)
+        self.git("config","user.name","V3 worker",cwd=repo)
+        self.git("config","user.email","worker@example.invalid",cwd=repo)
+        (repo/filename).write_text(change)
+        self.git("add",filename,cwd=repo)
+        self.git("commit","-m","job result",cwd=repo)
+        bundle=target/"result.bundle"
+        self.git("bundle","create",str(bundle),"HEAD",cwd=repo)
+        return bundle,self.git("rev-parse","HEAD",cwd=repo)
+
+    def submit(self,store,sprint,aid,change="job output"):
+        bundle,head=self.result_bundle(store,sprint,aid,change)
+        result=workflow.submit_result(store,self.project_id,sprint,aid,"DONE",bundle=bundle)
+        self.assertFalse(result["replay"])
+        self.assertTrue(workflow.submit_result(store,self.project_id,sprint,aid,"DONE",bundle=bundle)["replay"])
+        return head,workflow.status(store,self.project_id,sprint)["active_reviews"]
+
+    def test_review_quorum_publication_and_backup_restore(self):
+        store,sprint,initial=self.migrate()
+        aid=initial["assignments"][0]["assignment_id"]
+        head,reviews=self.submit(store,sprint,aid)
+        self.assertEqual(len(reviews),2)
+        with self.assertRaisesRegex(ValueError,"reviewer identity"):
+            workflow.review(store,self.project_id,sprint,reviews[0]["assignment_id"],"wrong","APPROVE")
+        first=reviews[0]
+        workflow.review(store,self.project_id,sprint,first["assignment_id"],first["reviewer_id"],"APPROVE")
+        self.assertTrue(workflow.review(store,self.project_id,sprint,first["assignment_id"],first["reviewer_id"],"APPROVE")["replay"])
+        self.assertEqual(store.state(self.project_id,sprint)["state"]["legacy_status"],"active")
+        second=reviews[1]
+        workflow.review(store,self.project_id,sprint,second["assignment_id"],second["reviewer_id"],"APPROVE")
+        self.assertTrue(workflow.reconcile_one(store,self.project_id,sprint,{}))
+        self.assertEqual(store.state(self.project_id,sprint)["state"]["legacy_status"],"completed")
+        configs={self.canonical_remote:{"url":str(self.remote),"allow_create":True}}
+        self.assertEqual(publish_once(store,configs,allow_local=True),1)
+        branch=initial["workspaces"][0]["assigned_branch"]
+        self.assertEqual(self.git("rev-parse","refs/heads/"+branch,cwd=self.remote),head)
+        self.assertEqual(publish_once(store,configs,allow_local=True),0)
+        # Simulate remote accepted push / lost acknowledgement before retry.
+        with store.connect() as c:
+            c.execute("UPDATE v3_publications SET status='retry',next_at=0")
+        self.assertEqual(publish_once(store,configs,allow_local=True),1)
+        self.assertEqual(workflow.status(store,self.project_id,sprint)["publications"][0]["status"],"published")
+        target=self.base/"snapshot"
+        with backup.snapshot((store.root,store.artifacts),target):
+            with closing(sqlite3.connect(store.path,timeout=.01)) as c:
+                with self.assertRaises(sqlite3.OperationalError):
+                    c.execute("UPDATE sprints SET state_json='{}'")
+        new=(self.base/"restored",self.base/"restored-artifacts")
+        backup.restore_snapshot(target,new)
+        restored=RuntimeStore(*new)
+        self.assertEqual(store.state(self.project_id,sprint),restored.state(self.project_id,sprint))
+        self.assertEqual(workflow.status(store,self.project_id,sprint),workflow.status(restored,self.project_id,sprint))
+        with self.assertRaisesRegex(ValueError,"empty"):
+            backup.restore_snapshot(target,new)
+
+    def test_rework_releases_lease_and_creates_native_attempt(self):
+        store,sprint,initial=self.migrate()
+        aid=initial["assignments"][0]["assignment_id"]
+        head,reviews=self.submit(store,sprint,aid)
+        r=reviews[0]
+        with self.assertRaises(ValueError):
+            workflow.review(store,self.project_id,sprint,r["assignment_id"],r["reviewer_id"],"REJECT")
+        workflow.review(store,self.project_id,sprint,r["assignment_id"],r["reviewer_id"],"REJECT","fix tests",
+                        policies={"build":POLICY})
+        state=store.state(self.project_id,sprint)
+        self.assertEqual(len(state["state"]["active_assignment_ids"]),1)
+        new=state["state"]["active_assignment_ids"][0]
+        self.assertNotEqual(new,aid)
+        self.assertEqual(state["state"]["branch_leases"][0]["status"],"released")
+        self.assertEqual(state["state"]["branch_leases"][1]["status"],"active")
+        self.assertEqual(state["state"]["native_attempts"][0]["git_head"],head)
+        self.assertEqual(state["execution"][0]["phase"],"ready")
+        with self.assertRaisesRegex(ValueError,"terminal"):
+            with backup.snapshot((store.root,store.artifacts),self.base/"snapshot"):
+                pass
+
+    def test_publication_network_failure_is_durable_and_retried(self):
+        store,sprint,initial=self.migrate()
+        self.submit(store,sprint,initial["assignments"][0]["assignment_id"])
+        missing=self.base/"not-yet-available.git"
+        configurations={self.canonical_remote:{"url":str(missing),"allow_create":True}}
+        publish_once(store,configurations,allow_local=True)
+        status=workflow.status(store,self.project_id,sprint)["publications"][0]
+        self.assertEqual(status["status"],"retry")
+        self.assertEqual(status["attempts"],1)
+        self.git("clone","--bare",str(self.source),str(missing))
+        with store.connect() as c:
+            c.execute("UPDATE v3_publications SET next_at=0")
+        publish_once(store,configurations,allow_local=True)
+        self.assertEqual(workflow.status(store,self.project_id,sprint)["publications"][0]["status"],"published")
+
+    def test_publication_conflict_never_overwrites_remote(self):
+        store,sprint,initial=self.migrate()
+        aid=initial["assignments"][0]["assignment_id"]
+        self.submit(store,sprint,aid)
+        branch=initial["workspaces"][0]["assigned_branch"]
+        (self.source/"other.txt").write_text("independent change")
+        self.git("add","other.txt",cwd=self.source)
+        self.git("commit","-m","independent",cwd=self.source)
+        other=self.git("rev-parse","HEAD",cwd=self.source)
+        self.git("push",str(self.remote),"HEAD:refs/heads/"+branch,cwd=self.source)
+        publish_once(store,{self.canonical_remote:{"url":str(self.remote),"allow_create":True}},allow_local=True)
+        self.assertEqual(workflow.status(store,self.project_id,sprint)["publications"][0]["status"],"conflict")
+        self.assertEqual(self.git("rev-parse","refs/heads/"+branch,cwd=self.remote),other)
+
+    def test_parallel_join_waits_for_both_and_generates_merge_commit(self):
+        graph=copy.deepcopy(self.manifest)
+        graph["execution"].pop("start_node")
+        graph["execution"].update(mode="parallel",start_nodes=["build","other"])
+        build=graph["nodes"][0]
+        build["transitions"]={"DONE":"join"}
+        other=copy.deepcopy(build)
+        other.update(id="other",agent={"id":"other-agent","name":"Other","phone":"2865"},
+                     tasks=[{"task_id":"OTHER","queue":"worker-all","message":"Other"}])
+        other["workspace"]["git"]={"assigned_branch":"agent/other","existing_branch_policy":"create"}
+        join=copy.deepcopy(build)
+        join.update(id="join",agent={"id":"join-agent","name":"Join","phone":"2866"},
+                    tasks=[{"task_id":"JOIN","queue":"worker-all","message":"Join"}],
+                    transitions={"DONE":"completed"},activation_policy="all_parents",
+                    join_parent_order=["build","other"],
+                    workspace={"access":"write","join_strategy":"merge_no_ff",
+                               "git":{"assigned_branch":"agent/join","existing_branch_policy":"create"}})
+        graph["nodes"].extend([other,join])
+        self.push_manifest(graph,"parallel graph")
+        store,sprint,initial=self.migrate()
+        self.assertEqual(len(initial["assignments"]),2)
+        commits=[]
+        for index,a in enumerate(initial["assignments"]):
+            bundle,head=self.result_bundle(store,sprint,a["assignment_id"],filename=a["node_id"]+".txt")
+            commits.append(head)
+            workflow.submit_result(store,self.project_id,sprint,a["assignment_id"],"DONE",bundle=bundle)
+            for r in workflow.status(store,self.project_id,sprint)["active_reviews"]:
+                workflow.review(store,self.project_id,sprint,r["assignment_id"],r["reviewer_id"],"APPROVE")
+            self.assertEqual(workflow.reconcile_one(store,self.project_id,sprint,{}),bool(index))
+        state=store.state(self.project_id,sprint)["state"]
+        self.assertEqual(len(state["integration_workspaces"]),1)
+        a=next(a for a in state["assignments"] if a["node_id"]=="join")
+        w=next(w for w in state["workspaces"] if w["assignment_id"]==a["assignment_id"])
+        from nginx_qa.managed_v3_publication import bundle_repo
+        with bundle_repo(store.artifacts/(w["artifact"]+".bundle")) as (repo,head):
+            self.assertEqual(set(self.git("rev-list","--parents","-n","1",head,cwd=repo).split()[1:]),set(commits))
+        self.assertFalse(workflow.reconcile_one(store,self.project_id,sprint,{}))
+
+    def test_rework_cap_blocks_without_new_attempt(self):
+        graph=copy.deepcopy(self.manifest)
+        graph["execution"]["max_rework_cycles"]=0
+        self.push_manifest(graph,"zero rework")
+        store,sprint,initial=self.migrate()
+        _,reviews=self.submit(store,sprint,initial["assignments"][0]["assignment_id"])
+        r=reviews[0]
+        workflow.review(store,self.project_id,sprint,r["assignment_id"],r["reviewer_id"],"REJECT","test cap")
+        self.assertTrue(workflow.reconcile_one(store,self.project_id,sprint,{}))
+        self.assertEqual(store.state(self.project_id,sprint)["state"]["legacy_status"],"blocked")
+
+    def test_deleted_secret_blocks_cutover_without_fencing(self):
+        importer=self.importer()
+        sprint=importer.start(self.project_id,self.request).response["sprint_id"]
+        worktree=Path(importer.store.runtime_state(self.project_id,sprint)["workspaces"][0]["expected_root"])
+        self.git("config","user.name","Test",cwd=worktree)
+        self.git("config","user.email","test@example.invalid",cwd=worktree)
+        # Synthetic token shape, not a live credential.
+        token="ghp_"+"A"*36
+        (worktree/"temporary.txt").write_text(token)
+        self.git("add","temporary.txt",cwd=worktree)
+        self.git("commit","-m","add fixture",cwd=worktree)
+        self.git("rm","temporary.txt",cwd=worktree)
+        self.git("commit","-m","remove fixture",cwd=worktree)
+        report=self.base/"scan.json"
+        with self.assertRaises(HistoryBlocked):
+            export_legacy(importer.store.database_path,self.base/"package",{},scan_report=report,**APPROVAL)
+        self.assertNotIn(token,report.read_text())
+        self.assertIn("github-token",report.read_text())
+        with closing(sqlite3.connect(importer.store.database_path)) as c:
+            self.assertFalse(c.execute("SELECT 1 FROM sqlite_master WHERE name='managed_v3_cutover'").fetchone())
+
+
+class PreflightTests(unittest.TestCase):
+    def test_live_old_pid_and_source_path_block(self):
+        with patch("nginx_qa.managed_cutover_preflight._processes",return_value=[(567891,1,"worker","")]):
+            with self.assertRaisesRegex(ValueError,"recorded-pid"):
+                verify_quiescent("db.sqlite3",[{"processes":[{"pid":567891}]}])
+        with patch("nginx_qa.managed_cutover_preflight._processes",return_value=[(567891,1,"legacy /source/db.sqlite3","")]):
+            with self.assertRaisesRegex(ValueError,"source-path"):
+                verify_quiescent("/source/db.sqlite3",[])
