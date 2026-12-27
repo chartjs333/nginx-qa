@@ -11,7 +11,7 @@ import tempfile
 import time
 
 from .git_provider import ManagedFileLock, canonical_remote_from_address
-from .managed_git_safety import git, git_env, OID, scan_history, HistoryBlocked, git_tempdir
+from .managed_git_safety import git, git_env, OID, scan_history, HistoryBlocked, git_tempdir, GitOperationFailed
 from .managed_runtime_v3 import _require, canonical, digest, file_digest, MAX_BUNDLE
 
 
@@ -117,6 +117,11 @@ def remote_env(repository, config, *, allow_local=False):
     local = allow_local and Path(url).is_absolute()
     _require(local or (canonical_remote_from_address(url) == repository and
                         (url.startswith("https://") or url.startswith("ssh://"))), "remote identity mismatch")
+    if not local:
+        _require((url.startswith("https://") and "token_file" in config and
+                  not ({"ssh_key", "known_hosts"} & set(config))) or
+                 (url.startswith("ssh://") and {"ssh_key", "known_hosts"} <= set(config) and "token_file" not in config),
+                 "explicit transport credentials required")
     env = git_env()
     env["GIT_ALLOW_PROTOCOL"] = "file" if local else "https:ssh"
     with tempfile.TemporaryDirectory(prefix="v3-auth-") as name:
@@ -191,6 +196,8 @@ def publish_once(store, configs, *, limit=8, allow_local=False):
                 status,error = "conflict","REMOTE_HEAD_MISMATCH"
             except HistoryBlocked:
                 status,error = "blocked","SECRET_SCAN_BLOCKED"
+            except GitOperationFailed as exc:
+                status,error = ("blocked" if exc.category == "GIT_AUTH_OR_ACCESS_DENIED" else "retry"),exc.category
             except (ValueError,OSError,TimeoutError):
                 status,error = "retry","GIT_OPERATION_FAILED"
             except Exception as exc:

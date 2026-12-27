@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import math
+from collections import Counter
 import errno
 from contextlib import contextmanager
 import time
@@ -16,6 +19,15 @@ RULES = {
     "github-token": rb"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})\b",
     "aws-access-key": rb"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b",
     "slack-token": rb"\bxox[baprs]-[A-Za-z0-9-]{12,}\b",
+    "gitlab-token": rb"\bgl(?:pat|rt|ptt|cbt)-[A-Za-z0-9_-]{16,}\b",
+    "openai-token": rb"\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{24,}\b",
+    "google-api-key": rb"\bAIza[0-9A-Za-z_-]{35}\b",
+    "stripe-secret": rb"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b",
+    "npm-token": rb"\bnpm_[A-Za-z0-9]{32,}\b",
+    "putty-key": rb"(?m)^PuTTY-User-Key-File-[23]:[ \t]+ssh-",
+    "bearer-token": rb"(?i)\bbearer[ \t]+[A-Za-z0-9._~+/=-]{24,}",
+    "connection-url": rb"(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis(?:s)?|amqp(?:s)?|mssql|ftp)://[^\s/@:]{1,128}:[^\s/@]{1,512}@",
+    "connection-password": rb"(?i)(?:^|;)\s*(?:password|pwd|accountkey|sharedaccesssignature)\s*=\s*[^;\s\"']{8,}",
     "jwt": rb"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b",
     "credential-url": rb"\bhttps?://[^\s/@:]{1,128}:[^\s/@]{4,256}@",
     "literal-credential": rb"""(?im)\b(?:password|passwd|api[_-]?key|access[_-]?token|client[_-]?secret|secret[_-]?key)\s*[:=]\s*["'][A-Za-z0-9_+/=.@!#$%^&*-]{12,}["']""",
@@ -24,6 +36,101 @@ PATTERNS = {name: re.compile(value) for name, value in RULES.items()}
 MAX_OBJECT = 64 * 1024 * 1024
 MAX_FINDINGS = 1000
 OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
+
+
+# A bounded token candidate, not an arbitrary full-line or binary regex.
+# Hex object IDs and digest literals are common in Git and handled separately
+# from explicitly named credential assignments.
+_ENTROPY = re.compile(rb"(?<![A-Za-z0-9_+/=-])[A-Za-z0-9_+/-]{24,256}={0,2}(?![A-Za-z0-9_+/=-])")
+_HEX = re.compile(rb"[0-9a-fA-F]+\Z")
+_ASSIGNMENT = re.compile(rb"""(?im)(?:^|[\s{,;])(?:export[ \t]+)?["']?[A-Z0-9_-]*(?:PASSWORD|PASSWD|TOKEN|SECRET|API[_-]?KEY|PRIVATE[_-]?KEY|ACCESS[_-]?KEY|DATABASE[_-]?URL|CONNECTION[_-]?STRING)["']?[ \t]*[:=][ \t]*(?:"([^"\r\n]{1,512})"|'([^'\r\n]{1,512})'|([^\s#,;}{]{1,512}))""")
+_PLACEHOLDER = re.compile(rb"(?i)(?:\$\{[^}]+\}|\$[a-z_][a-z0-9_]*|<[^>]+>|(?:change[_-]?me|replace[_-]?me|placeholder|example|dummy|your[_-]?(?:token|password|secret|key)|none|null|true|false)(?:[-_][a-z0-9_-]*)?)\Z")
+_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+
+
+class SecretPolicy:
+    """Trusted local policy; exact match hashes are the only suppressions.
+
+    The operator supplies a JSON file, not repository-controlled configuration.
+    Custom patterns add detections, never replace built-ins. No skipping whole
+    paths, entire commits, size limits, or Git failures.
+    """
+    def __init__(self, document=None):
+        document = {} if document is None else document
+        if not isinstance(document, dict) or set(document) - {"rules", "allowlist"}:
+            raise ValueError("invalid secret scan policy")
+        rules, allowlist = document.get("rules", {}), document.get("allowlist", [])
+        if not isinstance(rules, dict) or len(rules) > 32 or not isinstance(allowlist, list) or len(allowlist) > 1000:
+            raise ValueError("invalid secret scan policy limits")
+        self.patterns = dict(PATTERNS)
+        for name, pattern in rules.items():
+            if not isinstance(name, str) or not re.fullmatch(r"custom-[a-z0-9-]{1,48}", name) or not isinstance(pattern, str) or not 1 <= len(pattern) <= 1024:
+                raise ValueError("invalid custom secret rule")
+            try:
+                compiled = re.compile(pattern.encode("utf-8"))
+            except (re.error, UnicodeError):
+                raise ValueError("invalid custom secret rule pattern") from None
+            if compiled.search(b""):
+                raise ValueError("empty custom secret rule")
+            self.patterns[name] = compiled
+        self.allowed = set()
+        for entry in allowlist:
+            if (not isinstance(entry, dict) or set(entry) != {"rule", "match_sha256", "reason"}
+                    or entry["rule"] not in {*self.patterns, "env-credential", "high-entropy"}
+                    or not isinstance(entry["match_sha256"], str) or not _SHA256.fullmatch(entry["match_sha256"])
+                    or not isinstance(entry["reason"], str) or not entry["reason"].strip()
+                    or len(entry["reason"]) > 256):
+                raise ValueError("invalid secret allowlist entry")
+            self.allowed.add((entry["rule"], entry["match_sha256"]))
+        self.digest = hashlib.sha256(json.dumps(document, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    @classmethod
+    def configured(cls):
+        path = os.environ.get("NGINX_QA_MANAGED_SECRET_POLICY")
+        if not path:
+            return cls()
+        with Path(path).open("rb") as f:
+            raw = f.read(128 * 1024 + 1)
+        if len(raw) > 128 * 1024:
+            raise ValueError("secret scan policy too large")
+        return cls(json.loads(raw))
+
+    def permits(self, rule, match):
+        return (rule, hashlib.sha256(match).hexdigest()) in self.allowed
+
+
+def _entropy(value):
+    counts = Counter(value)
+    return -sum((n / len(value)) * math.log2(n / len(value)) for n in counts.values())
+
+
+def detect(raw, meta, policy):
+    """Yield rule IDs only, not matched bytes or hashes of secrets."""
+    if meta not in ("blob", "commit", "tag"):
+        return
+    for name, pattern in policy.patterns.items():
+        if any(not policy.permits(name, m.group()) for m in pattern.finditer(raw)):
+            yield name
+    for match in _ASSIGNMENT.finditer(raw):
+        value = next(x for x in match.groups() if x is not None)
+        if (len(value) >= 8 and not _PLACEHOLDER.fullmatch(value)
+                and not value.startswith((b"process.env.", b"os.environ", b"getenv(", b"secrets.", b"$("))
+                and not policy.permits("env-credential", value)):
+            yield "env-credential"
+            break
+    # Entropy over binary objects produces meaningless false positives; built-in
+    # signatures and named credentials still scan them above.
+    if b"\0" in raw:
+        return
+    for match in _ENTROPY.finditer(raw):
+        value = match.group().rstrip(b"=")
+        if _HEX.fullmatch(value) and len(value) in (24, 32, 40, 64, 128):
+            continue
+        if (len(value) >= 28 and any(48 <= ch <= 57 for ch in value)
+                and any(65 <= ch <= 90 for ch in value) and any(97 <= ch <= 122 for ch in value)
+                and _entropy(value) >= 4.3 and not policy.permits("high-entropy", match.group())):
+            yield "high-entropy"
+            break
 
 
 class HistoryBlocked(ValueError):
@@ -39,6 +146,24 @@ def git_env():
     return env
 
 
+class GitOperationFailed(ValueError):
+    """Value-free category; do not expose subprocess stderr/argv."""
+    def __init__(self, operation, stderr):
+        super().__init__("Git operation failed: " + operation)
+        message = stderr.lower()
+        if any(x in message for x in (b"authentication failed", b"permission denied", b"access denied",
+                                     b"not authorized", b"write access", b"returned error: 401",
+                                     b"returned error: 403", b"could not read username",
+                                     b"invalid username or token", b"repository not found",
+                                     b"host key verification failed")):
+            self.category = "GIT_AUTH_OR_ACCESS_DENIED"
+        elif any(x in message for x in (b"could not resolve", b"failed to connect", b"connection refused",
+                                       b"connection timed out", b"connection reset", b"network is unreachable")):
+            self.category = "GIT_NETWORK_FAILED"
+        else:
+            self.category = "GIT_OPERATION_FAILED"
+
+
 def git(root, *args, env=None, allowed=(0,), timeout=600):
     proc = subprocess.run(["git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false",
                            "-c", "pack.windowMemory=32m", "-c", "pack.threads=1",
@@ -48,7 +173,7 @@ def git(root, *args, env=None, allowed=(0,), timeout=600):
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
     if proc.returncode not in allowed:
         # stderr may contain a credential or untrusted repository content.
-        raise ValueError("Git operation failed: " + args[0])
+        raise GitOperationFailed(args[0], proc.stderr)
     return proc
 
 
@@ -70,13 +195,14 @@ def git_tempdir(*, prefix, scratch=None):
                 time.sleep(.2*(attempt+1))
 
 
-def scan_history(repo, *revisions):
+def scan_history(repo, *revisions, policy=None):
     """Scan reachable raw objects (including removed files and commit messages).
 
     Use temporary files for object inventory, bounded per-object memory, and a
     fresh cat-file per batch. Oversized/unreadable objects block the operation.
     No raw matches, filenames, or Git stderr enter the report.
     """
+    policy = policy if policy is not None else SecretPolicy.configured()
     findings = []
     count = 0
     with tempfile.TemporaryFile(dir=repo) as inventory:
@@ -109,7 +235,7 @@ def scan_history(repo, *revisions):
                     if len(raw) != size or reader.stdout.read(1) != b"\n":
                         raise ValueError("Git object changed during scan")
                     findings.extend({"object": oid, "type": meta, "rule": name}
-                                    for name, pattern in PATTERNS.items() if pattern.search(raw))
+                                    for name in detect(raw, meta, policy))
                     if len(findings) >= MAX_FINDINGS:
                         break
             finally:
@@ -126,7 +252,7 @@ def scan_history(repo, *revisions):
                     raise ValueError("Git object reader did not exit")
                 if code and not findings:
                     raise ValueError("Git object reader exited unsuccessfully")
-    return {"version": 1, "objects_scanned": count, "findings": findings[:MAX_FINDINGS],
+    return {"version": 2, "policy_sha256": policy.digest, "objects_scanned": count, "findings": findings[:MAX_FINDINGS],
             "clean": not findings, "truncated": len(findings) >= MAX_FINDINGS}
 
 
@@ -141,7 +267,7 @@ def write_report(path, report):
         os.fsync(f.fileno())
 
 
-def scan_bundle(bundle, *, expected_head=None, scratch=None):
+def scan_bundle(bundle, *, expected_head=None, scratch=None, policy=None):
     """Never inspect worker Git config; import a self-contained object bundle."""
     with git_tempdir(prefix="v3-history-",scratch=scratch) as repo:
         heads = git(repo, "bundle", "list-heads", str(Path(bundle).absolute())).stdout.decode("ascii").splitlines()
@@ -152,4 +278,4 @@ def scan_bundle(bundle, *, expected_head=None, scratch=None):
         # Explicit refspec; no other refs or Git configuration imported.
         git(repo, "fetch", "--no-tags", str(Path(bundle).absolute()), "HEAD:refs/heads/result")
         git(repo, "fsck", "--strict", "--no-reflogs")
-        return scan_history(repo, "refs/heads/result")
+        return scan_history(repo, "refs/heads/result", policy=policy)

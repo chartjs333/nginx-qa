@@ -211,9 +211,11 @@ services:
     command: ["dispatch", "--loop", "--config", "/workflow/workflow.json"]
     restart: unless-stopped
     # This controller requires no PostgreSQL/Redis credentials or network.
-    environment: {}
+    environment:
+      NGINX_QA_MANAGED_SECRET_POLICY: /secret-policy/policy.json
     network_mode: none
     volumes:
+      - ${NGINX_QA_MANAGED_SECRET_POLICY_DIR:-./deploy/server/managed-secret-policy}:/secret-policy:ro
       - managed-v3-state:/managed-v3
       - managed-artifacts:/managed-artifacts
       - supervisor-pool-control:/pool-control:ro
@@ -239,9 +241,11 @@ services:
     entrypoint: ["python", "-m", "nginx_qa.managed_runtime_v3"]
     command: ["publish", "--loop", "--config", "/publication/targets.json"]
     restart: unless-stopped
-    environment: {}
+    environment:
+      NGINX_QA_MANAGED_SECRET_POLICY: /secret-policy/policy.json
     networks: [publication-egress]
     volumes:
+      - ${NGINX_QA_MANAGED_SECRET_POLICY_DIR:-./deploy/server/managed-secret-policy}:/secret-policy:ro
       - managed-v3-state:/managed-v3
       - managed-artifacts:/managed-artifacts:ro
       - ${NGINX_QA_MANAGED_PUBLICATION_DIR:-./deploy/server/managed-publication}:/publication:ro

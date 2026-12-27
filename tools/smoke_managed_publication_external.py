@@ -1,0 +1,119 @@
+"""Opt-in real HTTPS/SSH publication to a dedicated staging repository.
+
+Creates two unique disposable branches, never updates the default branch.
+Exact CAS cleanup removes only the commits created by this invocation.
+Credentials are passed as file paths, never printed.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+
+from nginx_qa.git_provider import canonical_remote_from_address
+from nginx_qa.managed_git_safety import git, git_env, git_tempdir, GitOperationFailed
+from nginx_qa.managed_runtime_v3 import file_digest
+from nginx_qa.managed_v3_publication import publish, remote_env, PublicationConflict
+
+
+def run(url, config, denied_config=None):
+    repository = canonical_remote_from_address(url)
+    if not repository:
+        raise ValueError("invalid staging repository URL")
+    branch = "nginxqa-smoke/" + secrets.token_hex(12)
+    ref = "refs/heads/" + branch
+    config = {"url": url, "allow_create": True, **config}
+    with git_tempdir(prefix="v3-external-smoke-") as repo:
+        git(repo, "init", "--initial-branch=fixture", "--template=")
+        env = dict(git_env(), GIT_AUTHOR_NAME="QA smoke", GIT_AUTHOR_EMAIL="qa@example.invalid",
+                   GIT_COMMITTER_NAME="QA smoke", GIT_COMMITTER_EMAIL="qa@example.invalid")
+        def commit(content):
+            (repo / "fixture.txt").write_text(content, encoding="utf-8")
+            git(repo, "add", "fixture.txt")
+            git(repo, "commit", "-m", "QA publication fixture", env=env)
+            return git(repo, "rev-parse", "HEAD").stdout.decode().strip()
+        first = commit("publication smoke fixture\n")
+        second = commit("publication smoke second revision\n")
+        bundle = repo / "result.bundle"
+        git(repo, "bundle", "create", str(bundle), "HEAD")
+        row = {"repository":repository, "branch":branch, "expected":first,
+               "head":second, "artifact":file_digest(bundle)}
+        def remote(*args, conf=config):
+            with remote_env(repository, conf) as (address, auth):
+                return git(repo, "-c", "credential.helper=", "-c", "http.followRedirects=false",
+                           *args, "--", address, ref, env=auth, timeout=90).stdout.decode().strip()
+        try:
+            if remote("ls-remote", "--heads"):
+                raise RuntimeError("generated smoke branch exists")
+            # An invalid/read-only credential must never succeed in publishing.
+            if denied_config is not None:
+                denied = {"url":url, "allow_create":True, **denied_config}
+                try:
+                    publish(row,bundle,denied)
+                except GitOperationFailed as exc:
+                    if exc.category != "GIT_AUTH_OR_ACCESS_DENIED":
+                        raise RuntimeError("negative credential failure was not classified as access denial") from None
+                else:
+                    raise RuntimeError("negative credential unexpectedly could publish")
+            publish(row,bundle,config)
+            publish(row,bundle,config)   # accepted push / lost ACK retry
+            if remote("ls-remote", "--heads") != second + "\t" + ref:
+                raise RuntimeError("remote commit mismatch")
+            third = commit("publication smoke third revision\n")
+            bundle.unlink()
+            git(repo,"bundle","create",str(bundle),"HEAD")
+            stale = {**row,"head":third,"artifact":file_digest(bundle)}
+            try:
+                publish(stale,bundle,config)
+            except PublicationConflict:
+                pass
+            else:
+                raise RuntimeError("stale lease was not rejected")
+            advanced = {**stale,"expected":second}
+            publish(advanced,bundle,config)
+            if remote("ls-remote","--heads") != third + "\t" + ref:
+                raise RuntimeError("remote fast-forward mismatch")
+            return {"transport":url.split(":",1)[0], "push":True, "retry":True,
+                    "conflict":True, "fast_forward":True,"access_denial":denied_config is not None}
+        finally:
+            observed = remote("ls-remote","--heads")
+            # Never delete another writer's branch, even if our attempt failed.
+            if observed:
+                current = observed.split()[0]
+                if current not in {first,second,locals().get("third")}:
+                    raise RuntimeError("smoke branch changed externally; manual cleanup required")
+                with remote_env(repository, config) as (address, auth):
+                    git(repo, "-c", "credential.helper=", "push", "--force-with-lease="+ref+":"+current,
+                        "--", address, ":"+ref, env=auth, timeout=90)
+                if remote("ls-remote","--heads"):
+                    raise RuntimeError("smoke branch cleanup was not verified")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--confirm-staging", action="store_true", required=True)
+    parser.add_argument("--https-url", required=True)
+    parser.add_argument("--ssh-url", required=True)
+    parser.add_argument("--token-file", required=True)
+    parser.add_argument("--ssh-key", required=True)
+    parser.add_argument("--known-hosts", required=True)
+    parser.add_argument("--denied-token-file", required=True)
+    parser.add_argument("--denied-ssh-key", required=True)
+    args=parser.parse_args()
+    if canonical_remote_from_address(args.https_url) != canonical_remote_from_address(args.ssh_url):
+        parser.error("HTTPS and SSH must target the same staging repository")
+    try:
+        print(json.dumps(run(args.https_url,{"token_file":args.token_file},
+                             {"token_file":args.denied_token_file})))
+        print(json.dumps(run(args.ssh_url,{"ssh_key":args.ssh_key,"known_hosts":args.known_hosts},
+                             {"ssh_key":args.denied_ssh_key,"known_hosts":args.known_hosts})))
+    except (ValueError,OSError,RuntimeError,subprocess.TimeoutExpired):
+        # Don't render remote URLs, stderr, credential paths, or secret contents.
+        raise SystemExit("External publication smoke failed; inspect staging branch permissions and credential configuration") from None
+
+
+if __name__ == "__main__":
+    main()

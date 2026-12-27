@@ -1,0 +1,56 @@
+name: Managed v3 external publication staging
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_staging:
+        description: "Confirm dedicated staging repository and disposable branches"
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  external:
+    if: inputs.confirm_staging
+    runs-on: ubuntu-latest
+    environment: managed-publication-staging
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements.txt
+      - name: Verify HTTPS and SSH publication with denied credentials
+        shell: bash
+        env:
+          STAGING_HTTPS_URL: ${{ vars.STAGING_HTTPS_URL }}
+          STAGING_SSH_URL: ${{ vars.STAGING_SSH_URL }}
+          STAGING_TOKEN: ${{ secrets.STAGING_TOKEN }}
+          STAGING_SSH_KEY: ${{ secrets.STAGING_SSH_KEY }}
+          STAGING_KNOWN_HOSTS: ${{ secrets.STAGING_KNOWN_HOSTS }}
+          STAGING_DENIED_TOKEN: ${{ secrets.STAGING_DENIED_TOKEN }}
+          STAGING_DENIED_SSH_KEY: ${{ secrets.STAGING_DENIED_SSH_KEY }}
+        run: |
+          set -eu
+          umask 077
+          dir="$(mktemp -d)"
+          trap 'rm -rf "$dir"' EXIT
+          for key in STAGING_HTTPS_URL STAGING_SSH_URL STAGING_TOKEN STAGING_SSH_KEY STAGING_KNOWN_HOSTS STAGING_DENIED_TOKEN STAGING_DENIED_SSH_KEY; do
+            if [ -z "${!key:-}" ]; then echo "Missing required setting: $key"; exit 1; fi
+          done
+          printf '%s\n' "$STAGING_TOKEN" > "$dir/token"
+          printf '%s\n' "$STAGING_SSH_KEY" > "$dir/key"
+          printf '%s\n' "$STAGING_KNOWN_HOSTS" > "$dir/known_hosts"
+          printf '%s\n' "$STAGING_DENIED_TOKEN" > "$dir/denied-token"
+          printf '%s\n' "$STAGING_DENIED_SSH_KEY" > "$dir/denied-key"
+          unset STAGING_TOKEN STAGING_SSH_KEY STAGING_KNOWN_HOSTS STAGING_DENIED_TOKEN STAGING_DENIED_SSH_KEY
+          python -m tools.smoke_managed_publication_external --confirm-staging \
+            --https-url "$STAGING_HTTPS_URL" --ssh-url "$STAGING_SSH_URL" \
+            --token-file "$dir/token" --ssh-key "$dir/key" --known-hosts "$dir/known_hosts" \
+            --denied-token-file "$dir/denied-token" --denied-ssh-key "$dir/denied-key"
