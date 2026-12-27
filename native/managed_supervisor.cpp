@@ -248,16 +248,25 @@ struct Service {
         }
         return error("invalid_command");
     }
+    [[noreturn]] static void worker_error(const char* stage, int code = 126) {
+        // No argv or credential data in logs; only the failed setup stage.
+        const int saved = errno;
+        dprintf(STDERR_FILENO, "managed-supervisor: worker %s failed (errno %d)\n", stage, saved);
+        _exit(code);
+    }
     [[noreturn]] void execute(const Job& job, pid_t parent) const {
         // All retained descriptors are CLOEXEC; do not pass API or database credentials.
-        if (setsid() < 0 || chdir(work_dir.c_str()) < 0) _exit(126);
+        if (setsid() < 0) worker_error("setsid");
 #ifndef SUPERVISOR_TEST
         if (setgroups(0, nullptr) < 0 || setgid(worker_uid) < 0 || setuid(worker_uid) < 0 ||
-            getuid() != worker_uid || geteuid() != worker_uid) _exit(126);
+            getuid() != worker_uid || geteuid() != worker_uid) worker_error("drop privileges");
 #endif
+        // /work belongs to the unprivileged worker. PID1 intentionally lacks
+        // CAP_DAC_OVERRIDE, so chdir only AFTER switching to that identity.
+        if (chdir(work_dir.c_str()) < 0) worker_error("chdir work");
         if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 ||
-            prctl(PR_SET_PDEATHSIG, SIGKILL) < 0 || getppid() != parent) _exit(126);
-        struct rlimit core{0, 0}; if (setrlimit(RLIMIT_CORE, &core) < 0) _exit(126);
+            prctl(PR_SET_PDEATHSIG, SIGKILL) < 0 || getppid() != parent) worker_error("parent fence");
+        struct rlimit core{0, 0}; if (setrlimit(RLIMIT_CORE, &core) < 0) worker_error("core limit");
         signal(SIGTERM, SIG_DFL); signal(SIGINT, SIG_DFL); signal(SIGPIPE, SIG_DFL);
         umask(0077);
         // No control socket, state lock or listening socket survives exec.
@@ -267,7 +276,7 @@ struct Service {
         char path[] = "PATH=/usr/bin:/bin", home[] = "HOME=/work", lang[] = "LANG=C.UTF-8";
         char* clean_env[] = {path, home, lang, nullptr};
         execve(argv[0], argv.data(), clean_env);
-        _exit(127);
+        worker_error("execve", 127);
     }
     void launch() {
         if (state.phase != "pending" || steady_clock::now() < ready || recycle || shutdown_requested) return;
