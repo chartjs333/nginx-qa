@@ -56,6 +56,7 @@ class WorkerRssSampler:
             raise ValueError("Distinct worker PIDs are required")
         self.processes = [psutil.Process(pid) for pid in pids]
         self.peak_bytes = 0
+        self.peak_worker_bytes = 0
         self.samples = 0
 
     def sample(self) -> int:
@@ -63,7 +64,9 @@ class WorkerRssSampler:
         for process in self.processes:
             try:
                 if process.is_running():
-                    total += current_rss_bytes(process)
+                    rss = current_rss_bytes(process)
+                    total += rss
+                    self.peak_worker_bytes = max(self.peak_worker_bytes, rss)
             except (psutil.NoSuchProcess, psutil.ZombieProcess):
                 # Exit may race with is_running()/memory_info().
                 continue

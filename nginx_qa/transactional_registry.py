@@ -79,7 +79,7 @@ def _split(value, tokens=(), ledgers=None):
 _CONFIG_METADATA = frozenset({
     "git_address", "git_context_key", "project_name", "project_phone", "phone",
     "created_at", "updated_at", "fastapi_port", "groups", "group_relationships",
-    "customer_reporting", "credential_reference", "repositories",
+    "customer_reporting", "credential_reference", "repositories", "telegram_history_forwarding",
 })
 
 
@@ -108,11 +108,12 @@ class RegistryView(dict):
     writes fail closed if an unselected entry is removed or edited. Existing
     dict-based mutations can replace selected entries and add new entries.
     """
-    def __init__(self, store, kind, root, version):
+    def __init__(self, store, kind, root, version, notification_metadata_ready=False):
         super().__init__(root)
         self.store = store
         self.kind = kind
         self.version = version
+        self.notification_metadata_ready = notification_metadata_ready
         self.original = deepcopy(root.get("projects", {}))
         self.selected = set()
         self.compact = set()
@@ -138,7 +139,15 @@ class RegistryView(dict):
                     include_checkpoints = bool(paths - {ACTIVE_LEDGER_PATH})
                 value = (self.store._read_project(con, self.kind, key) if include_checkpoints
                          else self.store._compact_part(con, self.kind, key, -1))
-                if _project_summary(self.kind,value) != self.original[key]:
+                summary = _project_summary(self.kind,value)
+                # Old v4 projections did not include Telegram forwarding.
+                # Their original integrity contract is preserved until an
+                # explicit bounded backfill; updated rows may already have it.
+                if (self.kind == "config" and not self.notification_metadata_ready
+                        and isinstance(summary, dict) and isinstance(self.original[key], dict)
+                        and "telegram_history_forwarding" not in self.original[key]):
+                    summary.pop("telegram_history_forwarding", None)
+                if summary != self.original[key]:
                     raise RuntimeError("registry project metadata differs from its partition")
             if not include_checkpoints:
                 self.compact.add(key)
@@ -277,6 +286,33 @@ class RegistryStore:
                 WHERE m.kind=registry_parts.kind AND m.project_key=registry_parts.project_key)"""):
             body = RegistryStore._compact_part(con, kind, key, -1)
             RegistryStore._write_summary(con, kind, key, body)
+        RegistryStore.refresh_notification_projection(con)
+
+    @staticmethod
+    def refresh_notification_projection(con):
+        """Bounded backfill of the derived forwarding metadata, never checkpoints."""
+        key = "projection:telegram-history"
+        if con.execute("SELECT value FROM authority WHERE key=?", (key,)).fetchone() == ("1",):
+            return
+        # Only project keys are materialized; fetch one body per iteration.
+        keys = con.execute("SELECT project_key FROM registry_parts WHERE kind='config' AND slot=-1").fetchall()
+        for (project_key,) in keys:
+            body = RegistryStore._compact_part(con, "config", project_key, -1)
+            old_body, old_digest = con.execute("""SELECT body_json,body_sha256 FROM registry_project_metadata
+                WHERE kind='config' AND project_key=?""", (project_key,)).fetchone()
+            if _digest_text(old_body) != old_digest:
+                raise RuntimeError("registry project metadata missing or corrupt")
+            old = json.loads(old_body)
+            expected = _project_summary("config", body)
+            legacy = dict(expected) if isinstance(expected, dict) else expected
+            if isinstance(legacy, dict):
+                legacy.pop("telegram_history_forwarding", None)
+            if old != expected and old != legacy:
+                raise RuntimeError("registry project metadata differs from its partition")
+            RegistryStore._write_summary(con, "config", project_key, body)
+        con.execute("INSERT INTO authority VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key,"1"))
+        if keys:
+            RegistryStore._bump(con, "config")
 
     @staticmethod
     def _write_summary(con, kind, key, body):
@@ -564,7 +600,9 @@ class RegistryStore:
                         raise RuntimeError("registry project metadata missing or corrupt")
                     projects[key] = json.loads(body)
                 root["projects"] = projects
-            return RegistryView(self, kind, root, self._version(con, kind))
+            notification_ready = kind == "config" and con.execute(
+                "SELECT value FROM authority WHERE key='projection:telegram-history'").fetchone() == ("1",)
+            return RegistryView(self, kind, root, self._version(con, kind), notification_ready)
 
     def _write_view(self, con, kind, document, *, recorded_at=None, request_list=None):
         if document.kind != kind or document.store.transaction_identity != self.transaction_identity:

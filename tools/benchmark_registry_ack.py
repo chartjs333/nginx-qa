@@ -175,6 +175,7 @@ def run_phase(root,n,count,payload_size):
                 "max_worker_baseline_rss_mib":mib(max(r["baseline_rss_bytes"] for r in results)),
                 "sum_worker_peak_rss_mib":mib(sum(r["peak_rss_bytes"] for r in results)),
                 "peak_aggregate_worker_rss_mib":mib(sampler.peak_bytes),
+                "max_worker_sampled_rss_mib":mib(sampler.peak_worker_bytes),
                 "aggregate_ready_worker_rss_mib":mib(aggregate_ready),
                 "rss_sample_count":sampler.samples,
                 "rss_sample_interval_ms":SAMPLE_INTERVAL_SECONDS*1000,

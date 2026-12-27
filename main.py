@@ -30914,7 +30914,9 @@ def telegram_history_project_for_record(
             )
         if not context_key:
             return None
-        located = raw_project_registry_entry_for_context(config, context_key)
+        located = raw_project_registry_entry_for_context(
+            config, context_key, metadata_only=getattr(config, "notification_metadata_ready", False),
+        )
         if located is None:
             return None
         _, project_entry = located
@@ -31027,6 +31029,11 @@ def forward_history_record_to_telegram(
 async def maybe_forward_history_record_to_telegram(
     record: dict[str, Any],
 ) -> bool:
+    # An unconfigured destination cannot receive anything. Do not hydrate
+    # a project or acquire its file lock on every queue event just to say no.
+    destination = telegram_history_destination()
+    if not destination["token"] or not destination["chat_id"]:
+        return False
     project = await asyncio.to_thread(telegram_history_project_for_record, record)
     if project is None:
         return False

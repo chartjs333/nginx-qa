@@ -80,3 +80,29 @@ and HTTP POST/GET/ACK path, and checks process crash/re-delivery. Worker RSS is 
 set, sampled independently by Docker, not equivalent to worker RSS).
 Benchmark is synthetic, not the user's actual production registry. It compares three configurations: SQLite, PostgreSQL, and PostgreSQL with
 the real Redis wakeup relay running.
+
+## Notification hot path
+
+The initial 434 MB PostgreSQL qualification completed 5,000 HTTP task
+cycles and recovered a deliberately crashed claimant, but throughput
+was only 9.1–9.9 tasks/s from 1 to 32 processes. The service container
+reported 45.6 GB cumulative outbound network traffic. Investigation
+identified a project hydration in Telegram history forwarding on both
+enqueue and delivery. Even a disabled destination paid the cost.
+
+The notification path now skips unconfigured destinations and uses a
+versioned, digest-verified metadata-only forwarding projection for configured
+destinations. New migrations populate this projection; older SQLite v4 or
+earlier experimental PostgreSQL authorities preserve their previous read
+behavior until explicitly upgraded. Stop writers and run:
+```shell
+python -m tools.refresh_registry_notification_projection --root /private/runtime --writers-stopped
+```
+The backfill reads one compact project at a time and never hydrates checkpoint
+objects. It increments the registry config revision to invalidate stale views.
+No Telegram configuration or destination is changed.
+
+For benchmark interpretation, POSIX lifetime high-water RSS can reflect the
+parent's pre-exec high-water mark (especially immediately after migration).
+Use sampled individual and aggregate worker RSS for comparisons; separately
+report database container working sets. Do not sum per-process lifetime peaks.

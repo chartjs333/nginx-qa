@@ -88,6 +88,7 @@ def migrate(root, sqlite_path, dsn, schema):
             high = high[0] if high else 0
             dst.execute("SELECT setval(pg_get_serial_sequence('runtime_history','sequence'),?,?)",
                         (max(high, 1), bool(high)))
+            target.refresh_notification_projection(dst)
             dst.execute("INSERT INTO authority VALUES('postgres_authority_id',?)", (target.authority_id,))
             # No queue payloads in Redis or the notification outbox.
             from nginx_qa.redis_wakeup import install_outbox

@@ -7,7 +7,7 @@ from unittest.mock import patch
 import uuid
 
 from nginx_qa.postgres_registry import PgConnection, SCHEMA_ENV, schema_name, translate
-from nginx_qa.transactional_registry import MARKER, POSTGRES_ENV, REGISTRY_ENV, configured_registry
+from nginx_qa.transactional_registry import MARKER, POSTGRES_ENV, REGISTRY_ENV, RegistryStore, configured_registry, _json, _digest_text
 from nginx_qa.runtime_sqlite import RuntimeStore
 from nginx_qa.redis_wakeup import URL_ENV, client, relay_once, stream_key
 from tests.test_runtime_sqlite import SQLiteFixture, KEY, OTHER, queue_item, task
@@ -32,6 +32,51 @@ class DialectTests(unittest.TestCase):
         for value in ("public", "PG_X", "pg_catalog", "x;DROP", "x.y"):
             with self.assertRaises(ValueError):
                 schema_name(value)
+
+
+class NotificationProjectionTests(SQLiteFixture, unittest.TestCase):
+    def test_telegram_history_metadata_without_project_hydration(self):
+        import main
+        view = self.registry.read_view("config")
+        view.select(KEY)
+        view["projects"][KEY]["telegram_history_forwarding"] = {"enabled": True, "updated_at": "now"}
+        self.registry.write_document("config", view)
+        event = {"metadata": {"git_context_key": KEY}}
+        with patch.object(RegistryStore, "_read_project", side_effect=AssertionError("full project loaded")), \
+                patch.object(RegistryStore, "_compact_part", side_effect=AssertionError("compact payload loaded")):
+            with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "synthetic", "TELEGRAM_HISTORY_CHAT_ID": "test"}):
+                result = main.telegram_history_project_for_record(event)
+                self.assertTrue(result["enabled"])
+                self.assertEqual(result["updated_at"], "now")
+                self.assertIsNone(main.telegram_history_project_for_record({"metadata": {"git_context_key": OTHER}}))
+
+    def test_old_metadata_projection_backfills_one_project_at_a_time(self):
+        view = self.registry.read_view("config")
+        view.select(KEY)
+        view["projects"][KEY]["telegram_history_forwarding"] = {"enabled": True}
+        self.registry.write_document("config", view)
+        with self.registry.transaction(write=True) as con:
+            con.execute("DELETE FROM authority WHERE key='projection:telegram-history'")
+            body = json.loads(con.execute("SELECT body_json FROM registry_project_metadata WHERE kind='config' AND project_key=?", (KEY,)).fetchone()[0])
+            body.pop("telegram_history_forwarding")
+            encoded = _json(body)
+            con.execute("UPDATE registry_project_metadata SET body_json=?,body_sha256=? WHERE kind='config' AND project_key=?",
+                        (encoded, _digest_text(encoded), KEY))
+        old = self.registry.read_view("config")
+        self.assertFalse(old.notification_metadata_ready)
+        self.assertTrue(old.select(KEY)["telegram_history_forwarding"]["enabled"])
+        with self.registry.transaction(write=True) as con:
+            RegistryStore.refresh_notification_projection(con)
+        new = self.registry.read_view("config")
+        self.assertTrue(new.notification_metadata_ready)
+        self.assertTrue(new["projects"][KEY]["telegram_history_forwarding"]["enabled"])
+
+    def test_missing_telegram_destination_never_looks_up_project(self):
+        import asyncio
+        import main
+        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "", "TELEGRAM_HISTORY_CHAT_ID": ""}), \
+                patch.object(main, "telegram_history_project_for_record", side_effect=AssertionError("lookup")):
+            self.assertFalse(asyncio.run(main.maybe_forward_history_record_to_telegram({"metadata": {"git_context_key": KEY}})))
 
 
 class PgFixture(SQLiteFixture):
@@ -63,6 +108,8 @@ class PgFixture(SQLiteFixture):
 
 @unittest.skipUnless(DSN, "real PostgreSQL service not configured")
 class PostgresTests(PgFixture, unittest.TestCase):
+    test_telegram_history_metadata_without_project_hydration = NotificationProjectionTests.test_telegram_history_metadata_without_project_hydration
+    test_old_metadata_projection_backfills_one_project_at_a_time = NotificationProjectionTests.test_old_metadata_projection_backfills_one_project_at_a_time
     claim = delivery_tests.DeliveryTests.claim
     test_ack_is_idempotent_and_raw_token_never_persisted = delivery_tests.DeliveryTests.test_ack_is_idempotent_and_raw_token_never_persisted
     test_nack_delay_renew_expiry_route_and_stale_ack = delivery_tests.DeliveryTests.test_nack_delay_renew_expiry_route_and_stale_ack
@@ -229,10 +276,22 @@ class PgLiveCutoverTests(PgFixture, unittest.TestCase):
     def before_cutover(self):
         claimed = self.runtime.take_event(("work",), {}, event_factory, lease_seconds=120)
         self.receipt = claimed[4]["receipt"]
+        view = self.registry.read_view("config")
+        view.select(KEY)
+        view["projects"][KEY]["telegram_history_forwarding"] = {"enabled": True}
+        self.registry.write_document("config", view)
         with self.registry.transaction(write=True) as con:
             RuntimeStore.enqueue_in(con, "work", queue_item("written-after-legacy-import"))
+            con.execute("DELETE FROM authority WHERE key='projection:telegram-history'")
+            projection = json.loads(con.execute("SELECT body_json FROM registry_project_metadata WHERE kind='config' AND project_key=?", (KEY,)).fetchone()[0])
+            projection.pop("telegram_history_forwarding")
+            body = _json(projection)
+            con.execute("UPDATE registry_project_metadata SET body_json=?,body_sha256=? WHERE kind='config' AND project_key=?", (body,_digest_text(body),KEY))
 
     def test_active_receipt_and_post_import_rows_preserved(self):
+        view = self.registry.read_view("config")
+        self.assertTrue(view.notification_metadata_ready)
+        self.assertTrue(view["projects"][KEY]["telegram_history_forwarding"]["enabled"])
         self.assertEqual(self.runtime.settle_delivery("initial", self.receipt, "ack")["status"], "acked")
         self.assertEqual(self.runtime.settle_delivery("initial", self.receipt, "ack")["status"], "acked")
         claimed = self.runtime.take_event(("work",), {}, event_factory, lease_seconds=120)
