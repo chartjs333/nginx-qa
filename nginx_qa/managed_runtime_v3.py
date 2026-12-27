@@ -152,6 +152,49 @@ def _git(root, *args):
     return result.stdout.decode("utf-8", errors="strict").strip()
 
 
+def _clean_worktree(root):
+    status_args=("status","--porcelain=v1","--untracked-files=all","--ignored=matching")
+    from .managed_git_safety import git
+    flags=git(root,"ls-files","-v","-z").stdout.split(b"\0")
+    if any(f and (f[:1].islower() or f.startswith(b"S ")) for f in flags):
+        return False
+    if not _git(root,*status_args):
+        return True
+    # Windows worktrees may have CRLF bytes because Git's system/global
+    # core.autocrlf was in effect at checkout. Do not import that Git config
+    # (which can contain credential helpers, filters, or arbitrary commands).
+    # Read only two enumerated, non-executable normalization settings, then
+    # repeat the entire clean/untracked/ignored check in the sanitized env.
+    lookup_env={k:os.environ[k] for k in ("PATH","SystemRoot","WINDIR","TEMP","TMP",
+        "HOME","USERPROFILE","XDG_CONFIG_HOME","PROGRAMDATA","ProgramFiles") if k in os.environ}
+    lookup_env["GIT_TERMINAL_PROMPT"]="0"
+    overrides=[]
+    crlf=None
+    for key,allowed in (("core.autocrlf",{"true","false","input"}),
+                        ("core.eol",{"lf","crlf","native"})):
+        proc=subprocess.run(["git","-C",str(root),"config","--get",key],
+            env=lookup_env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=30)
+        if proc.returncode==0:
+            value=proc.stdout.decode("ascii").strip().lower()
+            _require(value in allowed,"unsupported Git normalization setting")
+            overrides.extend(("-c",key+"="+value))
+            if key=="core.autocrlf":
+                crlf=value
+        elif proc.returncode!=1:
+            raise ValueError("Git normalization configuration could not be verified")
+    if crlf not in ("true","input"):
+        return False
+    # Git status may still report a stat-cache-only modification when the
+    # normalized blob is identical. Test both actual diffs and explicitly
+    # enumerate all untracked and ignored files instead of trusting that cache.
+    if (git(root,*overrides,"ls-files","--others","--exclude-standard","-z").stdout or
+        git(root,*overrides,"ls-files","--others","--ignored","--exclude-standard","-z").stdout):
+        return False
+    opts=("--quiet","--no-ext-diff","--no-textconv","--ignore-submodules=none")
+    return (git(root,*overrides,"diff",*opts,"--",allowed=(0,1)).returncode==0 and
+            git(root,*overrides,"diff","--cached",*opts,"HEAD","--",allowed=(0,1)).returncode==0)
+
+
 def export_workspace(record, process, managed_root, artifacts):
     """Verify actual linked worktree, commit ancestry and clean state, not a host path copy."""
     root = Path(record["expected_root"]).resolve(strict=True)
@@ -160,7 +203,7 @@ def export_workspace(record, process, managed_root, artifacts):
     _require(root == Path(_git(root, "rev-parse", "--show-toplevel")).resolve(strict=True) and
              Path(_git(root, "rev-parse", "--absolute-git-dir")).resolve(strict=True) ==
              Path(record["actual_git_dir"]).resolve(strict=True), "Git worktree identity mismatch")
-    _require(not _git(root, "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching"),
+    _require(_clean_worktree(root),
              "dirty, untracked or ignored worktree files require operator review")
     head = _git(root, "rev-parse", "HEAD")
     _git(root, "merge-base", "--is-ancestor", record["initial_head_commit"], head)

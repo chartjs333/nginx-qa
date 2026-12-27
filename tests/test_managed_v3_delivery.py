@@ -313,6 +313,33 @@ class ManagedWorkflowTests(legacy.ManagedImportFixture):
 
 
 class PreflightTests(unittest.TestCase):
+    def test_clean_crlf_with_global_normalization_without_ignoring_dirty_files(self):
+        from nginx_qa.managed_runtime_v3 import _clean_worktree
+        from nginx_qa.managed_git_safety import git,git_env
+        import os
+        with tempfile.TemporaryDirectory() as name:
+            home=Path(name)/"home"
+            home.mkdir()
+            (home/".gitconfig").write_text("[core]\n\tautocrlf = true\n")
+            repo=Path(name)/"repo"
+            repo.mkdir()
+            git(repo,"init","--initial-branch=main")
+            (repo/"file.txt").write_bytes(b"line\n")
+            (repo/".gitignore").write_bytes(b"ignored.txt\n")
+            git(repo,"add","file.txt",".gitignore")
+            git(repo,"-c","user.name=Test","-c","user.email=test@example.invalid","commit","-m","base")
+            (repo/"file.txt").write_bytes(b"line\r\n")
+            with patch.dict(os.environ,{"HOME":str(home),"USERPROFILE":str(home),"XDG_CONFIG_HOME":str(home)}):
+                self.assertTrue(_clean_worktree(repo))
+                (repo/"untracked.txt").write_bytes(b"private")
+                self.assertFalse(_clean_worktree(repo))
+                (repo/"untracked.txt").unlink()
+                (repo/"ignored.txt").write_bytes(b"private")
+                self.assertFalse(_clean_worktree(repo))
+                (repo/"ignored.txt").unlink()
+                (repo/"file.txt").write_bytes(b"changed\r\n")
+                self.assertFalse(_clean_worktree(repo))
+
     def test_live_old_pid_and_source_path_block(self):
         with patch("nginx_qa.managed_cutover_preflight._processes",return_value=[(567891,1,"worker","")]):
             with self.assertRaisesRegex(ValueError,"recorded-pid"):
