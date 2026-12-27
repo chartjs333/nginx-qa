@@ -418,7 +418,7 @@ The private `managed-v3-agent-api` service connects to app replicas via a
 Unix socket, without egress or executor credentials. It supports the legacy
 phone-specific POST whoami request and legacy result/review JSON schemas.
 Imported v3 projects never fall through to v2 after transport failure.
-Unknown project IDs are passed to the existing HTTP handler. The default
+Unknown project IDs are passed to the existing HTTP handler. Known imported project scope, repair, and start-from-Git routes, and repository identity requests matching an imported repository, fail closed until those v3 contracts are implemented. This prevents accidentally mutating the retired authority. The default
 role credential configuration is empty and therefore denies v3 access.
 
 Provision fresh strong random role tokens independently of legacy PID/port

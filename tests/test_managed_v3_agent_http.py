@@ -33,6 +33,10 @@ class AgentHTTPTests(legacy.ManagedImportFixture):
             self.assertEqual(identity.json()["assignment"]["assignment_id"],aid)
             self.assertNotIn("expected_root",identity.json()["workspace"])
             self.assertEqual(api.post(uri("2864","unknown")).headers["x-nginx-qa-v3-unmanaged"],"1")
+            self.assertEqual(api.post("/api/v1/sprints/"+sprint+"/repair",json={}).status_code,409)
+            self.assertEqual(api.get(f"/api/v1/projects/{self.project_id}/assignments/{aid}/effective-scope").status_code,409)
+            self.assertEqual(api.post("/api/v1/agents/whoami/repository",json={"git_address":"https://"+self.canonical_remote+".git"}).status_code,409)
+            self.assertEqual(api.post("/api/v1/agents/whoami/repository",json={"git_address":"https://example.invalid/unknown/repo.git"}).headers["x-nginx-qa-v3-unmanaged"],"1")
             self.assertEqual(api.post(uri("2864"),content=b'{"message":1,"message":2}',headers=headers("2864")).status_code,400)
             bundle,head=self.result_bundle(store,sprint,aid)
             a=initial["assignments"][0]

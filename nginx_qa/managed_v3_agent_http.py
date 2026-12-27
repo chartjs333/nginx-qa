@@ -18,6 +18,9 @@ from .managed_v3_agent import AgentProtocol, ROLE_TOKEN_HEADER
 
 ROUTE = "/api/v1/projects/{project}/agents/{phone}/whoami"
 MATCH = re.compile(r"/api/v1/projects/[^/]+/agents/[^/]+/whoami\Z")
+PROJECT_GUARD = re.compile(r"/api/v1/projects/([^/]+)/(?:assignments/[^/]+/effective-scope(?:/ack)?|sprints/(?:start-from-git|[^/]+/(?:scope-amendments(?:/[^/]+)?|scope-requests(?:/[^/]+)*)))\Z")
+SPRINT_GUARD = re.compile(r"/api/v1/sprints/([^/]+)/repair\Z")
+REPOSITORY_ROUTE = "/api/v1/agents/whoami/repository"
 BODY_LIMIT = 4*1024*1024
 REPLY_LIMIT = 4*1024*1024
 NOT_MANAGED = "x-nginx-qa-v3-unmanaged"
@@ -42,6 +45,38 @@ def create_app(protocol):
         except Exception:
             # Avoid displaying archived host paths, secrets or SQLite errors.
             return JSONResponse({"detail":{"error":"CONTINUITY_RUNTIME_FAILED","correlation_id":"v3-agent-runtime"}},500)
+    # Guard the remaining incompatible routes for already imported projects.
+    # An unsupported operation is never permitted to mutate a different
+    # authority merely because it lacks a v3 implementation.
+    @app.api_route("/{path:path}",methods=["GET","POST","PUT","PATCH","DELETE"])
+    async def legacy_guard(path: str,request: Request):
+        path="/"+path
+        project=PROJECT_GUARD.fullmatch(path)
+        sprint=SPRINT_GUARD.fullmatch(path)
+        known=False
+        with protocol.store.connect() as c:
+            if project:
+                known=bool(c.execute("SELECT 1 FROM sprints WHERE project=? LIMIT 1",(project[1],)).fetchone())
+            elif sprint:
+                known=bool(c.execute("SELECT 1 FROM sprints WHERE sprint=? LIMIT 1",(sprint[1],)).fetchone())
+            elif path==REPOSITORY_ROUTE:
+                from .git_provider import canonical_remote_from_address
+                try:
+                    raw=bytearray()
+                    async for chunk in request.stream():
+                        raw.extend(chunk)
+                        if len(raw)>BODY_LIMIT:
+                            return JSONResponse({"error":"MANAGED_FORWARD_BODY_TOO_LARGE"},413)
+                    body=json.loads(raw)
+                    repository=canonical_remote_from_address(body.get("git_address")) if isinstance(body,dict) else None
+                except (ValueError,TypeError):
+                    repository=None
+                if repository:
+                    known=bool(c.execute("SELECT 1 FROM sprints WHERE json_extract(archive_json,'$.repository.canonical_remote')=? LIMIT 1",
+                                         (repository,)).fetchone())
+        if known:
+            return JSONResponse({"detail":{"error":"V3_PROTOCOL_OPERATION_NOT_AVAILABLE","correlation_id":"v3-compatibility-guard"}},409)
+        return JSONResponse({},404,headers={NOT_MANAGED:"1"})
     return app
 
 
@@ -56,10 +91,10 @@ class UnixConnection(http.client.HTTPConnection):
         self.sock.connect(self.path)
 
 
-def proxy_request(path,route,body,token):
+def proxy_request(path,method,route,body,token):
     connection=UnixConnection(path)
     try:
-        connection.request("POST",route,body=body,headers={
+        connection.request(method,route,body=body,headers={
             "Content-Type":"application/json",ROLE_TOKEN_HEADER:token})
         response=connection.getresponse()
         result=response.read(REPLY_LIMIT+1)
@@ -76,7 +111,12 @@ class AgentProxy:
         self.app,self.path=app,path
 
     async def __call__(self,scope,receive,send):
-        if scope["type"]!="http" or scope["method"]!="POST" or not MATCH.fullmatch(scope["path"]):
+        if scope["type"]!="http":
+            return await self.app(scope,receive,send)
+        path,method=scope["path"],scope["method"]
+        routed=(method=="POST" and (MATCH.fullmatch(path) or path==REPOSITORY_ROUTE)) or (
+            method in ("GET","POST","PUT","PATCH","DELETE") and (PROJECT_GUARD.fullmatch(path) or SPRINT_GUARD.fullmatch(path)))
+        if not routed:
             return await self.app(scope,receive,send)
         raw=bytearray()
         while True:
@@ -93,7 +133,7 @@ class AgentProxy:
             return await JSONResponse({"detail":{"error":"INVALID_MANAGED_SPRINT_REQUEST"}},400)(scope,receive,send)
         try:
             route=scope.get("raw_path") or scope["path"].encode("ascii")
-            status,body,unmanaged=await asyncio.to_thread(proxy_request,self.path,route.decode("ascii"),
+            status,body,unmanaged=await asyncio.to_thread(proxy_request,self.path,method,route.decode("ascii"),
                                                          bytes(raw),(tokens[0] if tokens else b"").decode("latin1"))
         except (OSError,ValueError,http.client.HTTPException,AttributeError):
             return await JSONResponse({"detail":{"error":"MANAGED_RUNTIME_UNAVAILABLE","correlation_id":"v3-agent-proxy"}},
