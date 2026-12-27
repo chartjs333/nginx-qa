@@ -308,10 +308,9 @@ docker compose --env-file .env.server -f compose.server.yaml exec managed-v3 pyt
 For agent-only assignments, an operator can submit a verified local bundle with
 `--bundle`. For a native attempt the trusted executor result gate is the only
 accepted bundle source. The operator must verify the actual reviewer's identity
-before invoking the command; reviewer ID is not a credential. The previous
-v2 HTTP agent/Coordinator recovery/graph repair API has not been transparently
-ported to these commands. Do not treat the v3 path as qualified for unattended
-legacy recovery or for agents that only speak the retired v2 HTTP protocol.
+before invoking the command; reviewer ID is not a credential. The phone-specific v2 HTTP result/review adapter and limited Coordinator
+recovery described below do not provide transparent parity with all v2 APIs.
+Do not treat this path as qualified for unattended legacy recovery.
 
 ### 3. Publication service
 
@@ -408,10 +407,9 @@ The v3 transition/controller layer is Python (logic reused from legacy pure
 graph helpers); the isolated execution and result export are native C++.
 The current implementation covers quorum review, rework cap, single/multi
 parent routing, immutable merge results and conservative failure blockers.
-Full legacy Coordinator recovery, repair and historical unresolved integration
-resumption, and authenticated v3 agent protocol parity require additional
-qualification before declaring a production cutover complete. Test local
-publication against a bare Git origin before enabling a real remote token.
+Legacy recovery and authenticated agent HTTP support are partial (see the
+explicit compatibility boundary below). Full parity and external staging
+qualification are still required before declaring the cutover complete.
 
 
 ## Agent HTTP compatibility and staging qualification
@@ -434,7 +432,7 @@ bundle with `managed-v3 stage-agent-result PROJECT SPRINT ASSIGNMENT --bundle /p
 the JSON request must refer to that exact commit. This port does not yet
 support arbitrary remote result discovery, result summary persistence, global
 repository discovery, managed agent queue delivery, scope amendments/ACK,
-Coordinator submissions and Graph Repair. Governed assignments fail closed
+new Coordinator submissions and Graph Repair. Exact previously approved Coordinator requests can replay a completed receipt. Governed assignments fail closed
 instead of skipping scope checks. Use the old runtime only before cutover;
 this is not full parity and is not a production cutover authorization.
 
@@ -443,8 +441,14 @@ original commit metadata, reserving and consuming the exact parent tokens
 in one transaction. Already persisted legacy conflict/failed integrations
 remain explicit token-bound blockers. Old host Git workspaces are never
 mutated. Unresolved Coordinator contexts are detected from the actual
-recovery ledger, not a nonexistent context status field. Multi-parent
-legacy merge replay and Coordinator recovery actions require further work.
+recovery ledger, not a nonexistent context status field. For already-authorized legacy pending CONTINUE_NODE, ROUTE_REWORK and
+BLOCK_EXTERNAL decisions that match the archived fingerprint and exact
+source assignment, the controller atomically resumes the v3 transition.
+Tests exercise real interrupted legacy operations and lease transfer, and
+exact replay after restart. Unsupported decision types, ambiguous history,
+missing artifact, active scope amendment, and other ineligible states stay
+blocked. Multi-parent legacy merge replay, RETRY_HANDOFF, RETRY_IMPORT and
+APPLY_REPAIR require further work.
 
 ### Secret policy
 

@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import socket
 import subprocess
 
 from nginx_qa.git_provider import canonical_remote_from_address
@@ -41,6 +42,24 @@ def run(url, config, denied_config=None):
         git(repo, "bundle", "create", str(bundle), "HEAD")
         row = {"repository":repository, "branch":branch, "expected":first,
                "head":second, "artifact":file_digest(bundle)}
+        # A bound but non-listening loopback socket gives a genuine TCP
+        # connection refusal without sending any staging credential anywhere.
+        with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as closed:
+            closed.bind(("127.0.0.1",0))
+            port=closed.getsockname()[1]
+            unavailable=f"https://127.0.0.1:{port}/fixture.git"
+            fake=repo/"negative-token"
+            fake.write_text("synthetic-not-a-credential")
+            try:
+                publish({**row,"repository":canonical_remote_from_address(unavailable)},bundle,
+                        {"url":unavailable,"token_file":str(fake),"allow_create":True})
+            except GitOperationFailed as exc:
+                if exc.category!="GIT_NETWORK_FAILED":
+                    raise RuntimeError("connection refusal was not classified as network failure") from None
+            else:
+                raise RuntimeError("connection refusal unexpectedly succeeded")
+            finally:
+                fake.unlink(missing_ok=True)
         def remote(*args, conf=config):
             with remote_env(repository, conf) as (address, auth):
                 return git(repo, "-c", "credential.helper=", "-c", "http.followRedirects=false",
@@ -77,7 +96,7 @@ def run(url, config, denied_config=None):
             if remote("ls-remote","--heads") != third + "\t" + ref:
                 raise RuntimeError("remote fast-forward mismatch")
             return {"transport":url.split(":",1)[0], "push":True, "retry":True,
-                    "conflict":True, "fast_forward":True,"access_denial":denied_config is not None}
+                    "conflict":True, "fast_forward":True, "network_failure":True,"access_denial":denied_config is not None}
         finally:
             observed = remote("ls-remote","--heads")
             # Never delete another writer's branch, even if our attempt failed.

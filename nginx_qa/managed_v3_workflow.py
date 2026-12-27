@@ -21,7 +21,7 @@ from .managed_runtime_v3 import _require, canonical, digest, validate_state, TER
 from .branch_leases import deterministic_branch_lease_id
 from .managed_v3_publication import capture_result, bundle_repo, install_bundle
 from .native_managed_pool import ManagedAttempt
-from .sprint_types import managed_occurrence_id, managed_result_key, managed_transition_token_id, managed_integration_id, managed_integration_workspace_id, review_request_fingerprint
+from .sprint_types import managed_occurrence_id, managed_result_key, managed_transition_token_id, managed_integration_id, managed_integration_workspace_id, review_request_fingerprint, recovery_request_fingerprint
 
 
 def now():
@@ -136,6 +136,12 @@ def record(items,key,value):
     return matches[0]
 
 
+def unresolved_for_assignment(archive,domain,assignment):
+    contexts={x["context_id"] for x in archive.get("coordinator_contexts",[]) if
+              x.get("failed_assignment_id")==assignment}
+    return any(r["context"] in contexts and r["status"]=="pending" for r in domain.get("legacy_recoveries",[]))
+
+
 def settle(c,state,domain,assignment,status):
     aid=assignment["assignment_id"]
     live=c.execute("SELECT phase FROM attempts WHERE project=? AND sprint=? AND assignment=?",
@@ -168,6 +174,7 @@ def submit_result(store, project, sprint, assignment, outcome, *, bundle=None, r
                 _require(existing and existing[0]==file_digest(Path(bundle)),"result bundle conflict")
             return {"result_key":previous[0]["result_key"],"replay":True}
         _require(a["status"]=="active" and state["legacy_status"]=="active","assignment not active")
+        _require(not unresolved_for_assignment(archive,domain,assignment),"legacy recovery must settle before result")
         meta=domain["assignment_meta"][assignment]
         graph=_graph_revision(domain,meta["graph_revision"])["definition"]
         node=_node(domain,meta["graph_revision"],a["node_id"])
@@ -207,11 +214,14 @@ def input_bundle(store,c,state,domain,key):
 
 
 def create_assignment(store,c,state,archive,domain,*,node_id,occurrence,revision,source_kind,
-                      result_keys,artifact,head,cycle=0,policy=None):
+                      result_keys,artifact,head,cycle=0,policy=None,identity_salt=None):
     graph=_graph_revision(domain,revision)["definition"]
     node=_node(domain,revision,node_id)
     project,sprint=state["project_id"],state["sprint_id"]
-    aid=_stable_id("assignment",sprint,occurrence,node_id,revision,source_kind,cycle,",".join(result_keys),compact=True)
+    identity=[sprint,occurrence,node_id,revision,source_kind,cycle,",".join(result_keys)]
+    if identity_salt is not None:
+        identity.append(identity_salt)
+    aid=_stable_id("assignment",*identity,compact=True)
     wid=_stable_id("workspace",project,sprint,node_id,aid)
     workspace=node["workspace"]
     access=workspace["access"]
@@ -312,6 +322,7 @@ def review(store,project,sprint,review_id,reviewer,decision,feedback="",*,polici
             _require(r["decision"]==decision and r.get("v3_fingerprint",r.get("request_fingerprint"))==fingerprint,"review conflict")
             return {"replay":True}
         _require(r["status"]=="active","review is no longer active")
+        _require(not unresolved_for_assignment(archive,domain,r["source_assignment_id"]),"legacy recovery must settle before review")
         a=record(state["assignments"],"assignment_id",r["source_assignment_id"])
         _require(a["status"]=="reviews_pending","source not awaiting reviews")
         receipt=record(domain["result_receipts"],"result_key",r["result_key"])
@@ -363,8 +374,9 @@ def schedule_join(store,c,state,archive,domain,*,target,selected,inputs,artifact
     occurrences=domain["workflow"]["occurrences"]
     generation=max((o["generation"] for o in occurrences if o["node_id"]==target),default=0)+1
     occ=managed_occurrence_id(sprint,revision,target,generation,ids)
+    legacy_intent=any(i["target_node_id"]==target and i["trigger_token_ids"]==ids for i in domain.get("legacy_integrations",[]))
     create_assignment(store,c,state,archive,domain,node_id=target,occurrence=occ,revision=revision,
-        source_kind="integration_result" if divergent else "accepted_result",result_keys=keys,
+        source_kind=("integration" if legacy_intent else "integration_result") if divergent else "accepted_result",result_keys=keys,
         artifact=artifact,head=head,policy=policy)
     occurrences.append({"occurrence_id":occ,"node_id":target,"generation":generation,"state":"active",
                         "graph_revision":revision,"trigger_token_ids":ids})
@@ -391,12 +403,139 @@ def schedule_join(store,c,state,archive,domain,*,target,selected,inputs,artifact
     return occ
 
 
+def _bundle_at_commit(store, artifact, commit):
+    """Project a verified bundle at an exact ancestor without host checkout."""
+    with bundle_repo(store.artifacts/(artifact+".bundle"),scratch=store.scratch) as (repo, head):
+        if head==commit:
+            return artifact,head
+        git(repo,"merge-base","--is-ancestor",commit,head)
+        git(repo,"update-ref","refs/heads/result",commit)
+        git(repo,"symbolic-ref","HEAD","refs/heads/result")
+        with tempfile.TemporaryDirectory(prefix="v3-recovery-",dir=store.scratch) as name:
+            path=Path(name)/"result.bundle"
+            git(repo,"bundle","create",str(path),"HEAD")
+            return install_bundle(store,path)
+
+
+def resume_legacy_coordinator(store,c,state,archive,domain,policies):
+    """Resume only already-authorized terminal/continue/rework decisions.
+
+    All new state, branch lease transfer, receipt and due work commit in the
+    caller's SQLite transaction. Unsupported or ambiguous actions remain
+    blocked; no legacy queue, process, filesystem or credentials replay.
+    """
+    from .legacy_scope_control import active_amendment
+    if active_amendment(archive.get("scope_control") or {}):
+        return False
+    for intent in domain.get("legacy_recoveries",[]):
+        if intent["status"]!="pending" or len(intent["pending"])!=1:
+            continue
+        legacy=record(archive["recovery_records"],"recovery_id",intent["pending"][0])
+        action=legacy["action"]
+        if action not in ("CONTINUE_NODE","ROUTE_REWORK","BLOCK_EXTERNAL"):
+            continue
+        context=record(archive["coordinator_contexts"],"context_id",intent["context"])
+        aid=context.get("failed_assignment_id")
+        if (not aid or context.get("join_target") is not None or context.get("import_attempt_id") is not None
+                or legacy.get("assignment_id")!=aid or legacy["graph_revision"]!=domain["graph_revision"]):
+            continue
+        source=record(state["assignments"],"assignment_id",aid)
+        old=record(archive["assignments"],"assignment_id",aid)
+        if source["status"] not in ("active","reviews_pending") or aid not in state["active_assignment_ids"]:
+            continue
+        live=c.execute("SELECT phase FROM attempts WHERE project=? AND sprint=? AND assignment=?",
+                       (state["project_id"],state["sprint_id"],aid)).fetchone()
+        if live and live[0] not in TERMINAL:
+            continue
+        params=legacy["parameters"]
+        fingerprint=recovery_request_fingerprint(context["context_id"],legacy["graph_revision"],action,
+                         legacy.get("import_attempt_id"),aid,params,legacy.get("join_target"))
+        _require(fingerprint==legacy["request_fingerprint"],"legacy recovery fingerprint mismatch")
+        journals=[j for j in archive.get("transition_journal",[]) if j["assignment_id"]==aid]
+        if len(journals)>1:
+            continue
+        journal=journals[0] if journals else None
+        receipt=next((r for r in domain["result_receipts"] if r["assignment_id"]==aid),None)
+        if journal and (not receipt or journal["state"]!="REVIEWS_PENDING" or journal["disposition"]!="open"):
+            continue
+        decisions=[r for r in domain["reviews"] if receipt and r["result_key"]==receipt["result_key"]]
+        approves=sum(r["decision"]=="APPROVE" for r in decisions)==2
+        meta=domain["assignment_meta"][aid]
+        occurrence=record(domain["workflow"]["occurrences"],"occurrence_id",source["occurrence_id"])
+        revision=meta["graph_revision"]
+        produced=[]
+        completion="completed"
+        if action=="CONTINUE_NODE":
+            commit=params.get("source_commit")
+            if (params.get("node_id")!=source["node_id"] or commit not in (old["source_commit"],old.get("result_commit"))
+                    or (journal and not approves) or (not journal and old.get("result_commit") is not None)):
+                continue
+            w=record(state["workspaces"],"workspace_id",source["workspace_id"])
+            if receipt and commit==receipt["result_commit"]:
+                artifact,head=input_bundle(store,c,state,domain,receipt["result_key"])
+            else:
+                artifact,head=_bundle_at_commit(store,w["artifact"],commit)
+            _require(head==commit,"legacy continuation source mismatch")
+            settle(c,state,domain,source,"completed" if journal else "failed")
+            occurrence["state"]="active"
+            produced.append(create_assignment(store,c,state,archive,domain,node_id=source["node_id"],
+                occurrence=source["occurrence_id"],revision=revision,source_kind=old["source_kind"],
+                result_keys=old.get("source_result_keys",[]),artifact=artifact,head=head,cycle=meta["rework_cycle"],
+                policy=policies.get(source["node_id"]),identity_salt=legacy["recovery_id"]))
+        elif action=="ROUTE_REWORK":
+            if not journal or receipt["result_key"]!=params.get("rejected_result_key") or not any(
+                    r["decision"]=="REJECT" and r.get("feedback")==params.get("feedback") for r in decisions):
+                continue
+            cycle=meta["rework_cycle"]+1
+            maximum=_graph_revision(domain,revision)["definition"]["execution"]["max_rework_cycles"]
+            if cycle>maximum:
+                # Known terminal cap; no replacement attempt or lease.
+                settle(c,state,domain,source,"blocked")
+                occurrence["state"]="blocked"
+                domain["blockers"].append({"reason":"REWORK_LIMIT_EXCEEDED","assignment":aid})
+                completion="failed"
+            else:
+                artifact,head=input_bundle(store,c,state,domain,receipt["result_key"])
+                settle(c,state,domain,source,"completed")
+                occurrence["state"]="active"
+                produced.append(create_assignment(store,c,state,archive,domain,node_id=source["node_id"],
+                    occurrence=source["occurrence_id"],revision=revision,source_kind="rework_result",
+                    result_keys=[receipt["result_key"]],artifact=artifact,head=head,cycle=cycle,
+                    policy=policies.get(source["node_id"])))
+        else:
+            terminal=ManagedContinuityRuntime._terminal_failure_target(archive,old)
+            if not journal or not approves or not terminal or params.get("reason_code")!=context.get("reason_code"):
+                continue
+            target,terminal_status=terminal
+            settle(c,state,domain,source,"completed")
+            occurrence["state"]="completed"
+            key=receipt["result_key"]
+            token=managed_transition_token_id(state["sprint_id"],source["occurrence_id"],key,target)
+            _require(not any(t["token_id"]==token for t in domain["workflow"]["transition_tokens"]),"legacy recovery token conflict")
+            domain["workflow"]["transition_tokens"].append({"token_id":token,"source_occurrence_id":source["occurrence_id"],
+                "source_node_id":source["node_id"],"source_graph_revision":revision,"result_key":key,
+                "target_node_id":target,"target_graph_revision":domain["graph_revision"],"status":"terminal",
+                "consumed_by_occurrence_id":None,"created_at":now()})
+            produced.append(token)
+        for r in domain["review_assignments"]:
+            if r["source_assignment_id"]==aid and r["status"]=="active":
+                r["status"]="cancelled"
+        intent.update(status=completion,recovery_id=legacy["recovery_id"],action=action,
+                      produced_record_ids=produced,completed_at=now())
+        domain["blockers"]=[b for b in domain["blockers"] if b.get("context")!=context["context_id"]]
+        save(c,state,domain,{"kind":"LEGACY_RECOVERY_COMPLETED","recovery":legacy["recovery_id"],"action":action})
+        return True
+    return False
+
+
 def reconcile_one(store,project,sprint,policies):
     with store.connect() as c:
         c.execute("BEGIN IMMEDIATE")
         state,archive,domain=load(c,project,sprint)
         if state["legacy_status"]!="active":
             return False
+        if resume_legacy_coordinator(store,c,state,archive,domain,policies):
+            return True
         if any(b["reason"].startswith("LEGACY_") for b in domain["blockers"]):
             return False
         revision=domain["graph_revision"]
@@ -539,6 +678,7 @@ def status(store,project,sprint):
         state,_,domain=load(c,project,sprint)
         return {"active_reviews":[r for r in domain["review_assignments"] if r["status"]=="active"],
                 "blockers":domain["blockers"],"tokens":domain["workflow"]["transition_tokens"],
+                "legacy_recoveries":domain.get("legacy_recoveries",[]),
                 "result_errors":[dict(r) for r in c.execute("""SELECT d.* FROM v3_result_due d JOIN attempts a
                     ON a.generation=d.generation WHERE a.project=? AND a.sprint=?""",(project,sprint))],
                 "failed_attempts":[dict(r) for r in c.execute("SELECT generation,assignment,phase FROM attempts WHERE project=? AND sprint=? AND phase IN ('failed','uncertain','stopped')",(project,sprint))],

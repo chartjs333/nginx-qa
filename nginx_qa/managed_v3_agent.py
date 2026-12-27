@@ -14,12 +14,13 @@ import json
 import re
 from uuid import uuid4
 
-from .managed_continuity import ManagedContinuityRuntime, ManagedContinuityError
+from .managed_continuity import ManagedContinuityRuntime, ManagedContinuityError, _graph_revision, _recovery_settles_context, _is_rework_limit_context
 from .managed_runtime_v3 import _require, digest
-from .managed_v3_workflow import load, record, submit_result, review, _node, _allowed_outcomes
+from .managed_v3_workflow import load, record, submit_result, review, _node, _allowed_outcomes, unresolved_for_assignment
 from .managed_v3_publication import install_bundle
 from .legacy_scope_control import active_amendment, assignment_binding
 from .managed_git_safety import SecretPolicy, detect
+from .sprint_types import recovery_request_fingerprint
 
 ROLE_TOKEN_HEADER = "X-Nginx-QA-Scope-Token"
 
@@ -67,6 +68,20 @@ class AgentProtocol:
                 yield state,archive,domain,"assignment",a,str(actor.get("phone",""))
             for r in domain["review_assignments"]:
                 yield state,archive,domain,"review",r,str(r["reviewer_phone"])
+            for ctx in archive.get("coordinator_contexts",[]):
+                definition=_graph_revision(domain,ctx["graph_revision"])["definition"]
+                node=_node(domain,ctx["graph_revision"],definition["coordinator"]["node_id"])
+                actor=node["agent"]
+                intent=next((i for i in domain.get("legacy_recoveries",[]) if i["context"]==ctx["context_id"]),None)
+                settled=(_is_rework_limit_context(ctx) or (intent and intent["status"]!="pending") or
+                         any(r.get("context_id")==ctx["context_id"] and _recovery_settles_context(archive,r)
+                             for r in archive.get("recovery_records",[])))
+                record_={"assignment_id":ctx["context_id"],"context_id":ctx["context_id"],
+                         "graph_revision":ctx["graph_revision"],"coordinator_id":actor["id"],
+                         "coordinator_phone":actor["phone"],"status":"decided" if settled else "active",
+                         "context":{k:ctx.get(k) for k in ("context_id","graph_revision","failure_scope","reason_code",
+                                                          "failed_assignment_id","source_commit","result_commit")}}
+                yield state,archive,domain,"coordinator",record_,str(actor["phone"])
 
     def submit(self,project,phone,body,token):
         cid="continuity-v3-"+uuid4().hex
@@ -106,8 +121,10 @@ class AgentProtocol:
                 fail("V3_SCOPE_RECOVERY_REQUIRED",409)
             sprint=state["sprint_id"]
             if identity:
+                if kind!="coordinator" and unresolved_for_assignment(archive,domain,a.get("source_assignment_id",a["assignment_id"])):
+                    fail("V3_COORDINATOR_RECOVERY_REQUIRED",409)
                 response={"managed":True,"project_id":project,"sprint_id":sprint,
-                          "assignment_kind":kind,"assignment":dict(a) if kind=="assignment" else {k:a.get(k) for k in ("assignment_id","source_assignment_id","result_key","result_commit","reviewer_id","reviewer_phone","reviewer_index","status","decision")}}
+                          "assignment_kind":kind,"assignment":dict(a) if kind in ("assignment","coordinator") else {k:a.get(k) for k in ("assignment_id","source_assignment_id","result_key","result_commit","reviewer_id","reviewer_phone","reviewer_index","status","decision")}}
                 if kind=="assignment":
                     meta=domain["assignment_meta"][a["assignment_id"]]
                     node=_node(domain,meta["graph_revision"],a["node_id"])
@@ -118,6 +135,31 @@ class AgentProtocol:
                     response["workspace"].update(assigned_branch=w["legacy_branch"],
                             artifact=w["artifact"],native_branch=w["native_branch"],runtime_kind="native-isolated-pool")
                 return response
+            if kind=="coordinator":
+                # Existing, immutable Coordinator requests are safe replay
+                # handles. New recovery or repair requests remain blocked.
+                if set(payload)-{"scope_context"}!={"assignment_id","idempotency_key","action","parameters"} or not isinstance(payload.get("parameters"),dict):
+                    fail("INVALID_MANAGED_SPRINT_REQUEST",400)
+                previous=next((r for r in archive.get("recovery_records",[]) if r.get("context_id")==requested and
+                               r.get("coordinator_id")==a["coordinator_id"] and r.get("idempotency_key")==payload["idempotency_key"]),None)
+                if previous is None:
+                    fail("V3_COORDINATOR_RECOVERY_REQUIRED",409)
+                fingerprint=recovery_request_fingerprint(requested,previous["graph_revision"],payload["action"],
+                    previous.get("import_attempt_id"),previous.get("assignment_id"),payload["parameters"],previous.get("join_target"))
+                if fingerprint!=previous["request_fingerprint"]:
+                    fail("RECOVERY_CONFLICT",409)
+                if previous["status"]=="completed" and isinstance(previous.get("response"),dict):
+                    # Rebuild only the non-secret public receipt.
+                    return {"recovery_id":previous["recovery_id"],"action":previous["action"],"status":"RECOVERY_COMPLETED",
+                            "produced_record_ids":previous.get("produced_record_ids",[]),"deduplicated":True}
+                current=next((r for r in domain.get("legacy_recoveries",[]) if r.get("recovery_id")==previous["recovery_id"]),None)
+                if current and current["status"]=="completed":
+                    return {"recovery_id":current["recovery_id"],"action":current["action"],"status":"RECOVERY_COMPLETED",
+                            "produced_record_ids":current["produced_record_ids"],"deduplicated":True}
+                if previous["status"]=="failed":
+                    error=previous.get("normalized_error") or {}
+                    fail(error.get("code","RECOVERY_CONFLICT"),error.get("http_status",409))
+                fail("V3_COORDINATOR_RECOVERY_REQUIRED",409)
             if kind=="assignment":
                 ManagedContinuityRuntime._validate_schema(payload,"managed-assignment-result-v1.schema.json",cid)
                 if payload["from_commit"]!=a["initial_head_commit"]:

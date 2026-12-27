@@ -267,6 +267,12 @@ def _project_state(state, policy, artifacts):
                           if p["assignment_id"] == a["assignment_id"] and p["process_id"] in policy]
             _require(len(candidates) <= 1, "active assignment has multiple approved stopped attempts")
             if candidates:
+                from .managed_continuity import _recovery_settles_context, _is_rework_limit_context
+                unresolved=[ctx for ctx in state.get("coordinator_contexts",[]) if
+                    ctx.get("failed_assignment_id")==a["assignment_id"] and not _is_rework_limit_context(ctx) and
+                    not any(r.get("context_id")==ctx["context_id"] and _recovery_settles_context(state,r)
+                            for r in state.get("recovery_records",[]))]
+                _require(not unresolved,"assignment with unresolved Coordinator recovery must not relaunch")
                 _require(a["status"] != "reviews_pending", "review-pending legacy assignment must not relaunch")
                 p = candidates[0]
                 _require(p["workspace_id"] == w["workspace_id"], "legacy process workspace mismatch")
@@ -341,6 +347,12 @@ def _legacy_result_artifacts(state, projected, artifacts):
     tokens = {t["result_key"] for t in (state.get("workflow") or {}).get("transition_tokens", [])
               if t["status"] == "available"}
     needed = reviews | tokens
+    # Pending Coordinator decisions may require the result of a previously
+    # settled review, even when neither active review nor available token
+    # references it anymore. Retain its exact verified commit.
+    pending_ids={r.get("assignment_id") for r in state.get("recovery_records",[])
+                 if r.get("status")=="pending" and r.get("action") in ("CONTINUE_NODE","ROUTE_REWORK","BLOCK_EXTERNAL")}
+    needed.update(r["result_key"] for r in state.get("result_receipts",[]) if r["assignment_id"] in pending_ids)
     result = []
     assignments = _records(projected["assignments"], "assignment_id")
     workspaces = _records(projected["workspaces"], "workspace_id")
@@ -698,6 +710,9 @@ class RuntimeStore:
             # A locally allocated port is a fresh capability, not an old
             # lease. Require a different numeric port as well for cutover.
             historic = json.loads(row[1])
+            from .managed_v3_workflow import load as load_workflow, unresolved_for_assignment
+            _,_,domain=load_workflow(c,project,sprint)
+            _require(not unresolved_for_assignment(historic,domain,assignment),"legacy recovery must settle before native launch")
             _require(policy["port"] not in {p["port"] for p in historic["port_leases"]},
                      "native port must differ from legacy host ports")
             workspace = _records(state["workspaces"], "workspace_id")[a["workspace_id"]]

@@ -78,3 +78,139 @@ class LegacyRecoveryTests(legacy.ManagedImportFixture):
             from nginx_qa.managed_v3_publication import bundle_repo
             with bundle_repo(artifacts/(domain["integrations"][0]["artifact"]+".bundle")) as (repo,_):
                 self.assertEqual(self.git("rev-list","--parents","-n","1",head,cwd=repo).split()[1:],parent_ids)
+
+    def pending_coordinator(self, action):
+        import copy
+        graph=copy.deepcopy(self.manifest)
+        graph["nodes"][0]["transitions"]["DONE"]="external"
+        graph["nodes"].append({"id":"external","type":"terminal","status":"BLOCKED_EXTERNAL","message":"External dependency"})
+        self.push_manifest(graph,"external dependency graph")
+        importer=self.importer()
+        sprint=importer.start(self.project_id,self.request).response["sprint_id"]
+        runtime=ManagedContinuityRuntime(importer)
+        runtime.drain_outbox(self.project_id,sprint)
+        state=importer.store.runtime_state(self.project_id,sprint)
+        a=state["assignments"][0]
+        w=state["workspaces"][0]
+        # Use exact pinned existing HEAD (no artificial repository state).
+        runtime.submit_if_managed(self.project_id,a["agent_phone"],json.dumps(
+            {"assignment_id":a["assignment_id"],"status":"DONE","result":"external dependency",
+             "from_commit":a["initial_head_commit"],"git_commit":a["initial_head_commit"],
+             "git_branch":w["assigned_branch"]}).encode())
+        for r in importer.store.runtime_state(self.project_id,sprint)["review_assignments"]:
+            runtime.submit_if_managed(self.project_id,r["reviewer_phone"],json.dumps(
+                {"assignment_id":r["assignment_id"],"status":"APPROVE"}).encode())
+        state=importer.store.runtime_state(self.project_id,sprint)
+        context=state["coordinator_contexts"][0]
+        class SimulatedCrash(RuntimeError):
+            pass
+        def fault(point,_):
+            if point=="after_recovery_pending":
+                raise SimulatedCrash()
+        runtime=ManagedContinuityRuntime(importer,fault_injector=fault)
+        params=({"node_id":a["node_id"],"source_commit":a["source_commit"]} if action=="CONTINUE_NODE" else
+                {"reason_code":context["reason_code"],"operator_action":"Wait for external dependency"})
+        payload={"assignment_id":context["context_id"],"idempotency_key":"recovery-fixture",
+                 "action":action,"parameters":params}
+        with self.assertRaises(SimulatedCrash):
+            runtime.submit_if_managed(self.project_id,"2860",json.dumps(payload).encode())
+        staged=importer.store.runtime_state(self.project_id,sprint)
+        self.assertEqual(staged["recovery_records"][0]["status"],"pending")
+        package=self.base/"package"
+        export_legacy(importer.store.database_path,package,{},**APPROVAL)
+        root,artifacts=self.base/"v3",self.base/"v3-artifacts"
+        store=RuntimeStore(root,artifacts)
+        store.import_package(package)
+        self.assertTrue(reconcile_one(store,self.project_id,sprint,{}))
+        import hashlib
+        from fastapi.testclient import TestClient
+        from nginx_qa.managed_v3_agent import AgentProtocol, ROLE_TOKEN_HEADER
+        from nginx_qa.managed_v3_agent_http import create_app
+        token="synthetic-coordinator-test-token"
+        auth={"2860":hashlib.sha256(token.encode()).hexdigest()}
+        with TestClient(create_app(AgentProtocol(store,auth,self.base/"results"))) as api:
+            url=f"/api/v1/projects/{self.project_id}/agents/2860/whoami"
+            answer=api.post(url,json=payload,headers={ROLE_TOKEN_HEADER:token})
+            self.assertEqual(answer.status_code,200,answer.text)
+            self.assertTrue(answer.json()["deduplicated"])
+            changed={**payload,"parameters":{}}
+            self.assertEqual(api.post(url,json=changed,headers={ROLE_TOKEN_HEADER:token}).status_code,409)
+        return store,sprint,root,artifacts
+
+    def test_pending_continue_node_recovers_once(self):
+        store,sprint,root,artifacts=self.pending_coordinator("CONTINUE_NODE")
+        after=store.state(self.project_id,sprint)["state"]
+        self.assertEqual(len(after["assignments"]),2)
+        self.assertEqual(after["assignments"][0]["status"],"completed")
+        self.assertEqual(after["assignments"][1]["status"],"active")
+        self.assertEqual(after["branch_leases"][0]["status"],"released")
+        self.assertEqual(after["branch_leases"][1]["status"],"active")
+        self.assertEqual(status(store,self.project_id,sprint)["legacy_recoveries"][0]["status"],"completed")
+        reopened=RuntimeStore(root,artifacts)
+        self.assertFalse(reconcile_one(reopened,self.project_id,sprint,{}))
+        self.assertEqual(reopened.state(self.project_id,sprint)["state"],after)
+
+    def test_pending_block_external_recovers_once(self):
+        store,sprint,root,artifacts=self.pending_coordinator("BLOCK_EXTERNAL")
+        self.assertTrue(reconcile_one(store,self.project_id,sprint,{}))
+        state=store.state(self.project_id,sprint)["state"]
+        self.assertEqual(state["legacy_status"],"blocked")
+        self.assertEqual(state["active_assignment_ids"],[])
+        self.assertEqual(len(state["assignments"]),1)
+        self.assertEqual(state["branch_leases"][0]["status"],"released")
+        self.assertEqual(status(store,self.project_id,sprint)["legacy_recoveries"][0]["status"],"completed")
+        self.assertFalse(reconcile_one(RuntimeStore(root,artifacts),self.project_id,sprint,{}))
+
+    def test_pending_rework_recovers_after_actual_workspace_failure(self):
+        from nginx_qa.managed_continuity import _stable_id
+        importer=self.importer()
+        sprint=importer.start(self.project_id,self.request).response["sprint_id"]
+        runtime=ManagedContinuityRuntime(importer)
+        runtime.drain_outbox(self.project_id,sprint)
+        state=importer.store.runtime_state(self.project_id,sprint)
+        a=state["assignments"][0]
+        w=state["workspaces"][0]
+        runtime.submit_if_managed(self.project_id,a["agent_phone"],json.dumps(
+            {"assignment_id":a["assignment_id"],"status":"DONE","result":"finished",
+             "from_commit":a["initial_head_commit"],"git_commit":a["initial_head_commit"],
+             "git_branch":w["assigned_branch"]}).encode())
+        state=importer.store.runtime_state(self.project_id,sprint)
+        receipt=state["result_receipts"][0]
+        replacement=_stable_id("assignment",sprint,a["occurrence_id"],a["node_id"],a["graph_revision"],
+                               "rework_result",1,receipt["result_key"],compact=True)
+        # A real filesystem obstruction prevents the legacy workspace
+        # from being prepared. No Git, SQLite or isolation method is mocked.
+        obstruction=Path(w["expected_root"]).parent/replacement
+        obstruction.mkdir()
+        junk=obstruction/"not-a-git-repository"
+        junk.write_text("obstruction")
+        r=state["review_assignments"][0]
+        feedback="Fix the result"
+        runtime.submit_if_managed(self.project_id,r["reviewer_phone"],json.dumps(
+            {"assignment_id":r["assignment_id"],"status":"REJECT","feedback":feedback}).encode())
+        state=importer.store.runtime_state(self.project_id,sprint)
+        context=next(c for c in state["coordinator_contexts"] if c["reason_code"]=="REWORK_ROUTING_FAILED")
+        junk.unlink()
+        obstruction.rmdir()
+        class SimulatedCrash(RuntimeError):
+            pass
+        def fault(point,_):
+            if point=="after_recovery_pending":
+                raise SimulatedCrash()
+        runtime=ManagedContinuityRuntime(importer,fault_injector=fault)
+        with self.assertRaises(SimulatedCrash):
+            runtime.submit_if_managed(self.project_id,"2860",json.dumps(
+                {"assignment_id":context["context_id"],"idempotency_key":"rework-fixture","action":"ROUTE_REWORK",
+                 "parameters":{"rejected_result_key":receipt["result_key"],"feedback":feedback}}).encode())
+        package=self.base/"package"
+        export_legacy(importer.store.database_path,package,{},**APPROVAL)
+        root,artifacts=self.base/"v3",self.base/"v3-artifacts"
+        store=RuntimeStore(root,artifacts)
+        store.import_package(package)
+        self.assertTrue(reconcile_one(store,self.project_id,sprint,{}))
+        after=store.state(self.project_id,sprint)["state"]
+        self.assertEqual(after["active_assignment_ids"],[replacement])
+        self.assertEqual(after["branch_leases"][0]["status"],"released")
+        self.assertEqual(after["branch_leases"][1]["status"],"active")
+        self.assertEqual(status(store,self.project_id,sprint)["legacy_recoveries"][0]["status"],"completed")
+        self.assertFalse(reconcile_one(RuntimeStore(root,artifacts),self.project_id,sprint,{}))

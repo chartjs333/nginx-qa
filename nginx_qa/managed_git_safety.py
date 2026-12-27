@@ -106,11 +106,11 @@ def _entropy(value):
 
 def detect(raw, meta, policy):
     """Yield rule IDs only, not matched bytes or hashes of secrets."""
-    if meta not in ("blob", "commit", "tag"):
-        return
     for name, pattern in policy.patterns.items():
         if any(not policy.permits(name, m.group()) for m in pattern.finditer(raw)):
             yield name
+    if meta not in ("blob", "commit", "tag"):
+        return
     for match in _ASSIGNMENT.finditer(raw):
         value = next(x for x in match.groups() if x is not None)
         if (len(value) >= 8 and not _PLACEHOLDER.fullmatch(value)
