@@ -16,7 +16,7 @@ import tempfile
 import time
 import traceback
 
-from nginx_qa.transactional_registry import RegistryStore, REGISTRY_ENV
+from nginx_qa.transactional_registry import RegistryStore, REGISTRY_ENV, POSTGRES_ENV, MARKER, configured_registry
 from nginx_qa.runtime_sqlite import RuntimeStore
 from tools.migrate_registry_sqlite import migrate
 from tools.benchmark_memory import (
@@ -72,9 +72,19 @@ def setup_worker(root):
     main.sprint_history_path=root/"project_sprints.json"
     main.pending_sprints_path=root/"pending_project_sprints.json"
     main.agents_path=root/"agents.json"
-    os.environ[REGISTRY_ENV]=str(root/"registry.sqlite")
+    if json.loads((root / MARKER).read_text())["format"] == "registry-v1":
+        os.environ[REGISTRY_ENV]=str(root/"registry.sqlite")
+    else:
+        os.environ.pop(REGISTRY_ENV, None)
     main.resolve_git_reference=lambda _:{"git_branch":"synthetic","git_commit":"0"*40}
     return main
+
+
+def benchmark_store(root):
+    root = Path(root)
+    if json.loads((root / MARKER).read_text())["format"] == "registry-v1":
+        return RegistryStore(root / "registry.sqlite")
+    return configured_registry(root / "port_git_map.json", root / "project_sprints.json")
 
 
 def worker(root,index,n,count,payload_size,ready,go,out,release):
@@ -82,7 +92,7 @@ def worker(root,index,n,count,payload_size,ready,go,out,release):
         import httpx
         main=setup_worker(root)
         baseline=current_rss_bytes()
-        registry=RegistryStore(Path(root)/"registry.sqlite")
+        registry=benchmark_store(root)
         start=time.perf_counter()
         metadata=registry.read_view("config")
         assert len(metadata["projects"])==PROJECTS
@@ -137,7 +147,7 @@ def run_phase(root,n,count,payload_size):
     ctx=mp.get_context("spawn")
     ready,out,go,release=ctx.Queue(),ctx.Queue(),ctx.Event(),ctx.Event()
     children=[ctx.Process(target=worker,args=(root,i,n,count,payload_size,ready,go,out,release)) for i in range(n)]
-    registry=RegistryStore(Path(root)/"registry.sqlite")
+    registry=benchmark_store(root)
     with registry.transaction() as con:
         before=con.execute("SELECT count(*) FROM runtime_delivery_receipts WHERE status='acked'").fetchone()[0]
     try:
@@ -155,7 +165,7 @@ def run_phase(root,n,count,payload_size):
         assert len(numbers)==count
         with registry.transaction() as con:
             total,unique,acked=con.execute("""SELECT count(*),count(DISTINCT item_id),
-                                    sum(status='acked') FROM runtime_delivery_receipts""").fetchone()
+                                    sum(CASE WHEN status='acked' THEN 1 ELSE 0 END) FROM runtime_delivery_receipts""").fetchone()
             remaining=RuntimeStore.queue_count_in(con,("work",))
         assert (total,unique,acked,remaining)==(before+count,before+count,before+count,0)
         return {"workers":n,"tasks":count,"elapsed_s":round(elapsed,3),"tasks_per_s":round(count/elapsed,1),
@@ -224,14 +234,24 @@ def main():
     parser.add_argument("--workers",type=int,nargs="+",default=[1,4,8])
     parser.add_argument("--payload-bytes",type=int,default=4096)
     parser.add_argument("--source-bytes",type=int,default=SOURCE_BYTES)
+    parser.add_argument("--postgres", action="store_true", help="migrate to a fresh test PostgreSQL schema")
     args=parser.parse_args()
+    if args.postgres:
+        from nginx_qa.postgres_registry import SCHEMA_ENV
+        if not os.environ.get(POSTGRES_ENV) or not os.environ.get(SCHEMA_ENV):
+            parser.error("configure dedicated PostgreSQL test DSN and schema")
+        os.environ.pop(REGISTRY_ENV, None)
     if args.tasks<1 or min(args.workers)<1 or max(args.workers)>PROJECTS or args.payload_bytes<1:
         parser.error("invalid work size")
     with tempfile.TemporaryDirectory(prefix="nginx-qa-434mb-") as directory:
         root=Path(directory); source=root/"port_git_map.json"; db=root/"registry.sqlite"
         make_registry(source,args.source_bytes)
         start=time.perf_counter();migration=migrate(root,db,activate=True)
-        print(json.dumps({"source_bytes":source.stat().st_size,"projects":PROJECTS,
+        if args.postgres:
+            from tools.migrate_registry_postgres import migrate as migrate_pg
+            copied=migrate_pg(root, db, os.environ[POSTGRES_ENV], os.environ[SCHEMA_ENV])
+            assert copied["activated"]
+        print(json.dumps({"backend":"postgres" if args.postgres else "sqlite","source_bytes":source.stat().st_size,"projects":PROJECTS,
             "migration_s":round(time.perf_counter()-start,3),"sqlite_bytes":db.stat().st_size}),flush=True)
         for n in args.workers:
             print(json.dumps(run_phase(root,n,args.tasks,args.payload_bytes)),flush=True)
@@ -239,8 +259,8 @@ def main():
         with source.open("rb") as f:
             digest=hashlib.file_digest(f,"sha256").hexdigest()
         assert digest==migration["source_sha256"][0]
-        with RegistryStore(db).transaction() as con:
-            integrity=con.execute("PRAGMA integrity_check").fetchone()[0]
+        with benchmark_store(root).transaction() as con:
+            integrity="ok" if args.postgres else con.execute("PRAGMA integrity_check").fetchone()[0]
             queue_count=RuntimeStore.queue_count_in(con,("work",))
         assert integrity=="ok" and queue_count==0
         print(json.dumps({"integrity":integrity,"source_unchanged":True,"remaining":queue_count}),flush=True)

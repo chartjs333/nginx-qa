@@ -23,6 +23,7 @@ from .execution_observability import (append_execution_checkpoint, checkpoint_pa
                                       _checkpoint_digest, _hash, _revision)
 
 REGISTRY_ENV = "NGINX_QA_REGISTRY_SQLITE"
+POSTGRES_ENV = "NGINX_QA_REGISTRY_POSTGRES_DSN"
 MARKER = ".nginx-qa-registry-authority.json"
 KINDS = ("config", "history", "pending")
 ACTIVE_LEDGER_PATH = '["agent_assignment","execution_audit","checkpoints"]'
@@ -169,6 +170,10 @@ class RegistryStore:
     def __init__(self, path):
         self.path = Path(path).resolve()
 
+    @property
+    def transaction_identity(self):
+        return self.path
+
     def connect(self, *, create=False):
         if not create and not self.path.is_file():
             raise RuntimeError("authoritative registry database missing")
@@ -186,17 +191,17 @@ class RegistryStore:
         if getattr(_registry_atomic, "connection", None) is not None:
             raise RuntimeError("nested registry atomic transaction")
         with self.transaction(write=True) as con:
-            _registry_atomic.connection = (self.path, con)
+            _registry_atomic.connection = (self.transaction_identity, con)
             try:
                 yield con
             finally:
                 _registry_atomic.connection = None
 
     @contextmanager
-    def transaction(self, *, write=False, create=False):
+    def transaction(self, *, write=False, create=False, independent_delivery=False):
         active = getattr(_registry_atomic, "connection", None)
         if active is not None:
-            if active[0] != self.path:
+            if active[0] != self.transaction_identity:
                 raise RuntimeError("cannot join a different registry authority")
             con = active[1]
             if write:
@@ -278,7 +283,7 @@ class RegistryStore:
         encoded = _json(_project_summary(kind, body))
         con.execute("""INSERT INTO registry_project_metadata VALUES(?,?,?,?)
             ON CONFLICT(kind,project_key) DO UPDATE SET body_json=excluded.body_json,
-            body_sha256=excluded.body_sha256 WHERE body_sha256<>excluded.body_sha256""",
+            body_sha256=excluded.body_sha256 WHERE registry_project_metadata.body_sha256<>excluded.body_sha256""",
             (kind,key,encoded,_digest_text(encoded)))
 
     @staticmethod
@@ -289,7 +294,7 @@ class RegistryStore:
     @classmethod
     def _bump(cls, con, kind):
         version = cls._version(con, kind)+1
-        con.execute("INSERT OR REPLACE INTO authority VALUES(?,?)", ("revision:"+kind,str(version)))
+        con.execute("INSERT INTO authority VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", ("revision:"+kind,str(version)))
         return version
 
     def initialize(self, config, history, *, sources, pending=None):
@@ -377,14 +382,14 @@ class RegistryStore:
                 seen_ids.add(checkpoint_id)
                 con.execute("""INSERT INTO registry_checkpoint_refs VALUES(?,?,?,?,?,?)
                     ON CONFLICT(kind,project_key,slot,path,sequence) DO UPDATE SET object_digest=excluded.object_digest
-                    WHERE object_digest<>excluded.object_digest""",
+                    WHERE registry_checkpoint_refs.object_digest<>excluded.object_digest""",
                     (kind,key,slot,path,sequence,digest))
             con.execute("""DELETE FROM registry_checkpoint_refs
                 WHERE kind=? AND project_key=? AND slot=? AND path=? AND sequence>?""",
                 (kind,key,slot,path,len(records)))
             con.execute("""INSERT INTO registry_ledgers VALUES(?,?,?,?,?,?)
                 ON CONFLICT(kind,project_key,slot,path) DO UPDATE SET count=excluded.count,refs_sha256=excluded.refs_sha256
-                WHERE count<>excluded.count OR refs_sha256<>excluded.refs_sha256""",
+                WHERE registry_ledgers.count<>excluded.count OR registry_ledgers.refs_sha256<>excluded.refs_sha256""",
                 (kind,key,slot,path,len(records),manifest.hexdigest()))
             paths.discard(path)
         # Obsolete *references* can leave the active tree (e.g. new sprint),
@@ -406,7 +411,7 @@ class RegistryStore:
             root["projects"] = {}
         root_json = _json(root)
         con.execute("""INSERT INTO registry_documents VALUES(?,?)
-            ON CONFLICT(kind) DO UPDATE SET root_json=excluded.root_json WHERE root_json<>excluded.root_json""",
+            ON CONFLICT(kind) DO UPDATE SET root_json=excluded.root_json WHERE registry_documents.root_json<>excluded.root_json""",
             (kind,root_json))
         old = {(r[0],r[1]) for r in con.execute("SELECT project_key,slot FROM registry_parts WHERE kind=?", (kind,))}
         for position, (key, value) in enumerate(projects.items()):
@@ -562,7 +567,7 @@ class RegistryStore:
             return RegistryView(self, kind, root, self._version(con, kind))
 
     def _write_view(self, con, kind, document, *, recorded_at=None, request_list=None):
-        if document.kind != kind or document.store.path != self.path:
+        if document.kind != kind or document.store.transaction_identity != self.transaction_identity:
             raise RuntimeError("registry scoped document belongs to another authority")
         if self._version(con, kind) != document.version:
             raise RuntimeError("registry scoped write is stale")
@@ -749,6 +754,12 @@ def configured_registry(config_path, history_path, pending_path=None):
     """Fail closed if a migrated root starts without its exact authority."""
     marker = Path(config_path).parent / MARKER
     setting = os.environ.get(REGISTRY_ENV, "").strip()
+    postgres = os.environ.get(POSTGRES_ENV, "").strip()
+    if postgres or (marker.is_file() and json.loads(marker.read_text(encoding="utf-8")).get("format") == "registry-postgres-v1"):
+        from .postgres_registry import configured_postgres
+        if setting:
+            raise RuntimeError("configure exactly one registry authority")
+        return configured_postgres(marker, postgres, config_path, history_path, pending_path)
     if not marker.exists() and not setting:
         return None
     if not setting or not Path(setting).is_absolute() or not marker.is_file():

@@ -11,6 +11,8 @@ import hashlib
 import json
 import secrets
 from pathlib import Path
+import os
+import time
 
 from .transactional_registry import _identity, _json
 
@@ -100,7 +102,7 @@ class RuntimeStore:
                 body, digest = _encoded(item)
                 con.execute("""INSERT INTO runtime_queue_items VALUES(?,?,?,?)
                     ON CONFLICT(queue,position) DO UPDATE SET body_json=excluded.body_json,
-                    body_sha256=excluded.body_sha256 WHERE body_sha256<>excluded.body_sha256""",
+                    body_sha256=excluded.body_sha256 WHERE runtime_queue_items.body_sha256<>excluded.body_sha256""",
                     (name, position, body, digest))
                 meta = item.get("metadata") if isinstance(item, dict) else None
                 if isinstance(meta, dict) and meta.get("scheduled_release") is True:
@@ -130,7 +132,7 @@ class RuntimeStore:
             body, digest = _encoded(task)
             con.execute("""INSERT INTO runtime_scheduled_tasks VALUES(?,?,?)
                 ON CONFLICT(task_id) DO UPDATE SET body_json=excluded.body_json,
-                body_sha256=excluded.body_sha256 WHERE body_sha256<>excluded.body_sha256""", (key, body, digest))
+                body_sha256=excluded.body_sha256 WHERE runtime_scheduled_tasks.body_sha256<>excluded.body_sha256""", (key, body, digest))
             existing.discard(key)
         con.executemany("DELETE FROM runtime_scheduled_tasks WHERE task_id=?", ((key,) for key in existing))
 
@@ -342,10 +344,12 @@ class RuntimeStore:
         if action != "ack":
             self._lease_seconds(seconds,allow_zero=action=="nack")
         digest = self._receipt_hash(receipt)
-        with self.registry.transaction(write=True) as con:
+        with self.registry.transaction(write=True, independent_delivery=True) as con:
             now = self.now_us()
             row = con.execute("""SELECT queue,position,item_id,attempt,status,expires_us
-                FROM runtime_delivery_receipts WHERE receipt_hash=?""",(digest,)).fetchone()
+                FROM runtime_delivery_receipts WHERE receipt_hash=?""" +
+                (" FOR UPDATE" if getattr(con, "postgres", False) else ""), (digest,)).fetchone()
+            now = self.now_us()
             if not row or (item_id is not None and row[2] != item_id):
                 raise DeliveryConflict("invalid or stale delivery receipt")
             queue,pos,stored_id,attempt,status,expires = row
@@ -428,7 +432,7 @@ class RuntimeStore:
     def queue_count_in(cls,con,queues,filters=None):
         where,params = cls._queue_where(queues,filters)
         if not filters:
-            return con.execute("SELECT COALESCE(SUM(item_count),0) FROM runtime_queue_counters WHERE "+where,params).fetchone()[0]
+            return con.execute("SELECT CAST(COALESCE(SUM(item_count),0) AS BIGINT) FROM runtime_queue_counters WHERE "+where,params).fetchone()[0]
         return con.execute("SELECT count(*) FROM runtime_queue_items WHERE "+where,params).fetchone()[0]
 
     def queue_count(self,queues,filters=None):
@@ -488,6 +492,27 @@ class RuntimeStore:
             return self.queue_count_in(con,(queue,))
 
     def take_event(self,queues,filters,event_factory,*,protect=None,order="fifo",extra="",extra_params=(),lease_seconds=None,route="queue"):
+        options = dict(protect=protect, order=order, extra=extra, extra_params=extra_params,
+                       lease_seconds=lease_seconds, route=route)
+        result = self._take_event_once(queues, filters, event_factory, **options)
+        # Only opted-in PostgreSQL deployments use Redis as a wakeup transport.
+        # The task is always claimed via the ordinary SQL transaction.
+        if result is not None or not hasattr(self.registry, "authority_id"):
+            return result
+        from .redis_wakeup import URL_ENV, wait_hint_sync
+        url = os.environ.get(URL_ENV, "")
+        wait = min(5.0, max(0.0, float(os.environ.get("NGINX_QA_REDIS_WAIT_SECONDS", "0"))))
+        if not url or not wait or len(queues) != 1:
+            return None
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline:
+            wait_hint_sync(self.registry, queues[0], url, deadline - time.monotonic())
+            result = self._take_event_once(queues, filters, event_factory, **options)
+            if result is not None:
+                return result
+        return None
+
+    def _take_event_once(self,queues,filters,event_factory,*,protect=None,order="fifo",extra="",extra_params=(),lease_seconds=None,route="queue"):
         with self.registry.transaction(write=True) as con:
             if protect is not None:
                 guarded=self.queue_page_in(con,queues,{**filters,"scope_controlled":1},limit=1,extra=extra,extra_params=extra_params)
@@ -616,14 +641,21 @@ class RuntimeStore:
         if not isinstance(record_id, str):
             record_id = None
         timestamp_us, context, scope, request, release, cycle, phone, removable = indexes
-        inserted = con.execute("""INSERT INTO runtime_history(sequence,record_id,timestamp_us,context_key,
+        values = (sequence, record_id, timestamp_us, context, scope, request, release, cycle, phone, int(removable),
+                  len(body.encode("utf-8")) + 1, body, digest)
+        sql = """INSERT INTO runtime_history(sequence,record_id,timestamp_us,context_key,
             request_scope,request_id,released_task_id,cycle_id,project_phone,removable,byte_size,body_json,body_sha256)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (sequence, record_id, timestamp_us, context, scope, request, release, cycle, phone, int(removable),
-             len(body.encode("utf-8")) + 1, body, digest))
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)"""
+        if getattr(con, "postgres", False):
+            if sequence is None:
+                sql = sql.replace("(sequence,", "(").replace("VALUES(?,", "VALUES(")
+                values = values[1:]
+            inserted = con.execute(sql + " RETURNING sequence", values).fetchone()[0]
+        else:
+            inserted = con.execute(sql, values).lastrowid
         if release:
             con.execute("INSERT OR IGNORE INTO runtime_release_receipts VALUES(?)", (release,))
-        return inserted.lastrowid
+        return inserted
 
     def append_history(self, record, indexes):
         with self.registry.transaction(write=True) as con:
@@ -669,7 +701,7 @@ class RuntimeStore:
             params.append(limit)
         with self.registry.transaction() as con:
             size = 0
-            for row in con.execute(sql, params):
+            for row in getattr(con, "stream", con.execute)(sql, params):
                 seq, byte_size = row[:2]
                 size += byte_size
                 if max_bytes is not None:
