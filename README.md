@@ -24,6 +24,20 @@ by Git.
 
 ## Run
 
+### Docker Compose (Windows, macOS, Linux)
+
+Start a new local instance with Docker Engine / Docker Desktop in Linux-container mode:
+
+```sh
+docker compose up -d --build --wait
+```
+
+Open http://localhost:8025. No separate Python, SQLite, PostgreSQL or Redis
+installation is needed. See [Docker quickstart](docs/DOCKER.md) for data
+persistence, configuration, and deployment limitations.
+
+### Native Windows launcher
+
 On Windows:
 
 ```bat

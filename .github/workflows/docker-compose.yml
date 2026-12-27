@@ -1,0 +1,73 @@
+name: Docker Compose qualification
+
+on:
+  push:
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - compose.yaml
+      - docker_app.py
+      - docker_bootstrap.py
+      - main.py
+      - requirements.txt
+      - "nginx_qa/**"
+      - "schemas/**"
+      - "prompts/**"
+      - group_templates.json
+      - tools/migrate_registry_sqlite.py
+      - tools/smoke_docker_compose.py
+      - tests/test_docker_bootstrap.py
+      - .github/workflows/docker-compose.yml
+  pull_request:
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - compose.yaml
+      - docker_app.py
+      - docker_bootstrap.py
+      - main.py
+      - requirements.txt
+      - "nginx_qa/**"
+      - "schemas/**"
+      - "prompts/**"
+      - group_templates.json
+      - tools/migrate_registry_sqlite.py
+      - tools/smoke_docker_compose.py
+      - tests/test_docker_bootstrap.py
+      - .github/workflows/docker-compose.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      COMPOSE_PROJECT_NAME: nginxqa-smoke
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate and build configuration
+        run: |
+          docker compose config --quiet
+          docker compose build
+      - name: Initialize and start a new installation
+        run: |
+          docker compose up -d --wait --wait-timeout 120
+          docker compose exec -T nginx-qa python -c 'import os; assert os.getuid() == 10001'
+          docker compose exec -T nginx-qa python -c 'import zlib; assert zlib.ZLIB_VERSION == zlib.ZLIB_RUNTIME_VERSION == "1.2.13"'
+          python3 tools/smoke_docker_compose.py claim --state "$RUNNER_TEMP/delivery.json"
+      - name: Recreate with two workers and verify persistence
+        run: |
+          NGINX_QA_WORKERS=2 docker compose up -d --force-recreate --wait --wait-timeout 120
+          python3 tools/smoke_docker_compose.py verify --state "$RUNNER_TEMP/delivery.json"
+      - name: Bootstrap unit tests in the built image
+        run: |
+          docker compose run --rm --no-deps -v "$PWD/tests/test_docker_bootstrap.py:/app/tests/test_docker_bootstrap.py:ro" nginx-qa python -m unittest discover -s tests -p test_docker_bootstrap.py -v
+      - name: Show logs on failure
+        if: failure()
+        run: docker compose logs --no-color
+      - name: Remove disposable test installation
+        if: always()
+        run: docker compose down -v --remove-orphans

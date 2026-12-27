@@ -1,0 +1,22 @@
+# Allowlist: do not transfer live registries, logs, Git history or credentials.
+**
+!Dockerfile
+!requirements.txt
+!main.py
+!docker_app.py
+!docker_bootstrap.py
+!group_templates.json
+!nginx_qa/
+!nginx_qa/**
+!schemas/
+!schemas/**
+!prompts/
+!prompts/**
+!tools/
+!tools/migrate_registry_sqlite.py
+**/__pycache__/
+**/*.pyc
+**/.env*
+**/.git/
+**/*.sqlite*
+**/*.jsonl

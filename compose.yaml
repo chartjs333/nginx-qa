@@ -1,0 +1,33 @@
+services:
+  nginx-qa:
+    build:
+      context: .
+    init: true
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${NGINX_QA_PORT:-8025}:8025"
+    environment:
+      NGINX_QA_WORKERS: "${NGINX_QA_WORKERS:-1}"
+      NGINX_QA_REQUIRE_QUEUE_ACK: "1"
+      NGINX_QA_DISABLE_TELEGRAM: "1"
+      NGINX_QA_DISABLE_TUNNEL: "1"
+      CLOUDFLARED_QUICK_TUNNEL: "0"
+    volumes:
+      - nginx-qa-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8025/queues?limit=1', timeout=5).close()"]
+      interval: 15s
+      timeout: 10s
+      start_period: 40s
+      retries: 5
+    stop_grace_period: 45s
+
+volumes:
+  nginx-qa-data:
