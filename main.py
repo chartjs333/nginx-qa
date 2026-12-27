@@ -37,6 +37,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.security import HTTPBearer
 
 from nginx_qa.process_coordinator import ProcessLeaderLock
+from nginx_qa.managed_forwarding import ManagedForwarder
 from nginx_qa.git_provider import RepositorySpec, canonical_remote_from_address
 from nginx_qa.inbound_proposals import (
     ACTION_SCHEMA as INBOUND_PROPOSAL_ACTION_SCHEMA,
@@ -264,6 +265,7 @@ managed_process_supervisor: ManagedProcessSupervisor | None = None
 managed_process_supervisor_lock = threading.RLock()
 managed_background_lock: ProcessLeaderLock | None = None
 managed_background_ready = False
+managed_request_forwarder: ManagedForwarder | None = None
 managed_continuity_runtime: ManagedContinuityRuntime | None = None
 managed_continuity_stop_event: threading.Event | None = None
 managed_continuity_thread: threading.Thread | None = None
@@ -1434,6 +1436,13 @@ def managed_background_available():
     )
 
 
+async def forward_managed_request(request: Request, *, body: bytes | None = None):
+    if managed_request_forwarder is None:
+        return JSONResponse(status_code=503,content={"error":"MANAGED_OWNER_UNAVAILABLE"},
+                            headers={"Retry-After":"1"})
+    return await managed_request_forwarder.forward(request, body=body)
+
+
 async def start_managed_background(managed_runtime_config, managed_bootstrap):
     global managed_continuity_runtime, managed_process_supervisor
     global managed_continuity_stop_event, managed_continuity_thread, managed_background_ready
@@ -1469,6 +1478,8 @@ async def start_managed_background(managed_runtime_config, managed_bootstrap):
     # start_background() wakes the monitor immediately, while each
     # assignment remains independently fail-closed in durable state.
     managed_process_supervisor.start_background()
+    if managed_request_forwarder is not None:
+        await managed_request_forwarder.start()
     managed_background_ready = True
 
 
@@ -1499,7 +1510,7 @@ async def managed_background_contender(lock, config, bootstrap, stop):
 async def app_lifespan(_: FastAPI):
     global managed_continuity_runtime, managed_process_supervisor
     global managed_continuity_stop_event, managed_continuity_thread
-    global managed_background_lock, managed_background_ready
+    global managed_background_lock, managed_background_ready, managed_request_forwarder
     managed_contender_task=None
     managed_contender_stop=asyncio.Event()
     configured_archive_runtime = configure_prompt_archive_runtime()
@@ -1533,6 +1544,8 @@ async def app_lifespan(_: FastAPI):
             managed_bootstrap._assert_mutation_roots_safe()
             lock_path=managed_bootstrap.store.database_path.with_suffix(".background.lock")
             managed_background_lock=ProcessLeaderLock(lock_path)
+            managed_request_forwarder=ManagedForwarder(lock_path.with_suffix(".forward.json"),app,
+                lambda: managed_background_lock is not None and managed_background_lock.owned and managed_background_ready)
             managed_background_ready=False
             if managed_background_lock.try_acquire():
                 await start_managed_background(managed_runtime_config, managed_bootstrap)
@@ -1546,6 +1559,11 @@ async def app_lifespan(_: FastAPI):
         managed_contender_stop.set()
         if managed_contender_task is not None:
             await managed_contender_task
+        # Drain accepted forwarded requests before closing the supervisor and
+        # before releasing the kernel lock. Do not replay in-flight mutations.
+        if managed_request_forwarder is not None:
+            await managed_request_forwarder.close()
+            managed_request_forwarder=None
         managed_background_ready=False
         if notifications is not None:
             await notifications.stop()
@@ -9379,7 +9397,10 @@ def parallel_scope_raw_channel_guard(project_id: str, phone: str, allow_queue_ha
                 return
             raise
         state = project.get(PROJECT_AGENT_ASSIGNMENT_KEY) or {}
-        if state.get("strategy") == "queue_graph" and state.get("scope_control") and not allow_queue_handoff:
+        if not allow_queue_handoff and (
+            (state.get("strategy") == "queue_graph" and state.get("scope_control"))
+            or (state.get("mode")=="sequential" and _authoritative_registry() is not None)
+        ):
             raise HTTPException(409, detail={"error": "SCOPE_GOVERNED_WHOAMI_REQUIRED", "message": "Use the scope-aware sequential identity endpoint."})
         if state.get("mode") != "parallel":
             return
@@ -9504,9 +9525,38 @@ def queue_graph_scope_handoff_transaction(project_id: str, metadata: dict[str, A
         return {}
 
 
+def ensure_sequential_transport_ack(project_id: str, sender_phone: str | None = None):
+    store=_runtime_sqlite()
+    if store is None:
+        return
+    with git_config_file_lock():
+        try:
+            _,context,project,_=project_for_group_api(read_git_config_view_file(),project_id,metadata_only=True)
+        except HTTPException as exc:
+            if exc.status_code==404:
+                return
+            raise
+    phone=normalize_project_phone(project.get("project_phone"))
+    rows=store.queue_page(tuple(sorted(GROUP_QUEUE_NAMES)),
+        {"conversation_phone":phone,"context_key":context},limit=1,
+        extra="ack_required=1 AND lease_route='sequential'")
+    if not rows:
+        return
+    if sender_phone is not None:
+        meta=queue_item_metadata(rows[0][2])
+        nested=meta.get("agent") if isinstance(meta.get("agent"),dict) else {}
+        logical=str(meta.get("logical_to_phone") or nested.get("phone") or meta.get("to_phone") or "")
+        if sender_phone!=logical:
+            return
+    raise HTTPException(428,detail={"error":"SEQUENTIAL_IDENTITY_ACK_REQUIRED",
+        "message":"ACK the active identity delivery before submitting its result"},
+        headers={"Cache-Control":"no-store"})
+
+
 async def enqueue_scope_aware_phone_channel(queue_name: str, conversation_phone: str, message: Any, metadata: dict[str, Any], port: int | None, git_context: dict[str, Any] | None, supplied_role_token: str) -> dict[str, Any]:
     async with runtime_submission_barrier():
         await asyncio.to_thread(parallel_scope_raw_channel_guard, conversation_phone, str(metadata.get("from_phone") or ""), True)
+        await asyncio.to_thread(ensure_sequential_transport_ack,conversation_phone,str(metadata.get("from_phone") or ""))
         metadata = deepcopy(metadata)
         metadata["scope_handoff_fingerprint"] = scope_canonical_json_sha256({"queue": queue_name, "message": message, "metadata": metadata})
         existing = await run_group_write_transaction(queue_graph_scope_handoff_transaction, conversation_phone, metadata, supplied_role_token)
@@ -9597,7 +9647,7 @@ async def dequeue_group_agent_task(
                 current=read_group_with_agents_file(group_id)
                 current_group=current["group"]
                 current_assignment=current["project_entry"].get(PROJECT_AGENT_ASSIGNMENT_KEY) or {}
-                if current_assignment.get("mode")=="sequential" and current_assignment.get("scope_control"):
+                if current_assignment.get("mode")=="sequential":
                     raise HTTPException(409,detail={"error":"SCOPE_GOVERNED_WHOAMI_REQUIRED"})
                 ensure_group_accepts_tasks(current_group)
                 if not any(isinstance(binding,dict) and str(binding.get("agent_id") or "").strip()==agent_id
@@ -27326,17 +27376,23 @@ async def enqueue(
 
 def validate_delivery_mode(store, lease_seconds):
     if lease_seconds is None:
-        if os.environ.get("NGINX_QA_REQUIRE_QUEUE_ACK") == "1":
-            raise HTTPException(428,detail="Reliable delivery required: supply lease_seconds")
+        if store is not None or os.environ.get("NGINX_QA_REQUIRE_QUEUE_ACK") == "1":
+            raise HTTPException(428,detail="Reliable delivery required: supply lease_seconds",
+                                headers={"Cache-Control":"no-store"})
         return
     if type(lease_seconds) is not int or not 1 <= lease_seconds <= 3600:
         raise HTTPException(422, detail="lease_seconds must be between 1 and 3600")
     if store is None:
-        raise HTTPException(503, detail="Reliable delivery requires authoritative runtime SQLite v3")
+        raise HTTPException(503, detail="Reliable delivery requires authoritative runtime SQLite v4")
 
 
 def delivery_http_response(result):
     if "delivery" in result:
+        result["delivery"] = {**result["delivery"],
+            "ack_endpoint":"/api/v1/queue-deliveries/ack",
+            "nack_endpoint":"/api/v1/queue-deliveries/nack",
+            "renew_endpoint":"/api/v1/queue-deliveries/renew",
+            "ack_strategy":"durable_identity_before_execution" if result.get("delivery_ack_required") else "after_durable_result"}
         return JSONResponse(content=result, headers={"Cache-Control":"private, no-store"})
     return result
 
@@ -27378,7 +27434,7 @@ async def settle_queue_delivery(action: str, request: Request):
         raise HTTPException(422,detail="Invalid delivery request") from None
     store=await asyncio.to_thread(_runtime_sqlite)
     if store is None:
-        raise HTTPException(503,detail="Reliable delivery requires authoritative runtime SQLite v3")
+        raise HTTPException(503,detail="Reliable delivery requires authoritative runtime SQLite v4")
     try:
         result=await durable_runtime_call(store.settle_delivery,item_id,receipt,action,seconds=seconds)
     except DeliveryConflict:
@@ -27684,7 +27740,7 @@ async def _delete_queued_item_unlocked(
             return runtime_event(f"removed_from_{queue_meta['context']}_queue",queue,queue_item_message(item),
                 {"queue_item_id":item_id,**metadata,"sender":"Owner","receiver":queue_meta["default_receiver"],
                  "action":"deleted_from_queue"},context)
-        result=await durable_runtime_call(store.take_event,(queue_name,),filters,event_factory,protect=protect)
+        result=await durable_runtime_call(store.cancel_event,(queue_name,),filters,event_factory,protect=protect)
         if result is None:
             raise HTTPException(404,detail="Queue item not found")
         _,_,record,size=result
@@ -33914,6 +33970,8 @@ async def identify_sequential_project_agent(
     if submitted_outcome:
         complete_current = True
     async with runtime_submission_barrier():
+        if complete_current:
+            await asyncio.to_thread(ensure_sequential_transport_ack,project_id)
         result = await run_group_write_transaction(
             sequential_agent_assignment_transaction,
             project_id,
@@ -34978,14 +35036,17 @@ async def dequeue_sequential_runtime_task(
     project_id: str,
     port: int | None,
     supplied_role_token: str = "",
+    lease_seconds: int | None = None,
 ) -> dict[str, Any]:
+    store=await asyncio.to_thread(_runtime_sqlite)
+    validate_delivery_mode(store,lease_seconds)
     async with runtime_submission_barrier():
         snapshot = await run_group_write_transaction(
             sequential_runtime_project_snapshot_transaction,
             project_id,
         )
         assignment = snapshot["assignment"]
-        if assignment.get("strategy") == "queue_graph":
+        if store is None and assignment.get("strategy") == "queue_graph":
             current_scope = assignment_binding(assignment, assignment.get("current_assignment_id"))
             current_record = legacy_scope_assignment_record(assignment, str(assignment.get("current_assignment_id") or ""))
             if current_scope and current_record and not current_record.get("handoff_accepted_at"):
@@ -35005,7 +35066,6 @@ async def dequeue_sequential_runtime_task(
                 },
             )
 
-        store=await asyncio.to_thread(_runtime_sqlite)
         if store is not None:
             def claim(con):
                 # The group barrier guards cross-process selection, and this
@@ -35014,15 +35074,36 @@ async def dequeue_sequential_runtime_task(
                 if fresh["assignment"] != assignment:
                     raise HTTPException(409,detail="Sequential assignment changed; retry selection")
                 filters={"conversation_phone":snapshot["project_phone"],"context_key":snapshot["context_key"]}
+                # Exactly one outstanding identity lease per sequential project.
+                # Do not advance past a delivered but unacknowledged identity,
+                # even when another graph node is queued or a scope is active.
+                outstanding=store.queue_page_in(con,tuple(sorted(GROUP_QUEUE_NAMES)),filters,
+                    limit=1,order="sequential",extra="ack_required=1 AND lease_route='sequential'")
+                retry=bool(outstanding)
                 extra="";params=()
-                if assignment.get("strategy")=="conditional_graph":
+                queue_names=tuple(sorted(GROUP_QUEUE_NAMES))
+                if retry:
+                    previous_queue,previous_pos,_=outstanding[0]
+                    queue_names=(previous_queue,)
+                    filters["position"]=previous_pos
+                elif assignment.get("strategy")=="queue_graph":
+                    current_scope=assignment_binding(assignment,assignment.get("current_assignment_id"))
+                    current_record=legacy_scope_assignment_record(assignment,str(assignment.get("current_assignment_id") or ""))
+                    if current_scope and current_record and not current_record.get("handoff_accepted_at"):
+                        return None
+                elif assignment.get("strategy")=="conditional_graph":
                     filters["sequential_identity"]=1
                     current=str(assignment.get("current_assignment_id") or "").strip()
                     if current:
                         extra="identity_kind='reviewer_bootstrap' OR assignment_id=?";params=(current,)
-                rows=store.delivery_page_in(con,tuple(sorted(GROUP_QUEUE_NAMES)),filters,
-                                        limit=1,order="sequential",extra=extra,extra_params=params)
+                rows=store.delivery_page_in(con,queue_names,filters,
+                    limit=1,order="sequential",extra=extra,extra_params=params,
+                    lease_seconds=lease_seconds,route="sequential")
                 if not rows:
+                    if retry:
+                        raise HTTPException(409,detail={"error":"SEQUENTIAL_IDENTITY_ACK_PENDING",
+                            "message":"Identity already leased; ACK it or wait for expiry/NACK"},
+                            headers={"Retry-After":"1","Cache-Control":"no-store"})
                     return None
                 selected_queue,pos,selected_item=rows[0]
                 selected_id=queue_item_id(selected_item)
@@ -35050,7 +35131,9 @@ async def dequeue_sequential_runtime_task(
                 try:
                     queued_binding = assignment_binding(
                         assignment,
-                        selected_metadata.get("assignment_id"),
+                        selected_metadata.get("assignment_id") or (
+                            assignment.get("current_assignment_id") if retry and
+                            selected_metadata.get("identity_kind")!="reviewer_bootstrap" else None),
                     )
                     if queued_binding is None and assignment.get("strategy") == "queue_graph":
                         queued_amendment = active_amendment(assignment.get("scope_control") or {})
@@ -35073,26 +35156,50 @@ async def dequeue_sequential_runtime_task(
 
                 identity_transaction=(record_conditional_graph_identity_delivery_transaction
                     if assignment.get("strategy")=="conditional_graph" else record_sequential_runtime_identity_transaction)
-                identity_state=identity_transaction(project_id,target_agent,selected_queue,selected_item,utc_now())
+                if retry:
+                    # The first lease already published the durable assignment.
+                    # Reuse it, rather than creating a second assignment on expiry.
+                    task=assignment.get("active_task")
+                    if selected_metadata.get("identity_kind")!="reviewer_bootstrap":
+                        if not isinstance(task,dict) or task.get("id")!=selected_id:
+                            raise HTTPException(409,detail={"error":"SEQUENTIAL_DELIVERY_STATE_CHANGED"})
+                        task=deepcopy(task)
+                    else:
+                        task=sequential_runtime_task_snapshot(selected_queue,selected_item)
+                    identity_state={"assignment":assignment,"project":fresh["project"]}
+                else:
+                    identity_state=identity_transaction(project_id,target_agent,selected_queue,selected_item,utc_now())
+                    task=sequential_runtime_task_snapshot(selected_queue,selected_item)
+                    if selected_metadata.get("identity_kind")!="reviewer_bootstrap":
+                        active=identity_state["assignment"].get("active_task")
+                        if isinstance(active,dict) and active.get("id")==selected_id:
+                            task=deepcopy(active)
                 metadata=deepcopy(queue_item_metadata(selected_item))
                 event=runtime_event(QUEUE_DEFINITIONS[selected_queue]["get_event"],selected_queue,queue_item_message(selected_item),
                     {"queue_item_id":selected_id,**metadata,"submitted_via":"sequential_agent_runtime","action":"sequential_graph_node_delivered"},
                     snapshot["queue_context"])
-                store.delete_selected_in(con,selected_queue,pos)
-                store.live_history_in(con,*event)
-                return selected_queue,selected_item,target_agent,identity_state,event[0]
+                delivery=store.deliver_selected_in(con,selected_queue,pos,selected_item,event,lease_seconds,"sequential")
+                return target_agent,identity_state,event[0],task,delivery
             result=await call_sqlite_dispatch_atomic(store,claim)
             if result is None:
                 recovered=await recover_sequential_runtime_identity(snapshot)
                 if recovered is not None:
+                    # A previously ACKed durable active identity is recoverable
+                    # after agent restart; no transport token is reissued.
+                    prior=await asyncio.to_thread(store.sequential_receipt_status,
+                        recovered["task"]["queue"],recovered["task"]["id"])
+                    if prior not in (None,"acked"):
+                        raise HTTPException(409,detail={"error":"SEQUENTIAL_DELIVERY_NOT_ACKNOWLEDGED"})
+                    recovered["delivery_acknowledged"]=prior=="acked"
                     return legacy_scope_project_runtime(recovered,supplied_role_token)
                 raise HTTPException(404,detail={"error":"sequential_graph_queue_empty","message":"There is no active identity and no next graph node in the project queues yet. Send the current result or task and ask again.","project_phone":snapshot["project_phone"]})
-            selected_queue,selected_item,target_agent,identity_state,record=result
+            target_agent,identity_state,record,task,delivery=result
             snapshot.update(identity_state)
-            await notify_runtime_history(record,port)
+            if delivery["attempt"]==1:
+                await notify_runtime_history(record,port)
             return legacy_scope_project_runtime({**snapshot,"agent":deepcopy(target_agent),
-                "task":sequential_runtime_task_snapshot(selected_queue,selected_item),
-                "identity_reused":False,"active_task_recovered_from_history":False},supplied_role_token)
+                "task":task,"delivery":delivery,
+                "identity_reused":delivery["attempt"]>1,"active_task_recovered_from_history":False},supplied_role_token)
 
         acquired: list[asyncio.Lock] = []
         selected_queue = ""
@@ -35378,7 +35485,8 @@ def sequential_next_identity_request(
         "reply": {
             "method": "POST",
             "url": repository_url,
-            "json": {"git_address": str(git_address or "").strip()},
+            "json": {"git_address": str(git_address or "").strip(),
+                     **({"lease_seconds":300} if _authoritative_registry() is not None else {})},
         },
     }
 
@@ -35573,6 +35681,7 @@ async def begin_sequential_agent_identity(request: Request) -> dict[str, Any]:
             "json": {
                 "git_address": "https://github.com/owner/repository.git",
                 "git_context_key": "optional-for-repository-with-several-projects",
+                **({"lease_seconds":300} if _authoritative_registry() is not None else {}),
             },
         },
         "reply_url": reply_url,
@@ -35582,7 +35691,7 @@ async def begin_sequential_agent_identity(request: Request) -> dict[str, Any]:
 @app.post("/api/v1/agents/whoami/repository")
 async def identify_sequential_agent_from_repository(
     request: Request,
-) -> dict[str, Any]:
+) -> Any:
     payload = await read_message(request)
     if not isinstance(payload, dict):
         raise HTTPException(
@@ -35602,7 +35711,12 @@ async def identify_sequential_agent_from_repository(
         project_phone,
         port=request_port(request),
         supplied_role_token=str(request.headers.get(ROLE_TOKEN_HEADER) or ""),
+        lease_seconds=payload.get("lease_seconds"),
     )
+    # Receipt capabilities must never enter prompt archive, registry snapshots
+    # or historical prompts. Attach them only after materialization.
+    delivery=runtime.pop("delivery",None)
+    acknowledged=runtime.pop("delivery_acknowledged",False)
     archive_occurrence: ArchiveOccurrence | None = None
     archive_occurrence_failed = False
     if prompt_archive_runtime.config.mode in {"shadow", "authoritative"}:
@@ -35647,12 +35761,21 @@ async def identify_sequential_agent_from_repository(
             f"{str(request.base_url).rstrip('/')}"
             f"/api/v1/projects/{project_phone}/state.json"
         )
-    return await attach_sequential_graph_response_storage(
+    response=await attach_sequential_graph_response_storage(
         response,
         response_kind="identity-response",
         archive_occurrence=archive_occurrence,
         archive_occurrence_failed=archive_occurrence_failed,
     )
+
+    if delivery is not None:
+        response["delivery"]=delivery
+        response["delivery_ack_required"]=True
+        response["delivery_ack_instructions"]="Save identity durably, ACK its active_task.id and receipt before executing or submitting work."
+        return delivery_http_response(response)
+    if acknowledged:
+        response["delivery_acknowledged"]=True
+    return response
 
 
 @app.get("/api/v1/projects/{project_id}/state")
@@ -37144,6 +37267,8 @@ async def start_project_pending_sprint(
         proposal is not None
         and (proposal.get("candidate") or {}).get("kind") == "managed_git"
     ):
+        if not managed_background_available():
+            return await forward_managed_request(request)
         return await start_managed_pending_proposal(
             project_phone=project_phone,
             context_key=context_key,
@@ -37695,7 +37820,9 @@ async def execute_managed_project_sprint_start(
 async def start_managed_project_sprint_from_git(
     project_id: str,
     request: Request,
-) -> JSONResponse:
+) -> Any:
+    if not managed_background_available():
+        return await forward_managed_request(request)
     correlation_id = f"request-{uuid4().hex}"
     content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     if content_type != "application/json":
@@ -38223,7 +38350,7 @@ async def repair_managed_sprint(
 ) -> JSONResponse:
     correlation_id = f"repair-request-{uuid4().hex}"
     if not managed_background_available():
-        return JSONResponse(status_code=503,content={"error":"MANAGED_BACKGROUND_FOLLOWER"},headers={"Retry-After":"1"})
+        return await forward_managed_request(request)
     try:
         runtime = managed_continuity_runtime_for_requests()
         if runtime is None:
@@ -38726,7 +38853,15 @@ async def identify_project_agent(
 ) -> Any:
     request_message = "Кто я?"
     identity_payload: dict[str, Any] = {}
-    raw_body = await request.body()
+    if os.environ.get("NGINX_QA_MANAGED_ROOT"):
+        bounded_body = bytearray()
+        async for chunk in request.stream():
+            if len(bounded_body) + len(chunk) > 4 * 1024 * 1024:
+                return JSONResponse(status_code=413,content={"error":"MANAGED_FORWARD_BODY_TOO_LARGE"})
+            bounded_body.extend(chunk)
+        raw_body = bytes(bounded_body)
+    else:
+        raw_body = await request.body()
     if os.environ.get("NGINX_QA_MANAGED_ROOT"):
         correlation_id = f"continuity-request-{uuid4().hex}"
         try:
@@ -38750,7 +38885,7 @@ async def identify_project_agent(
                 from nginx_qa.managed_import import ManagedImportStore
                 path=Path(load_managed_runtime_config()["lease_root"])/"managed-import.sqlite3"
                 if await asyncio.to_thread(ManagedImportStore(path).has_project_for_routing,managed_project_id):
-                    return JSONResponse(status_code=503,content={"error":"MANAGED_BACKGROUND_FOLLOWER"},headers={"Retry-After":"1"})
+                    return await forward_managed_request(request, body=raw_body)
                 continuity=None
             else:
                 continuity = managed_continuity_runtime_for_requests()

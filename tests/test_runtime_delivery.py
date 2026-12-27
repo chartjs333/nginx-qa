@@ -35,7 +35,8 @@ class DeliveryTests(SQLiteFixture, unittest.TestCase):
         receipt = delivery["receipt"]
         self.assertEqual(count, 1)
         self.assertIsNone(self.claim())
-        self.assertIsNone(self.claim(None))
+        with self.assertRaises(ValueError):
+            self.claim(None)
         self.assertEqual(self.runtime.settle_delivery(item["id"], receipt, "ack")["status"], "acked")
         self.assertEqual(self.runtime.settle_delivery(item["id"], receipt, "ack")["status"], "acked")
         with self.assertRaises(DeliveryConflict):
@@ -57,7 +58,8 @@ class DeliveryTests(SQLiteFixture, unittest.TestCase):
             self.assertEqual(self.runtime.settle_delivery("initial",first["receipt"],"nack",seconds=3)["status"],"nacked")
             self.assertIsNone(self.claim())
             clock.return_value=8_000_000
-            self.assertIsNone(self.claim(None))
+            with self.assertRaises(ValueError):
+                self.claim(None)
             self.assertIsNone(self.claim(1,"group"))
             second=self.claim(1)[4]
             self.assertEqual(second["attempt"],2)
@@ -132,7 +134,7 @@ os._exit(17)
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory); db=root/"registry.sqlite"
             write_json(root/"port_git_map.json",{"projects":{}})
-            with patch.object(RuntimeStore,"upgrade_delivery_in",return_value=None),patch.object(RuntimeStore,"check_authority",return_value=None):
+            with patch.object(RuntimeStore,"upgrade_delivery_in",return_value=None),patch.object(RuntimeStore,"upgrade_required_ack_in",return_value=None),patch.object(RuntimeStore,"check_authority",return_value=None):
                 migrate(root,db,activate=True)
             registry=RegistryStore(db)
             with registry.transaction(write=True) as con:
@@ -145,12 +147,28 @@ os._exit(17)
                 migrate(root,db,upgrade_deliveries=True)
 
 
+    def test_offline_upgrade_v3_preserves_active_receipt_and_fences_old_workers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory); db=root/"registry.sqlite"
+            write_json(root/"port_git_map.json",{"projects":{}})
+            with patch.object(RuntimeStore,"upgrade_required_ack_in",return_value=None),patch.object(RuntimeStore,"check_authority",return_value=None):
+                migrate(root,db,activate=True)
+            registry=RegistryStore(db); store=RuntimeStore(registry)
+            with registry.transaction(write=True) as con:
+                RuntimeStore.enqueue_in(con,"work",queue_item("v3-current"))
+            delivery=store.take_event(("work",),{},event_factory,lease_seconds=60)[4]
+            self.assertTrue(migrate(root,db,upgrade_required_ack=True)["required_ack_upgraded"])
+            self.assertEqual(store.settle_delivery("v3-current",delivery["receipt"],"ack")["status"],"acked")
+            with registry.transaction() as con:
+                self.assertEqual(con.execute("SELECT value FROM authority WHERE key='runtime_ready'").fetchone(),("4",))
+
+
 class ApiDeliveryTests(SQLiteFixture, unittest.IsolatedAsyncioTestCase):
     async def test_ack_http_and_required_mode(self):
         import httpx
         with patch.object(main,"git_context_for_phone",AsyncMock(return_value={})), \
                 patch.object(main,"notify_runtime_history",AsyncMock()), \
-                patch.dict(os.environ,{"NGINX_QA_REQUIRE_QUEUE_ACK":"1"}):
+                patch.dict(os.environ,{"NGINX_QA_REQUIRE_QUEUE_ACK":"0"}):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app),base_url="http://test") as client:
                 self.assertEqual((await client.get("/work/9002")).status_code,428)
                 self.assertEqual((await client.get("/work/9002?lease_seconds=0")).status_code,422)

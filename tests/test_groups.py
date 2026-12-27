@@ -19,6 +19,7 @@ async def asgi_request(
     method: str = "GET",
     payload: object | None = None,
 ) -> tuple[int, object]:
+    path,_,query=path.partition("?")
     body = json.dumps(payload).encode("utf-8") if payload is not None else b""
     delivered = False
     messages: list[dict[str, object]] = []
@@ -44,7 +45,7 @@ async def asgi_request(
         "scheme": "http",
         "path": path,
         "raw_path": path.encode("ascii"),
-        "query_string": b"",
+        "query_string": query.encode("ascii"),
         "root_path": "",
         "headers": headers,
         "client": ("127.0.0.1", 12345),
@@ -608,17 +609,20 @@ class GroupsApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first_body["to_agent_id"], entrypoint["agent_id"])
         self.assertEqual(conflict_status, 409)
 
-        poll_status, poll_body = await asgi_request(
-            f"/api/v1/groups/{group['group_id']}/agents/{entrypoint['agent_id']}/tasks"
-        )
+        route=f"/api/v1/groups/{group['group_id']}/agents/{entrypoint['agent_id']}/tasks"
+        if main._runtime_sqlite() is not None:
+            self.assertEqual((await asgi_request(route))[0],428)
+            route+="?lease_seconds=60"
+        poll_status,poll_body=await asgi_request(route)
+        if "delivery" in poll_body:
+            self.assertEqual((await asgi_request("/api/v1/queue-deliveries/ack",method="POST",
+                payload={"id":poll_body["id"],"receipt":poll_body["delivery"]["receipt"]}))[0],200)
         delivered_retry_status, delivered_retry_body = await asgi_request(
             f"/api/v1/groups/{group['group_id']}/tasks",
             method="POST",
             payload=payload,
         )
-        empty_status, _empty_body = await asgi_request(
-            f"/api/v1/groups/{group['group_id']}/agents/{entrypoint['agent_id']}/tasks"
-        )
+        empty_status,_empty_body=await asgi_request(route)
         self.assertEqual(poll_status, 200)
         self.assertEqual(poll_body["message"], payload["message"])
         self.assertIn(delivered_retry_status, {200, 201})
@@ -661,7 +665,8 @@ class GroupsApiTests(unittest.IsolatedAsyncioTestCase):
                     first=await client.get(route+"?lease_seconds=1")
                     self.assertEqual(first.status_code,200,first.text)
                     a=first.json()
-                    self.assertEqual((await client.get(route)).status_code,404)
+                    self.assertEqual((await client.get(route)).status_code,428)
+                    self.assertEqual((await client.get(route+"?lease_seconds=1")).status_code,404)
                     retry=await client.post(submit,json=payload)
                     self.assertEqual(retry.json()["task_id"],created.json()["task_id"])
                     clock.return_value=2_000_000
@@ -1198,7 +1203,7 @@ class GroupsApiTests(unittest.IsolatedAsyncioTestCase):
         )
         poll_status, _poll_body = await asgi_request(
             f"/api/v1/groups/{group['group_id']}/agents/"
-            f"{entrypoint['agent_id']}/tasks"
+            f"{entrypoint['agent_id']}/tasks"+("?lease_seconds=60" if main._runtime_sqlite() is not None else "")
         )
 
         self.assertEqual(completion_status, 201)

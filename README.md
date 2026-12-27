@@ -445,3 +445,27 @@ queue state.
 
 The app creates local runtime JSON files as needed. Do not commit live
 credentials, queue history, screenshots, or evidence artifacts.
+
+
+## ACK-only SQLite runtime and local managed forwarding
+
+Use authoritative runtime v4; see [offline migration and multi-worker
+operation](docs/TRANSACTIONAL_REGISTRY.md). All queue polls must request a
+lease, and every claimed task must be explicitly settled.
+
+The historical polling/report scripts now require a phone-bound queue URL,
+persistent private delivery file per agent, and result URL:
+
+```sh
+export NGINX_QA_AGENT_QUEUE_URL=http://localhost:8025/test/9000
+export NGINX_QA_AGENT_RESULT_URL=http://localhost:8025/work/9001
+export NGINX_QA_AGENT_DELIVERY_FILE=/private/agent-9000/delivery.json
+python -m tools.agent_delivery claim
+python -m tools.agent_delivery renew --lease-seconds 300
+# Once the result is durably accepted:
+python -m tools.agent_delivery ack
+```
+
+A saved receipt blocks further claims until settled. A lost result response
+requires reconciliation, not automatic reposting. Use the same configuration
+across invocations. Keep the delivery directory private and outside Git.

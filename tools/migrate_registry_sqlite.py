@@ -281,7 +281,7 @@ def import_runtime(store, con, root):
     return hashes, count
 
 
-def migrate(root, database, *, activate=False, upgrade_runtime=False, upgrade_paged=False, upgrade_deliveries=False):
+def migrate(root, database, *, activate=False, upgrade_runtime=False, upgrade_paged=False, upgrade_deliveries=False, upgrade_required_ack=False):
     root, database = Path(root).resolve(), Path(database).resolve()
     config, history = root / "port_git_map.json", root / "project_sprints.json"
     pending = root / "pending_project_sprints.json"
@@ -294,9 +294,9 @@ def migrate(root, database, *, activate=False, upgrade_runtime=False, upgrade_pa
     identity_before = source_identity(config,history,pending)
     hashes_before = [digest(config),digest(history),digest(pending)]
     store = RegistryStore(database)
-    if sum((upgrade_paged,upgrade_runtime,upgrade_deliveries)) > 1:
+    if sum((upgrade_paged,upgrade_runtime,upgrade_deliveries,upgrade_required_ack)) > 1:
         raise ValueError("choose one upgrade mode")
-    if upgrade_paged or upgrade_deliveries:
+    if upgrade_paged or upgrade_deliveries or upgrade_required_ack:
         if activate or upgrade_runtime:
             raise ValueError("paged upgrade is independent and uses the existing marker")
         if not marker.is_file() or strict_load(marker,{}) != {"format":"registry-v1","database":str(store.path)}:
@@ -304,13 +304,15 @@ def migrate(root, database, *, activate=False, upgrade_runtime=False, upgrade_pa
         store.check_authority(config,history,pending)
         with store.transaction(write=True) as con:
             values = dict(con.execute("SELECT key,value FROM authority WHERE key LIKE 'runtime_%'"))
-            if values.get("runtime_ready") != ("2" if upgrade_deliveries else "1"):
+            if values.get("runtime_ready") != ("3" if upgrade_required_ack else "2" if upgrade_deliveries else "1"):
                 raise RuntimeError("incorrect runtime schema version for offline upgrade")
             if json.loads(values["runtime_sources"]) != runtime_sources(runtime_history,queue_paths,scheduled):
                 raise RuntimeError("legacy runtime sources changed after migration")
             if upgrade_paged:
                 RuntimeStore.upgrade_paged_in(con)
-            RuntimeStore.upgrade_delivery_in(con)
+            if not upgrade_required_ack:
+                RuntimeStore.upgrade_delivery_in(con)
+            RuntimeStore.upgrade_required_ack_in(con)
             if json.loads(values["runtime_sources"]) != runtime_sources(runtime_history,queue_paths,scheduled):
                 raise RuntimeError("legacy runtime sources changed during upgrade")
             if source_identity(config,history,pending) != identity_before or hashes_before != [digest(config),digest(history),digest(pending)]:
@@ -330,6 +332,7 @@ def migrate(root, database, *, activate=False, upgrade_runtime=False, upgrade_pa
             runtime_hashes,count = import_runtime(store,con,root)
             RuntimeStore.upgrade_paged_in(con)
             RuntimeStore.upgrade_delivery_in(con)
+            RuntimeStore.upgrade_required_ack_in(con)
             if source_identity(config,history,pending) != identity_before or hashes_before != [digest(config),digest(history),digest(pending)]:
                 raise RuntimeError("legacy registry sources changed during upgrade")
     else:
@@ -347,6 +350,7 @@ def migrate(root, database, *, activate=False, upgrade_runtime=False, upgrade_pa
             runtime_hashes,count = import_runtime(store,con,root)
             RuntimeStore.upgrade_paged_in(con)
             RuntimeStore.upgrade_delivery_in(con)
+            RuntimeStore.upgrade_required_ack_in(con)
             if source_identity(config,history,pending) != identity_before or hashes_before != [digest(config),digest(history),digest(pending)]:
                 raise RuntimeError("legacy registry files changed during migration")
             con.execute("INSERT INTO authority VALUES('sources',?)",(_json(identity_before),))
@@ -361,7 +365,7 @@ def migrate(root, database, *, activate=False, upgrade_runtime=False, upgrade_pa
             os.fsync(file.fileno())
     return {"database":str(store.path),"source_sha256":hashes_before,
             "runtime_source_sha256":runtime_hashes,"history_records":count,
-            "round_trip_verified":True,"marker_created":activate,"runtime_upgraded":upgrade_runtime,"paged_upgraded":upgrade_paged,"deliveries_upgraded":upgrade_deliveries,
+            "round_trip_verified":True,"marker_created":activate,"runtime_upgraded":upgrade_runtime,"paged_upgraded":upgrade_paged,"deliveries_upgraded":upgrade_deliveries,"required_ack_upgraded":upgrade_required_ack,
             "legacy_files_untouched":True}
 
 
@@ -375,8 +379,9 @@ def main():
     parser.add_argument("--upgrade-runtime",action="store_true",help="extend an existing v1 DB without replaying legacy registry")
     parser.add_argument("--upgrade-paged",action="store_true",help="upgrade authoritative runtime v1 rows without replaying legacy files")
     parser.add_argument("--upgrade-deliveries",action="store_true",help="upgrade runtime v2 to v3 without replaying legacy files")
+    parser.add_argument("--upgrade-required-ack",action="store_true",help="offline runtime v3 to v4 mandatory ACK upgrade")
     args=parser.parse_args()
-    print(json.dumps(migrate(args.root,args.database,activate=args.activate,upgrade_runtime=args.upgrade_runtime,upgrade_paged=args.upgrade_paged,upgrade_deliveries=args.upgrade_deliveries),indent=2))
+    print(json.dumps(migrate(args.root,args.database,activate=args.activate,upgrade_runtime=args.upgrade_runtime,upgrade_paged=args.upgrade_paged,upgrade_deliveries=args.upgrade_deliveries,upgrade_required_ack=args.upgrade_required_ack),indent=2))
 
 
 if __name__ == "__main__":

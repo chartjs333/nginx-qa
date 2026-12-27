@@ -10,7 +10,7 @@
         "name": "Requirements Analyst",
         "phone": "2021",
         "git_branch": "agent/requirements-analyst",
-        "profile": "Analyze requirements and prepare implementation-ready specifications.",
+        "profile": "Analyze requirements and prepare implementation-ready specifications. For sequential whoami, supply lease_seconds=300; persist the identity privately and ACK active_task.id and delivery.receipt before execution. On retry deduplicate by task ID; use NACK/renew as needed.",
         "parameters": {
           "role": "analyst"
         },
@@ -27,7 +27,7 @@
         "name": "Backend Developer",
         "phone": "2022",
         "git_branch": "agent/backend-developer",
-        "profile": "Implement approved backend tasks and report verification results.",
+        "profile": "Implement approved backend tasks and report verification results. For sequential whoami, supply lease_seconds=300; persist the identity privately and ACK active_task.id and delivery.receipt before execution. On retry deduplicate by task ID; use NACK/renew as needed.",
         "parameters": {
           "role": "backend_developer"
         },

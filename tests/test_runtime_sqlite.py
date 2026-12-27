@@ -249,8 +249,9 @@ class RuntimeTests(SQLiteFixture,unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(first)
             self.assertIsNone(await main.release_scheduled_task("scheduled","test"))
             # Consume and restart: the durable release receipt prevents replay.
-            await main.dequeue("work",git_context={})
-            await main.dequeue("work",git_context={})
+            for _ in range(2):
+                delivered=await main.dequeue("work",git_context={},lease_seconds=60)
+                self.runtime.settle_delivery(delivered["id"],delivered["delivery"]["receipt"],"ack")
             await main.restore_runtime_state()
         self.assertEqual(main.read_scheduled_runtime_state(),{})
         self.assertEqual(main.read_queue_runtime_state("work"),[])
@@ -267,8 +268,9 @@ class RuntimeTests(SQLiteFixture,unittest.IsolatedAsyncioTestCase):
         await main.restore_runtime_state()
         self.assertEqual(len(main.queues["worker-all"]),0)
         self.assertEqual(self.runtime.queue_count(("worker-all",)),1)
-        delivered = await main.dequeue_phone_channel("worker-all","9002","2101",git_context=ctx)
+        delivered = await main.dequeue_phone_channel("worker-all","9002","2101",git_context=ctx,lease_seconds=60)
         self.assertEqual(delivered["message"],"release")
+        self.runtime.settle_delivery(delivered["id"],delivered["delivery"]["receipt"],"ack")
         self.assertEqual(main.read_queue_runtime_state("worker-all"),[])
         self.assertIn(task_id,main.released_scheduled_task_ids_from_history({task_id}))
         self.assert_sources_unchanged()
@@ -288,8 +290,9 @@ class RuntimeTests(SQLiteFixture,unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(first["items"]["worker-all"]),4)
             second=await main.get_queues(limit=4,offset=4,queue="worker-all")
             self.assertFalse(set(i["id"] for i in first["items"]["worker-all"]) & set(i["id"] for i in second["items"]["worker-all"]))
-            delivered=await main.dequeue_phone_channel("worker-all","9002","2101",git_context=ctx)
+            delivered=await main.dequeue_phone_channel("worker-all","9002","2101",git_context=ctx,lease_seconds=60)
             self.assertEqual(delivered["id"],ids[-1])
+            self.runtime.settle_delivery(delivered["id"],delivered["delivery"]["receipt"],"ack")
         self.assertEqual(self.runtime.queue_count(("worker-all",),{"context_key":OTHER}),1)
 
     async def test_pass_trigger_persisted_and_late_schedule_not_released(self):
@@ -317,7 +320,7 @@ class RuntimeTests(SQLiteFixture,unittest.IsolatedAsyncioTestCase):
         ctx={"git_context_key":KEY}
         queued=await main.enqueue("worker-all","controlled",{"conversation_phone":"9002","to_phone":"2101",
             "scope_controlled":True,"assignment_id":"protected"},git_context=ctx)
-        for call in (main.dequeue_phone_channel("worker-all","9002","2101",git_context=ctx),
+        for call in (main.dequeue_phone_channel("worker-all","9002","2101",git_context=ctx,lease_seconds=60),
                      main.delete_queued_item("worker-all",queued["id"],git_context=ctx)):
             with self.assertRaises(main.HTTPException) as error:
                 await call
@@ -401,7 +404,8 @@ async def run():
     elif mode=="consume":
         while True:
             try:
-                result=await main.dequeue_phone_channel("worker-all","9002","2101",git_context=ctx)
+                result=await main.dequeue_phone_channel("worker-all","9002","2101",git_context=ctx,lease_seconds=60)
+                main._runtime_sqlite().settle_delivery(result["id"],result["delivery"]["receipt"],"ack")
                 ids.append(result["id"])
             except main.HTTPException as exc:
                 if exc.status_code==404: break
@@ -538,7 +542,7 @@ class MigrationTests(unittest.TestCase):
             write_json(root/"port_git_map.json",{"projects":{}})
             queue_path=root/"runtime_state"/"queues"/"work.json"
             write_json(queue_path,{"schema_version":1,"queue":"work","items":[queue_item("stale")]})
-            with patch.object(RuntimeStore,"upgrade_paged_in",return_value=None),patch.object(RuntimeStore,"upgrade_delivery_in",return_value=None),patch.object(RuntimeStore,"check_authority",return_value=None):
+            with patch.object(RuntimeStore,"upgrade_paged_in",return_value=None),patch.object(RuntimeStore,"upgrade_delivery_in",return_value=None),patch.object(RuntimeStore,"upgrade_required_ack_in",return_value=None),patch.object(RuntimeStore,"check_authority",return_value=None):
                 migrate(root,db,activate=True)
             registry=RegistryStore(db)
             runtime=RuntimeStore(registry)
@@ -550,7 +554,7 @@ class MigrationTests(unittest.TestCase):
             self.assertIn("current-task",runtime.read_scheduled())
             self.assertIn("stale",queue_path.read_text())
             with registry.transaction() as con:
-                self.assertEqual(con.execute("SELECT value FROM authority WHERE key='runtime_ready'").fetchone(),("3",))
+                self.assertEqual(con.execute("SELECT value FROM authority WHERE key='runtime_ready'").fetchone(),("4",))
             with self.assertRaisesRegex(RuntimeError,"bulk runtime replacement"):
                 runtime.write_queues({"work":[]})
             with self.assertRaisesRegex(RuntimeError,"schema version"):

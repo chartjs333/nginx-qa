@@ -134,7 +134,7 @@ database.
    This builds routing/due-time indexes and stable positions from live SQLite
    rows, preserves committed queue order, task/journal bodies, registry and
    checkpoints, removes obsolete scheduled rows that already have release
-   receipts, then installs the reliable delivery schema (`runtime_ready=3`).
+   receipts, then installs the mandatory ACK schema (`runtime_ready=4`).
    It never reads stale legacy runtime payloads as authoritative data.
 
    **If the paged runtime is already activated** (authority `runtime_ready=2`,
@@ -146,8 +146,17 @@ database.
      --database /offline/nginx-qa/registry.sqlite --confirm-offline --upgrade-deliveries
    ```
 
-   Fresh migration and `--upgrade-runtime` now produce v3 directly.
-   Old workers reject readiness 3; never mix runtime schema versions.
+   **If reliable delivery v3 is already activated** (including commit
+   `93a5c93`), stop all workers, back up the database, and run:
+
+   ```sh
+   python -m tools.migrate_registry_sqlite --root /offline/nginx-qa \
+     --database /offline/nginx-qa/registry.sqlite --confirm-offline --upgrade-required-ack
+   ```
+
+   This preserves active receipts and outstanding work and adds v4 routing
+   indexes. Fresh migrations and earlier runtime upgrades now produce v4
+   directly. Never mix old and new schema workers.
 3. Only on the authorized service using those exact paths, set
    `NGINX_QA_REGISTRY_SQLITE=/offline/nginx-qa/registry.sqlite`.
    The marker binds the database to the original source paths and identities.
@@ -256,10 +265,10 @@ python -m unittest tests.test_transactional_registry tests.test_managed_checkpoi
 ```
 
 
-## Reliable queue delivery (runtime v3)
+## Mandatory queue delivery ACK (runtime v4)
 
-All seven queue types and the group-agent task endpoint support opt-in
-visibility leases: use the existing GET route with `lease_seconds=60`
+All seven queue types and the group-agent task endpoint require
+visibility leases in authoritative SQLite mode: use the existing GET route with `lease_seconds=60`
 (any integer from 1 through 3600). For example:
 
 ```http
@@ -291,13 +300,19 @@ an incremented attempts counter. Explicit cancellation invalidates the
 receipt. A reliable item stays reliable after expiry/NACK: legacy GETs
 and other delivery protocols cannot consume it destructively.
 
-Set `NGINX_QA_REQUIRE_QUEUE_ACK=1` on **every** API worker after updating
-clients, to reject ordinary/group queue reads without a lease (HTTP 428).
-Without this option, old clients continue the historical destructive GET
-contract for unleased items. Sequential scope-controlled whoami has its
-own durable assignment replay/scope ACK contract; it does not take a
-transport receipt and cannot consume an already leased row. Scope ACK and
-transport ACK are not interchangeable.
+With runtime v4, all seven ordinary queues, group queues and common
+repository-based sequential whoami require `lease_seconds`; omission
+returns HTTP 428 even if NGINX_QA_REQUIRE_QUEUE_ACK is unset or 0. Set
+NGINX_QA_REQUIRE_QUEUE_ACK=1 in the deployment as a fail-closed guard if
+authoritative SQLite is accidentally disabled. The old file-backed,
+single-process compatibility mode is not an ACK-capable storage engine.
+
+For sequential whoami, POST the Git address plus `"lease_seconds":300`.
+Persist the active identity and ACK `active_task.id` with the receipt
+**before** executing or submitting work. Its durable active assignment
+remains recoverable after ACK. Until ACK, a new claim is blocked; NACK or
+expiry redelivers the same identity without advancing the graph. Scope ACK
+and managed assignment/result submission remain separate protocols.
 
 This is **at-least-once**, not exactly-once external execution. If an agent
 commits a side effect then dies before ACK, the same stable task ID is
@@ -332,17 +347,22 @@ A live wedged owner is deliberately not forcibly stolen. Graceful shutdown
 releases ownership only after the monitor, continuity thread and reserved
 ports have quiesced. Keep lock files (do not unlink them).
 
-Process-local socket ownership means managed activation, managed repair and
-managed-project whoami must reach the elected owner. Followers return 503
-and Retry-After: 1 before attempting to mutate managed work. Retry using
-the existing idempotency key/request body; the client or upstream can
-retry/reroute to an owner. Unmanaged project whoami and ordinary queues can
-run on any worker once the managed DB is initialized. A follower whose
-managed routing DB is unreadable fails closed. This is not transparent
-cross-worker forwarding, nor a multi-host distributed cluster. Prefer four
-workers initially and measure on the actual deployment; SQLite serializes
-writes and higher worker counts can increase tail latency. Do not share a
-WAL database across independent hosts/network filesystems.
+Process-local socket ownership means managed activation, managed repair,
+managed pending start and managed-project whoami must execute on the elected
+owner. Followers transparently relay those POSTs over an authenticated
+loopback-only connection with the original path/query/body, authorization,
+role tokens and headers. The leader runs the normal ASGI API; its status,
+headers and body are returned to the caller. A private descriptor beside the
+owner lock is rotated on leadership change. Restrict the service root to its
+OS account (Windows ACLs must be configured by the operator). Max request
+body 4 MiB, response 32 MiB and eight concurrent requests per follower/owner.
+No public forwarding route or arbitrary destination exists. No automatic
+resend after submission: a 504 MANAGED_FORWARD_RESULT_UNKNOWN may have
+committed, so reconcile or reuse the original API idempotency key; 503 before
+submission indicates unavailable/busy. Unmanaged whoami stays local. A
+follower with unreadable routing data fails closed. This is local-host only,
+not multi-host distributed coordination. Prefer 1–4 workers initially and
+measure tail latency. Do not share a WAL database across hosts/network filesystems.
 
 ### Reproduce the synthetic load and crash tests
 
@@ -354,3 +374,28 @@ python -m tools.benchmark_runtime_delivery --tasks 3000 --workers 1 4 8 --payloa
 The benchmark creates disposable databases only and checks unique ACKs, zero
 remaining items and SQLite integrity for every run. Storage throughput excludes
 HTTP, network, Git, managed child process startup and actual agent execution.
+
+
+### HTTP/API load on a synthetic 434 MB registry
+
+```sh
+python -m unittest tests.test_runtime_delivery tests.test_managed_forwarding tests.test_agent_delivery
+python -m tools.benchmark_registry_ack --tasks 1000 --workers 1 4 8
+```
+
+Measured on Linux, 434,000,000 source bytes, 100 projects, 4 KiB queue
+messages, 1,000 POST/GET/ACK tasks per configuration. The benchmark uses real
+ASGI request processing and SQLite, with synthetic Git resolution; it does
+not run actual agents or a production network.
+
+| Workers | tasks/s | p95 ms | max per-worker peak RSS MiB |
+|---:|---:|---:|---:|
+| 1 | 16.6 | 71.682 | 98.32 |
+| 4 | 18.7 | 372.007 | 112.77 |
+| 8 | 19.9 | 732.484 | 106.59 |
+
+Every configuration ACKed all 1,000 IDs, with zero duplicate claims or
+remaining tasks. A process killed after lease acquisition was recovered
+by another process with the same task ID and attempt 2. Integrity check
+returned ok, and the source SHA-256 stayed unchanged. RSS is per-process,
+not total server RAM, and includes the interpreter and application.

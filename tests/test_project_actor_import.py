@@ -1603,14 +1603,31 @@ class ProjectActorImportTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(main.queues["worker-all"]),0)
             status,body=await asgi_request("/api/v1/agents/whoami/repository",method="POST",
                 payload={"git_address":"https://github.com/example/actor-import.git"})
+            self.assertEqual(status,428,body)
+            payload={"git_address":"https://github.com/example/actor-import.git","lease_seconds":60}
+            status,body=await asgi_request("/api/v1/agents/whoami/repository",method="POST",payload=payload)
             self.assertEqual(status,200,body)
             self.assertEqual(body["agent"]["id"],"paged-agent")
             self.assertIn("SQLite identity task",body["active_task"]["message"])
+            self.assertEqual(main._runtime_sqlite().queue_count(("worker-all",)),1)
+            receipt=body["delivery"]["receipt"];item_id=body["active_task"]["id"]
+            self.assertEqual((await asgi_request("/api/v1/agents/whoami/repository",method="POST",payload=payload))[0],409)
+            self.assertEqual((await asgi_request("/api/v1/queue-deliveries/nack",method="POST",
+                payload={"id":item_id,"receipt":receipt}))[0],200)
+            status,retry=await asgi_request("/api/v1/agents/whoami/repository",method="POST",payload=payload)
+            self.assertEqual(status,200,retry)
+            self.assertEqual(retry["active_task"]["id"],item_id)
+            self.assertEqual(retry["delivery"]["attempt"],2)
+            self.assertEqual((await asgi_request("/api/v1/queue-deliveries/ack",method="POST",
+                payload={"id":item_id,"receipt":receipt}))[0],409)
+            self.assertEqual((await asgi_request("/api/v1/queue-deliveries/ack",method="POST",
+                payload={"id":item_id,"receipt":retry["delivery"]["receipt"]}))[0],200)
             self.assertEqual(main._runtime_sqlite().queue_count(("worker-all",)),0)
-            status,body=await asgi_request("/api/v1/agents/whoami/repository",method="POST",
-                payload={"git_address":"https://github.com/example/actor-import.git"})
+            status,body=await asgi_request("/api/v1/agents/whoami/repository",method="POST",payload=payload)
             self.assertEqual(status,200,body)
             self.assertTrue(body["identity_reused"])
+            self.assertTrue(body["delivery_acknowledged"])
+            self.assertNotIn("delivery",body)
 
     async def test_sequential_runtime_changes_identity_from_queue_graph(self) -> None:
         import_status, import_body = await asgi_request(

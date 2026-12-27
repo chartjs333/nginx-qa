@@ -81,8 +81,8 @@ class RuntimeStore:
     def check_authority(self, history_path, queue_paths, scheduled_path):
         with self.registry.transaction() as con:
             values = dict(con.execute("SELECT key,value FROM authority WHERE key LIKE 'runtime_%'"))
-        if values.get("runtime_ready") != "3":
-            raise RuntimeError("runtime SQLite delivery migration required; stop writers and upgrade offline")
+        if values.get("runtime_ready") != "4":
+            raise RuntimeError("runtime SQLite mandatory ACK migration required; stop writers and upgrade offline")
         if json.loads(values["runtime_sources"]) != runtime_sources(history_path, queue_paths, scheduled_path):
             raise RuntimeError("legacy runtime sources changed after migration")
 
@@ -111,7 +111,7 @@ class RuntimeStore:
 
     def write_queues(self, queues):
         with self.registry.transaction(write=True) as con:
-            if con.execute("SELECT value FROM authority WHERE key='runtime_ready'").fetchone() in (("2",), ("3",)):
+            if con.execute("SELECT value FROM authority WHERE key='runtime_ready'").fetchone() in (("2",), ("3",), ("4",)):
                 raise RuntimeError("bulk runtime replacement forbidden on paged runtime")
             self.write_queues_in(con, queues)
 
@@ -136,7 +136,7 @@ class RuntimeStore:
 
     def write_scheduled(self, tasks):
         with self.registry.transaction(write=True) as con:
-            if con.execute("SELECT value FROM authority WHERE key='runtime_ready'").fetchone() in (("2",), ("3",)):
+            if con.execute("SELECT value FROM authority WHERE key='runtime_ready'").fetchone() in (("2",), ("3",), ("4",)):
                 raise RuntimeError("bulk runtime replacement forbidden on paged runtime")
             self.write_scheduled_in(con, tasks)
 
@@ -256,6 +256,21 @@ class RuntimeStore:
         con.execute("UPDATE authority SET value='3' WHERE key='runtime_ready'")
 
     @staticmethod
+    def upgrade_required_ack_in(con):
+        if con.execute("SELECT value FROM authority WHERE key='runtime_ready'").fetchone() != ("3",):
+            raise RuntimeError("mandatory ACK upgrade requires runtime schema version 3")
+        con.execute("CREATE INDEX runtime_delivery_receipts_task ON runtime_delivery_receipts(queue,item_id,position DESC,attempt DESC)")
+        con.execute("CREATE INDEX runtime_queue_sequential_lease ON runtime_queue_items(context_key,conversation_phone,lease_route,ack_required,queued_at,item_id)")
+        con.execute("UPDATE authority SET value='4' WHERE key='runtime_ready'")
+
+    def sequential_receipt_status(self, queue, item_id):
+        with self.registry.transaction() as con:
+            row=con.execute("""SELECT status FROM runtime_delivery_receipts
+                WHERE queue=? AND item_id=? AND route='sequential'
+                ORDER BY position DESC,attempt DESC LIMIT 1""",(queue,item_id)).fetchone()
+            return row[0] if row else None
+
+    @staticmethod
     def now_us():
         return time_key(datetime.now(timezone.utc))
 
@@ -274,16 +289,13 @@ class RuntimeStore:
     @classmethod
     def delivery_page_in(cls, con, queues, filters=None, *, lease_seconds=None,
                          route="queue", extra="", extra_params=(), **kwargs):
-        # Legacy readers cannot remove any item previously claimed reliably.
-        # Expiration is evaluated in SQL, so no requeue daemon or RAM backlog.
-        if lease_seconds is None:
-            eligible, params = "ack_required=0", ()
-        else:
-            cls._lease_seconds(lease_seconds)
-            now = cls.now_us()
-            eligible = ("ack_required=0 OR (lease_route=? AND available_after_us<=? "
-                        "AND (receipt_hash IS NULL OR lease_until_us<=?))")
-            params = (route, now, now)
+        # Every operational reader must lease. Only explicit administrative
+        # cancellation may delete an outstanding row without a receipt.
+        cls._lease_seconds(lease_seconds)
+        now = cls.now_us()
+        eligible = ("ack_required=0 OR (lease_route=? AND available_after_us<=? "
+                    "AND (receipt_hash IS NULL OR lease_until_us<=?))")
+        params = (route, now, now)
         if extra:
             eligible = "(" + extra + ") AND (" + eligible + ")"
             params = (*extra_params, *params)
@@ -316,16 +328,11 @@ class RuntimeStore:
 
     @classmethod
     def deliver_selected_in(cls, con, queue, pos, item, event, lease_seconds=None, route="queue"):
-        delivery = None
-        if lease_seconds is None:
-            cls.delete_selected_in(con,queue,pos)
-        else:
-            delivery = cls.claim_delivery_in(con,queue,pos,item,lease_seconds,route)
-            record, indexes, trigger = event
-            record.setdefault("metadata", {})["delivery_attempt"] = delivery["attempt"]
-            record["metadata"]["delivery_ack_required"] = True
-            # The existing delivery-side PASS semantics are preserved, once.
-            event = record, indexes, trigger and delivery["attempt"] == 1
+        delivery = cls.claim_delivery_in(con,queue,pos,item,lease_seconds,route)
+        record, indexes, trigger = event
+        record.setdefault("metadata", {})["delivery_attempt"] = delivery["attempt"]
+        record["metadata"]["delivery_ack_required"] = True
+        event = record, indexes, trigger and delivery["attempt"] == 1
         cls.live_history_in(con,*event)
         return delivery
 
@@ -494,6 +501,22 @@ class RuntimeStore:
             delivery=self.deliver_selected_in(con,queue,pos,item,event,lease_seconds,route)
             result=(queue,item,event[0],self.queue_count_in(con,(queue,)))
             return (*result,delivery) if delivery is not None else result
+
+    def cancel_event(self,queues,filters,event_factory,*,protect=None):
+        """Administrative cancellation is not a destructive agent read."""
+        with self.registry.transaction(write=True) as con:
+            if protect is not None:
+                guarded=self.queue_page_in(con,queues,{**filters,"scope_controlled":1},limit=1)
+                if guarded:
+                    protect(guarded[0][2])
+            rows=self.queue_page_in(con,queues,filters,limit=1)
+            if not rows:
+                return None
+            queue,pos,item=rows[0]
+            event=event_factory(queue,item)
+            self.delete_selected_in(con,queue,pos)
+            self.live_history_in(con,*event)
+            return queue,item,event[0],self.queue_count_in(con,(queue,))
 
     def remove_matching(self,queues,filters,callback,*,extra="",extra_params=()):
         results=[]

@@ -18,15 +18,7 @@ FIX REQUEST:
 - No fix needed for UC2.14 deletion flow. Excellent work on the deletion mechanism and page-level persistence! The bbox/exact coordinate limitation is noted and will be addressed separately.
 """
 
-url = "http://127.0.0.1:8025/work"
-headers = {"Content-Type": "application/json"}
-data = json.dumps(report).encode("utf-8")
 
-req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-try:
-    with urllib.request.urlopen(req) as resp:
-        print("Response Code:", resp.getcode())
-        print("Response Body:", resp.read().decode("utf-8"))
-except Exception as e:
-    print("Error POSTing:", e)
-    sys.exit(1)
+if __name__ == "__main__":
+    from tools.agent_delivery import complete_report_from_env
+    complete_report_from_env(report)
