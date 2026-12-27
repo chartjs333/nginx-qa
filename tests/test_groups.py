@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import tempfile
 import unittest
 import urllib.parse
@@ -7,6 +8,7 @@ from collections import deque
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import main
 
@@ -622,6 +624,29 @@ class GroupsApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(delivered_retry_status, {200, 201})
         self.assertEqual(delivered_retry_body["task_id"], first_body["task_id"])
         self.assertEqual(empty_status, 404)
+
+    async def test_paged_sqlite_group_claim_and_idempotent_retry(self):
+        from tools.migrate_registry_sqlite import migrate
+        from nginx_qa.transactional_registry import REGISTRY_ENV
+        root=main.git_config_path.parent
+        db=root/"registry.sqlite"
+        migrate(root,db,activate=True)
+        with patch.dict(os.environ,{REGISTRY_ENV:str(db)}), \
+             patch.object(main,"sprint_history_path",root/"project_sprints.json"), \
+             patch.object(main,"pending_sprints_path",root/"pending_project_sprints.json"):
+            await self.test_group_task_is_idempotent_and_delivered_only_to_entrypoint()
+            self.assertTrue(all(not q for q in main.queues.values()))
+
+    async def test_paged_sqlite_cycle_completion_removes_tasks(self):
+        from tools.migrate_registry_sqlite import migrate
+        from nginx_qa.transactional_registry import REGISTRY_ENV
+        root=main.git_config_path.parent
+        db=root/"registry.sqlite"
+        migrate(root,db,activate=True)
+        with patch.dict(os.environ,{REGISTRY_ENV:str(db)}), \
+             patch.object(main,"sprint_history_path",root/"project_sprints.json"), \
+             patch.object(main,"pending_sprints_path",root/"pending_project_sprints.json"):
+            await self.test_cycle_completion_cancels_pending_queue_items()
 
     async def test_empty_project_cycle_list_is_empty(self) -> None:
         status_code, body = await asgi_request(

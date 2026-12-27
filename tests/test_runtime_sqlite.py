@@ -7,6 +7,9 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import subprocess
+import sys
+from datetime import datetime,timezone,timedelta
 import unittest
 from unittest.mock import patch
 
@@ -188,6 +191,8 @@ class RuntimeTests(SQLiteFixture,unittest.IsolatedAsyncioTestCase):
         for name,value in {
             "queues":{key:deque() for key in QUEUE_NAMES},"locks":{key:asyncio.Lock() for key in QUEUE_NAMES},
             "scheduled_tasks":{},"scheduled_timer_tasks":{},"scheduled_tasks_lock":asyncio.Lock(),
+            "group_task_submission_lock":asyncio.Lock(),"git_config_lock":asyncio.Lock(),"agents_lock":asyncio.Lock(),
+            "agents_path":self.root/"agents.json","runtime_scheduler_task":None,
         }.items():
             stack.enter_context(patch.object(main,name,value))
 
@@ -213,33 +218,40 @@ class RuntimeTests(SQLiteFixture,unittest.IsolatedAsyncioTestCase):
             self.assertEqual(con.execute("PRAGMA foreign_key_check").fetchall(),[])
 
     async def test_multi_queue_failure_rolls_back_disk_and_memory(self):
-        await main.restore_runtime_state()
-        original = {"work":deque(main.queues["work"]),"test":deque(main.queues["test"])}
-        main.queues["work"].append(queue_item("new-work"))
-        main.queues["test"].append(queue_item("new-test"))
-        real = RuntimeStore.write_queues_in
-        def fail(con, queues):
-            first = next(iter(queues))
-            real(con,{first:queues[first]})
-            raise RuntimeError("injected interruption")
-        with patch.object(RuntimeStore,"write_queues_in",side_effect=fail):
+        ctx={"git_context_key":KEY}
+        for queue in ("worker-all","tester-all"):
+            await main.enqueue(queue,"pending",{"cycle_id":"multi"},git_context=ctx)
+        self.assertTrue(all(not q for q in main.queues.values()))
+        before=[self.runtime.read_queue(name) for name in ("worker-all","tester-all")]
+        real=RuntimeStore.live_history_in
+        calls=0
+        def fail(con,*args):
+            nonlocal calls
+            calls+=1
+            if calls==2:
+                raise RuntimeError("injected interruption")
+            return real(con,*args)
+        with patch.object(RuntimeStore,"live_history_in",side_effect=fail):
             with self.assertRaisesRegex(RuntimeError,"injected"):
-                await main.persist_queue_mutations_locked({"work","test"},original)
-        self.assertEqual(main.queues["work"],original["work"])
-        self.assertEqual(main.queues["test"],original["test"])
-        self.assertEqual(self.runtime.read_queue("work"),[queue_item("initial")])
-        self.assertEqual(self.runtime.read_queue("test"),[])
+                await main.remove_queued_cycle_items("multi")
+        self.assertEqual([self.runtime.read_queue(name) for name in ("worker-all","tester-all")],before)
+        self.assertEqual(len(await main.remove_queued_cycle_items("multi")),2)
+        self.assertTrue(all(not q for q in main.queues.values()))
 
     async def test_queue_and_scheduled_task_restart_and_durable_release_receipt(self):
-        await main.restore_runtime_state()
-        self.assertIn("scheduled",main.scheduled_tasks)
-        item = queue_item("released",scheduled_release=True,scheduled_task_id="scheduled")
-        main.write_queue_runtime_state("work",[item])
-        # Simulate consumption before history append and before schedule cleanup.
-        main.write_queue_runtime_state("work",[])
-        self.assertIn("scheduled",main.read_scheduled_runtime_state())
-        await main.restore_runtime_state()
-        self.assertNotIn("scheduled",main.scheduled_tasks)
+        with patch.object(RuntimeStore,"read_queue",side_effect=AssertionError("full queue read")), \
+             patch.object(RuntimeStore,"read_scheduled",side_effect=AssertionError("full scheduled read")):
+            await main.restore_runtime_state()
+            self.assertFalse(main.scheduled_tasks)
+            self.assertFalse(main.scheduled_timer_tasks)
+            self.assertTrue(all(not q for q in main.queues.values()))
+            first=await main.release_scheduled_task("scheduled","test")
+            self.assertIsNotNone(first)
+            self.assertIsNone(await main.release_scheduled_task("scheduled","test"))
+            # Consume and restart: the durable release receipt prevents replay.
+            await main.dequeue("work",git_context={})
+            await main.dequeue("work",git_context={})
+            await main.restore_runtime_state()
         self.assertEqual(main.read_scheduled_runtime_state(),{})
         self.assertEqual(main.read_queue_runtime_state("work"),[])
         self.assertEqual(main.released_scheduled_task_ids_from_history({"scheduled"}),{"scheduled"})
@@ -253,12 +265,111 @@ class RuntimeTests(SQLiteFixture,unittest.IsolatedAsyncioTestCase):
         await main.release_scheduled_task(task_id,"test")
         self.assertNotIn(task_id,main.read_scheduled_runtime_state())
         await main.restore_runtime_state()
-        self.assertEqual(len(main.queues["worker-all"]),1)
+        self.assertEqual(len(main.queues["worker-all"]),0)
+        self.assertEqual(self.runtime.queue_count(("worker-all",)),1)
         delivered = await main.dequeue_phone_channel("worker-all","9002","2101",git_context=ctx)
         self.assertEqual(delivered["message"],"release")
         self.assertEqual(main.read_queue_runtime_state("worker-all"),[])
         self.assertIn(task_id,main.released_scheduled_task_ids_from_history({task_id}))
         self.assert_sources_unchanged()
+
+    async def test_page_counts_routing_priority_and_no_full_read(self):
+        ctx={"git_context_key":KEY}
+        ids=[]
+        for i in range(12):
+            result=await main.enqueue("worker-all",f"m-{i}",{"conversation_phone":"9002","to_phone":"2101"},git_context=ctx)
+            ids.append(result["id"])
+        await main.enqueue("worker-all","other",{"conversation_phone":"9002","to_phone":"2102"},git_context={"git_context_key":OTHER})
+        self.runtime.promote("worker-all",ids[-1])
+        with patch.object(RuntimeStore,"read_queue",side_effect=AssertionError("full queue read")):
+            first=await main.get_queues(limit=4,queue="worker-all")
+            self.assertEqual(first["queues"]["worker-all"],13)
+            self.assertEqual(first["items"]["worker-all"][0]["id"],ids[-1])
+            self.assertEqual(len(first["items"]["worker-all"]),4)
+            second=await main.get_queues(limit=4,offset=4,queue="worker-all")
+            self.assertFalse(set(i["id"] for i in first["items"]["worker-all"]) & set(i["id"] for i in second["items"]["worker-all"]))
+            delivered=await main.dequeue_phone_channel("worker-all","9002","2101",git_context=ctx)
+            self.assertEqual(delivered["id"],ids[-1])
+        self.assertEqual(self.runtime.queue_count(("worker-all",),{"context_key":OTHER}),1)
+
+    async def test_pass_trigger_persisted_and_late_schedule_not_released(self):
+        ctx={"git_context_key":KEY}
+        before=await main.schedule_message("work","before",schedule={"mode":"pass"},git_context=ctx)
+        trigger=record("pass-trigger")
+        trigger["message"]="STATUS: PASS"
+        # No notification or release happens in this simulated interrupted request.
+        main.write_history_line(trigger)
+        after=await main.schedule_message("work","after",schedule={"mode":"pass"},git_context=ctx)
+        await main.restore_runtime_state()
+        self.assertFalse(main.scheduled_tasks)
+        self.assertNotIn(before["id"],self.runtime.read_scheduled())
+        self.assertIn(after["id"],self.runtime.read_scheduled())
+        queued=self.runtime.queue_page(("work",),{"context_key":KEY},limit=10)
+        self.assertEqual([item["message"] for _,_,item in queued],["before"])
+        self.assertEqual(queued[0][2]["metadata"]["scheduled_trigger_record_id"],"pass-trigger")
+        self.assertEqual(self.runtime.released({before["id"],after["id"]}),{before["id"]})
+        page=await main.get_scheduled_tasks(limit=1)
+        self.assertEqual(len(page["tasks"]),1)
+        self.assertEqual(page["count"],2)
+        self.assertEqual(page["next_offset"],1)
+
+    async def test_protected_phone_poll_and_delete_do_not_consume(self):
+        ctx={"git_context_key":KEY}
+        queued=await main.enqueue("worker-all","controlled",{"conversation_phone":"9002","to_phone":"2101",
+            "scope_controlled":True,"assignment_id":"protected"},git_context=ctx)
+        for call in (main.dequeue_phone_channel("worker-all","9002","2101",git_context=ctx),
+                     main.delete_queued_item("worker-all",queued["id"],git_context=ctx)):
+            with self.assertRaises(main.HTTPException) as error:
+                await call
+            self.assertEqual(error.exception.status_code,409)
+        self.assertEqual(self.runtime.queue_count(("worker-all",)),1)
+
+    async def test_registry_queue_and_history_rollback_together(self):
+        ctx={"git_context_key":KEY}
+        queued=await main.enqueue("worker-all","grouped",{"group_id":"g"},git_context=ctx)
+        initial=self.registry.read_document("config")
+        def mutate(con):
+            view=main.read_git_config_view_file()
+            view.select(KEY)["project_name"]="new name"
+            main.write_git_config_file(view)
+            _,pos,item=self.runtime.queue_page_in(con,("worker-all",),{"item_id":queued["id"]},limit=1)[0]
+            self.runtime.delete_selected_in(con,"worker-all",pos)
+            self.runtime.live_history_in(con,*main.runtime_event("delivered_to_worker_phone","worker-all",item["message"],{"queue_item_id":queued["id"]},ctx))
+            raise RuntimeError("abort after nested registry, queue and journal mutation")
+        with self.assertRaisesRegex(RuntimeError,"abort"):
+            await main.call_sqlite_dispatch_atomic(self.runtime,mutate)
+        self.assertEqual(self.registry.read_document("config"),initial)
+        self.assertEqual(self.runtime.queue_count(("worker-all",)),1)
+        self.assertEqual(len(list(self.runtime.history(record_id="not-found"))),0)
+        with self.registry.transaction() as con:
+            self.assertEqual(con.execute("SELECT count(*) FROM runtime_history WHERE body_json LIKE '%delivered_to_worker_phone%'").fetchone()[0],0)
+
+    async def test_page_only_decodes_requested_payloads(self):
+        from nginx_qa import runtime_sqlite as module
+        for i in range(25):
+            await main.enqueue("work","x"*10000,git_context={"git_context_key":KEY if i%2 else OTHER})
+        actual=module._decoded;decoded=[]
+        def observe(body,digest):
+            value=actual(body,digest);decoded.append(value["id"]);return value
+        with patch.object(module,"_decoded",side_effect=observe):
+            count,rows=self.runtime.queue_listing(("work",),{"context_key":KEY},limit=3,offset=2)
+            self.assertEqual(count,12)
+            self.assertEqual(decoded,[item["id"] for _,_,item in rows])
+            self.assertEqual(len(decoded),3)
+
+    async def test_enqueue_and_release_failure_is_atomic(self):
+        ctx={"git_context_key":KEY}
+        scheduled=await main.schedule_message("work","release",schedule={"mode":"pass"},git_context=ctx)
+        with patch.object(RuntimeStore,"live_history_in",side_effect=RuntimeError("journal unavailable")):
+            with self.assertRaisesRegex(RuntimeError,"journal"):
+                await main.enqueue("work","failed",git_context=ctx)
+            with self.assertRaisesRegex(RuntimeError,"journal"):
+                await main.release_scheduled_task(scheduled["id"],"test")
+        self.assertIn(scheduled["id"],self.runtime.read_scheduled())
+        self.assertEqual(self.runtime.queue_count(("work",)),1)
+        self.assertEqual(self.runtime.released({scheduled["id"]}),set())
+        await main.release_scheduled_task(scheduled["id"],"test")
+        self.assertEqual(self.runtime.queue_count(("work",)),2)
 
     async def test_changes_to_legacy_runtime_fail_closed(self):
         self.log.write_text("{}",encoding="utf-8")
@@ -266,6 +377,132 @@ class RuntimeTests(SQLiteFixture,unittest.IsolatedAsyncioTestCase):
             main.read_history_file(10,"2026-01-01")
         with self.assertRaisesRegex(RuntimeError,"sources changed"):
             main.write_queue_runtime_state("work",[])
+
+
+WORKER_SCRIPT = r"""
+import asyncio,json,os,sys
+from pathlib import Path
+import main
+from nginx_qa.runtime_sqlite import time_key
+from datetime import datetime,timezone
+root=Path(sys.argv[1]);mode=sys.argv[2];worker=int(sys.argv[3])
+main.git_config_path=root/"port_git_map.json"
+main.history_path=root/"conversation_log.jsonl"
+main.sprint_history_path=root/"project_sprints.json"
+main.pending_sprints_path=root/"pending_project_sprints.json"
+main.agents_path=root/"agents.json"
+ctx={"git_context_key":"github.com/example/alpha"}
+async def run():
+    ids=[]
+    if mode=="produce":
+        for i in range(30):
+            result=await main.enqueue("worker-all",f"{worker}:{i}",{"conversation_phone":"9002","to_phone":"2101"},git_context=ctx)
+            ids.append(result["id"])
+    elif mode=="consume":
+        while True:
+            try:
+                result=await main.dequeue_phone_channel("worker-all","9002","2101",git_context=ctx)
+                ids.append(result["id"])
+            except main.HTTPException as exc:
+                if exc.status_code==404: break
+                raise
+    elif mode=="dedup":
+        for i in range(8):
+            result=await main.enqueue_idempotent_group_task("worker-all","9002","same",
+                {"from_phone":"0001","to_phone":"2101","request_id":"same","task_request_scope":"mp",
+                 "task_request_fingerprint":"same-fingerprint"},None,ctx)
+            ids.append(result["id"])
+    elif mode=="schedule":
+        store=main._runtime_sqlite()
+        while store.scheduled_ready_ids(time_key(datetime.now(timezone.utc)),limit=64):
+            await main.poll_sqlite_scheduler_once(store)
+    print("RESULT "+json.dumps(ids))
+asyncio.run(run())
+"""
+
+
+class MultiprocessRuntimeTests(SQLiteFixture,unittest.TestCase):
+    def workers(self,mode,n=4):
+        children=[subprocess.Popen([sys.executable,"-c",WORKER_SCRIPT,str(self.root),mode,str(i)],
+                                    stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True) for i in range(n)]
+        values=[]
+        try:
+            for child in children:
+                out,err=child.communicate(timeout=90)
+                self.assertEqual(child.returncode,0,err+out)
+                values.extend(json.loads(next(line[7:] for line in out.splitlines() if line.startswith("RESULT "))))
+        finally:
+            for child in children:
+                if child.poll() is None:
+                    child.kill();child.communicate()
+        return values
+
+    def test_four_processes_enqueue_and_take_without_loss_or_duplicates(self):
+        produced=self.workers("produce")
+        self.assertEqual(len(set(produced)),120)
+        self.assertEqual(self.runtime.queue_count(("worker-all",)),120)
+        consumed=self.workers("consume")
+        self.assertEqual(len(consumed),120)
+        self.assertEqual(set(consumed),set(produced))
+        self.assertEqual(self.runtime.queue_count(("worker-all",)),0)
+        with self.registry.transaction() as con:
+            self.assertEqual(con.execute("SELECT count(*) FROM runtime_history WHERE body_json LIKE '%delivered_to_worker_phone%'").fetchone()[0],120)
+        self.assert_sources_unchanged()
+
+    def test_four_processes_deduplicate_same_request(self):
+        ids=self.workers("dedup")
+        self.assertEqual(len(ids),32)
+        self.assertEqual(len(set(ids)),1)
+        self.assertEqual(self.runtime.queue_count(("worker-all",)),1)
+
+    def test_killed_writer_rolls_back_registry_queue_and_scheduler(self):
+        # Uncatchable process exit after SQL writes but before COMMIT.
+        code=r"""
+import os,sys
+from pathlib import Path
+import main
+root=Path(sys.argv[1])
+main.git_config_path=root/"port_git_map.json";main.history_path=root/"conversation_log.jsonl"
+main.sprint_history_path=root/"project_sprints.json";main.pending_sprints_path=root/"pending_project_sprints.json"
+main.agents_path=root/"agents.json"
+store=main._runtime_sqlite()
+def claim(con):
+    view=main.read_git_config_view_file()
+    view.select("github.com/example/alpha")["project_name"]="never committed"
+    main.write_git_config_file(view)
+    q,pos,item=store.queue_page_in(con,("work",),limit=1)[0]
+    store.delete_selected_in(con,q,pos)
+    con.execute("DELETE FROM runtime_scheduled_tasks WHERE task_id='scheduled'")
+    store.live_history_in(con,*main.runtime_event("delivered_to_backend","work",item["message"],{},{}))
+    os._exit(73)
+main.sqlite_dispatch_atomic(store,claim)
+"""
+        result=subprocess.run([sys.executable,"-c",code,str(self.root)],capture_output=True,text=True,timeout=30)
+        self.assertEqual(result.returncode,73,result.stderr)
+        self.assertEqual(self.registry.read_document("config"),self.config)
+        self.assertEqual(self.runtime.read_queue("work"),[queue_item("initial")])
+        self.assertEqual(self.runtime.read_scheduled(),{"scheduled":task("scheduled")})
+        self.assertEqual(self.runtime.queue_count(("work",)),1)
+        with self.registry.transaction() as con:
+            self.assertEqual(con.execute("PRAGMA integrity_check").fetchone()[0],"ok")
+            self.assertEqual(con.execute("SELECT count(*) FROM runtime_history").fetchone()[0],len(self.events))
+
+    def test_four_schedulers_release_overdue_tasks_once(self):
+        ids=set()
+        for i in range(137):
+            value=task(f"due-{i}")
+            value.update(schedule_mode="delay",due_at=DATE,metadata={"git_context_key":KEY})
+            self.runtime.schedule_event(value,main.runtime_event("scheduled_for_delay","work",value["message"],{"scheduled_event":"created"},{}))
+            ids.add(value["id"])
+        self.workers("schedule")
+        self.assertEqual(self.runtime.released(ids),ids)
+        with self.registry.transaction() as con:
+            self.assertEqual(con.execute("SELECT count(*) FROM runtime_scheduled_tasks").fetchone()[0],1) # original PASS task
+        self.assertEqual(self.runtime.queue_count(("work",)),138) # original queue item plus 137 releases
+        records=[item["metadata"].get("scheduled_task_id") for item in self.runtime.read_queue("work") if item["metadata"].get("scheduled_release")]
+        self.assertEqual(len(records),len(set(records)))
+        self.assertEqual(set(records),ids)
+
 
 
 class MigrationTests(unittest.TestCase):
@@ -294,6 +531,30 @@ class MigrationTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     migrate(root,root/f"bad-{n}.db",activate=True)
                 self.assertFalse((root/MARKER).exists())
+
+    def test_upgrade_paged_preserves_authoritative_rows_and_rejects_old_binary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);db=root/"registry.db"
+            write_json(root/"port_git_map.json",{"projects":{}})
+            queue_path=root/"runtime_state"/"queues"/"work.json"
+            write_json(queue_path,{"schema_version":1,"queue":"work","items":[queue_item("stale")]})
+            with patch.object(RuntimeStore,"upgrade_paged_in",return_value=None),patch.object(RuntimeStore,"check_authority",return_value=None):
+                migrate(root,db,activate=True)
+            registry=RegistryStore(db)
+            runtime=RuntimeStore(registry)
+            runtime.write_queues({"work":[queue_item("current")]})
+            runtime.write_scheduled({"current-task":task("current-task")})
+            result=migrate(root,db,upgrade_paged=True)
+            self.assertTrue(result["paged_upgraded"])
+            self.assertEqual(runtime.read_queue("work"),[queue_item("current")])
+            self.assertIn("current-task",runtime.read_scheduled())
+            self.assertIn("stale",queue_path.read_text())
+            with registry.transaction() as con:
+                self.assertEqual(con.execute("SELECT value FROM authority WHERE key='runtime_ready'").fetchone(),("2",))
+            with self.assertRaisesRegex(RuntimeError,"bulk runtime replacement"):
+                runtime.write_queues({"work":[]})
+            with self.assertRaisesRegex(RuntimeError,"version 1"):
+                migrate(root,db,upgrade_paged=True)
 
     def test_upgrade_existing_authority_does_not_reimport_stale_registry(self):
         with tempfile.TemporaryDirectory() as tmp:

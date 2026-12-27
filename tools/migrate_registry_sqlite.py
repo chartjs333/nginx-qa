@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 
 from nginx_qa.transactional_registry import MARKER, RegistryStore, source_identity, _json
-from nginx_qa.runtime_sqlite import QUEUE_NAMES, RuntimeStore, runtime_sources, _decoded
+from nginx_qa.runtime_sqlite import QUEUE_NAMES, RuntimeStore, runtime_sources, _decoded, _encoded
 
 
 def digest(path):
@@ -127,6 +127,18 @@ class ObjectStream:
                 break
             self.consume(",")
 
+    def array_values(self):
+        self.consume("[")
+        if self.peek()=="]":
+            self.consume("]")
+            return
+        while True:
+            yield self.value()
+            if self.peek()=="]":
+                self.consume("]")
+                return
+            self.consume(",")
+
     def string_key(self):
         self.buffer = self.buffer[self.pos:]
         self.pos = 0
@@ -207,32 +219,41 @@ def import_runtime(store, con, root):
     paths = [history,scheduled,*[queues[name] for name in sorted(queues)]]
     hashes = [digest(path) for path in paths]
     RuntimeStore.install(con)
+    # Stream legacy queues and tasks one record at a time. Schema fields
+    # may occur after the arrays, so validate metadata before committing.
+    def import_array(path,field,consume,expected_header):
+        if not path.exists():
+            return
+        with path.open("r",encoding="utf-8") as file:
+            parser=ObjectStream(file);header={};found=False
+            for key in parser.object_keys():
+                if key==field:
+                    found=True
+                    for index,value in enumerate(parser.array_values()):
+                        consume(index,value)
+                else:
+                    header[key]=parser.value()
+            if parser.peek() or not found or any(header.get(k)!=v for k,v in expected_header.items()):
+                raise ValueError("invalid legacy runtime schema")
+
     for name,path in queues.items():
-        raw = strict_load(path, {"schema_version":app.RUNTIME_STATE_SCHEMA_VERSION,"queue":name,"items":[]})
-        if raw.get("schema_version") != app.RUNTIME_STATE_SCHEMA_VERSION or raw.get("queue") != name or not isinstance(raw.get("items"),list):
-            raise ValueError("invalid legacy queue schema")
-        items = [app.validate_persisted_queue_item(item,name) for item in raw["items"]]
-        RuntimeStore.write_queues_in(con,{name:items})
-        restored = [_decoded(body,d) for body,d in con.execute(
-            "SELECT body_json,body_sha256 FROM runtime_queue_items WHERE queue=? ORDER BY position",(name,))]
-        if restored != items:
-            raise RuntimeError("queue migration round-trip mismatch")
-        del raw, items, restored
-    raw = strict_load(scheduled,{"schema_version":app.RUNTIME_STATE_SCHEMA_VERSION,"tasks":[]})
-    if raw.get("schema_version") != app.RUNTIME_STATE_SCHEMA_VERSION or not isinstance(raw.get("tasks"),list):
-        raise ValueError("invalid legacy scheduled task schema")
-    tasks = {}
-    for value in raw["tasks"]:
-        task = app.validate_persisted_scheduled_task(value)
-        key = str(task["id"])
-        if key in tasks:
+        def queue_row(pos,value):
+            item=app.validate_persisted_queue_item(value,name)
+            body,sha=_encoded(item)
+            con.execute("INSERT INTO runtime_queue_items VALUES(?,?,?,?)",(name,pos,body,sha))
+            row=con.execute("SELECT body_json,body_sha256 FROM runtime_queue_items WHERE queue=? AND position=?",(name,pos)).fetchone()
+            if _decoded(*row)!=item:
+                raise RuntimeError("queue migration round-trip mismatch")
+        import_array(path,"items",queue_row,{"schema_version":app.RUNTIME_STATE_SCHEMA_VERSION,"queue":name})
+    def task_row(_,value):
+        task=app.validate_persisted_scheduled_task(value)
+        body,sha=_encoded(task);key=task["id"]
+        if con.execute("SELECT 1 FROM runtime_scheduled_tasks WHERE task_id=?",(key,)).fetchone():
             raise ValueError("duplicate scheduled task id")
-        tasks[key] = task
-    RuntimeStore.write_scheduled_in(con,tasks)
-    if {key:_decoded(body,d) for key,body,d in con.execute(
-            "SELECT task_id,body_json,body_sha256 FROM runtime_scheduled_tasks")} != tasks:
-        raise RuntimeError("scheduled task migration round-trip mismatch")
-    del raw, tasks
+        con.execute("INSERT INTO runtime_scheduled_tasks VALUES(?,?,?)",(key,body,sha))
+        if _decoded(*con.execute("SELECT body_json,body_sha256 FROM runtime_scheduled_tasks WHERE task_id=?",(key,)).fetchone())!=task:
+            raise RuntimeError("scheduled task migration round-trip mismatch")
+    import_array(scheduled,"tasks",task_row,{"schema_version":app.RUNTIME_STATE_SCHEMA_VERSION})
     count = 0
     expected = hashlib.sha256()
     if history.exists():
@@ -260,7 +281,7 @@ def import_runtime(store, con, root):
     return hashes, count
 
 
-def migrate(root, database, *, activate=False, upgrade_runtime=False):
+def migrate(root, database, *, activate=False, upgrade_runtime=False, upgrade_paged=False):
     root, database = Path(root).resolve(), Path(database).resolve()
     config, history = root / "port_git_map.json", root / "project_sprints.json"
     pending = root / "pending_project_sprints.json"
@@ -273,7 +294,26 @@ def migrate(root, database, *, activate=False, upgrade_runtime=False):
     identity_before = source_identity(config,history,pending)
     hashes_before = [digest(config),digest(history),digest(pending)]
     store = RegistryStore(database)
-    if upgrade_runtime:
+    if upgrade_paged:
+        if activate or upgrade_runtime:
+            raise ValueError("paged upgrade is independent and uses the existing marker")
+        if not marker.is_file() or strict_load(marker,{}) != {"format":"registry-v1","database":str(store.path)}:
+            raise RuntimeError("existing registry authority marker required")
+        store.check_authority(config,history,pending)
+        with store.transaction(write=True) as con:
+            values = dict(con.execute("SELECT key,value FROM authority WHERE key LIKE 'runtime_%'"))
+            if values.get("runtime_ready") != "1":
+                raise RuntimeError("paged runtime upgrade requires runtime schema version 1")
+            if json.loads(values["runtime_sources"]) != runtime_sources(runtime_history,queue_paths,scheduled):
+                raise RuntimeError("legacy runtime sources changed after migration")
+            RuntimeStore.upgrade_paged_in(con)
+            if json.loads(values["runtime_sources"]) != runtime_sources(runtime_history,queue_paths,scheduled):
+                raise RuntimeError("legacy runtime sources changed during upgrade")
+            if source_identity(config,history,pending) != identity_before or hashes_before != [digest(config),digest(history),digest(pending)]:
+                raise RuntimeError("legacy registry sources changed during upgrade")
+            count = con.execute("SELECT count(*) FROM runtime_history").fetchone()[0]
+            runtime_hashes = [digest(path) for path in [runtime_history,scheduled,*[queue_paths[name] for name in sorted(queue_paths)]]]
+    elif upgrade_runtime:
         if activate:
             raise ValueError("upgrade uses the existing authority marker")
         if not marker.is_file() or strict_load(marker,{}) != {"format":"registry-v1","database":str(store.path)}:
@@ -284,6 +324,7 @@ def migrate(root, database, *, activate=False, upgrade_runtime=False):
                 raise RuntimeError("runtime migration already completed")
             store.install_views(con)
             runtime_hashes,count = import_runtime(store,con,root)
+            RuntimeStore.upgrade_paged_in(con)
             if source_identity(config,history,pending) != identity_before or hashes_before != [digest(config),digest(history),digest(pending)]:
                 raise RuntimeError("legacy registry sources changed during upgrade")
     else:
@@ -299,6 +340,7 @@ def migrate(root, database, *, activate=False, upgrade_runtime=False):
             for kind,path in (("config",config),("history",history),("pending",pending)):
                 import_registry_document(store,con,kind,path)
             runtime_hashes,count = import_runtime(store,con,root)
+            RuntimeStore.upgrade_paged_in(con)
             if source_identity(config,history,pending) != identity_before or hashes_before != [digest(config),digest(history),digest(pending)]:
                 raise RuntimeError("legacy registry files changed during migration")
             con.execute("INSERT INTO authority VALUES('sources',?)",(_json(identity_before),))
@@ -313,7 +355,7 @@ def migrate(root, database, *, activate=False, upgrade_runtime=False):
             os.fsync(file.fileno())
     return {"database":str(store.path),"source_sha256":hashes_before,
             "runtime_source_sha256":runtime_hashes,"history_records":count,
-            "round_trip_verified":True,"marker_created":activate,"runtime_upgraded":upgrade_runtime,
+            "round_trip_verified":True,"marker_created":activate,"runtime_upgraded":upgrade_runtime,"paged_upgraded":upgrade_paged,
             "legacy_files_untouched":True}
 
 
@@ -325,8 +367,9 @@ def main():
                         help="confirm every writer is stopped and verified backups exist")
     parser.add_argument("--activate",action="store_true",help="create authority marker in offline root")
     parser.add_argument("--upgrade-runtime",action="store_true",help="extend an existing v1 DB without replaying legacy registry")
+    parser.add_argument("--upgrade-paged",action="store_true",help="upgrade authoritative runtime v1 rows without replaying legacy files")
     args=parser.parse_args()
-    print(json.dumps(migrate(args.root,args.database,activate=args.activate,upgrade_runtime=args.upgrade_runtime),indent=2))
+    print(json.dumps(migrate(args.root,args.database,activate=args.activate,upgrade_runtime=args.upgrade_runtime,upgrade_paged=args.upgrade_paged),indent=2))
 
 
 if __name__ == "__main__":

@@ -14,6 +14,9 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import threading
+
+_registry_atomic = threading.local()
 
 from .checkpoint_store import canonical, install_checkpoint_schema, put_record, read_record
 from .execution_observability import (append_execution_checkpoint, checkpoint_payload,
@@ -176,7 +179,40 @@ class RegistryStore:
         return con
 
     @contextmanager
+    def atomic(self):
+        """Join same-thread registry/runtime writes into one SQLite transaction.
+        The caller must acquire every legacy file lock BEFORE entering.
+        """
+        if getattr(_registry_atomic, "connection", None) is not None:
+            raise RuntimeError("nested registry atomic transaction")
+        with self.transaction(write=True) as con:
+            _registry_atomic.connection = (self.path, con)
+            try:
+                yield con
+            finally:
+                _registry_atomic.connection = None
+
+    @contextmanager
     def transaction(self, *, write=False, create=False):
+        active = getattr(_registry_atomic, "connection", None)
+        if active is not None:
+            if active[0] != self.path:
+                raise RuntimeError("cannot join a different registry authority")
+            con = active[1]
+            if write:
+                # An inner exception can be handled without committing a
+                # partial inner mutation to the outer transaction.
+                con.execute("SAVEPOINT registry_nested")
+                try:
+                    yield con
+                    con.execute("RELEASE registry_nested")
+                except BaseException:
+                    con.execute("ROLLBACK TO registry_nested")
+                    con.execute("RELEASE registry_nested")
+                    raise
+            else:
+                yield con
+            return
         with closing(self.connect(create=create)) as con:
             con.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             try:

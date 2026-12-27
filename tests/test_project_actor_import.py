@@ -1586,6 +1586,32 @@ class ProjectActorImportTests(unittest.IsolatedAsyncioTestCase):
             stored[main.PROJECTS_KEY][second_context],
         )
 
+    async def test_paged_sqlite_sequential_identity_claim(self):
+        from tools.migrate_registry_sqlite import migrate
+        from nginx_qa.transactional_registry import REGISTRY_ENV
+        root=main.git_config_path.parent
+        db=root/"registry.sqlite"
+        migrate(root,db,activate=True)
+        with patch.dict(os.environ,{REGISTRY_ENV:str(db)}):
+            import_status,import_body=await asgi_request(
+                f"/api/v1/projects/{self.PROJECT_PHONE}/agents/import",method="POST",
+                payload={"project_id":self.PROJECT_PHONE,"git_address":"https://github.com/example/actor-import.git",
+                    "agents":{"overwrite":True,"assignment_mode":"sequential",
+                              "items":[{"id":"paged-agent","name":"Paged Agent","phone":"2121","tasks":["SQLite identity task"]}]}})
+            self.assertEqual(import_status,201,import_body)
+            self.assertEqual(main._runtime_sqlite().queue_count(("worker-all",)),1)
+            self.assertEqual(len(main.queues["worker-all"]),0)
+            status,body=await asgi_request("/api/v1/agents/whoami/repository",method="POST",
+                payload={"git_address":"https://github.com/example/actor-import.git"})
+            self.assertEqual(status,200,body)
+            self.assertEqual(body["agent"]["id"],"paged-agent")
+            self.assertIn("SQLite identity task",body["active_task"]["message"])
+            self.assertEqual(main._runtime_sqlite().queue_count(("worker-all",)),0)
+            status,body=await asgi_request("/api/v1/agents/whoami/repository",method="POST",
+                payload={"git_address":"https://github.com/example/actor-import.git"})
+            self.assertEqual(status,200,body)
+            self.assertTrue(body["identity_reused"])
+
     async def test_sequential_runtime_changes_identity_from_queue_graph(self) -> None:
         import_status, import_body = await asgi_request(
             f"/api/v1/projects/{self.PROJECT_PHONE}/agents/import",

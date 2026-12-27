@@ -361,7 +361,7 @@ def register_scope_api(host):
             if action in {"create", "decide"}:
                 payload = host.validate_legacy_scope_schema(payload, "scope-change-request-v1.schema.json" if action == "create" else "scope-human-decision-v1.schema.json")
             token = request.headers.get(ROLE_TOKEN_HEADER, "")
-            async with host.group_task_submission_lock:
+            async with (host.runtime_submission_barrier() if hasattr(host,"runtime_submission_barrier") else host.group_task_submission_lock):
                 runtime = await asyncio.to_thread(managed, project_id, sprint_id)
                 if runtime:
                     entry, _ = await asyncio.to_thread(project_entry, project_id)
@@ -434,7 +434,7 @@ def register_scope_api(host):
                             config[host.PROJECTS_KEY][key] = entry
                             host.write_git_config_file(config)
                         return response
-                async with host.group_task_submission_lock:
+                async with (host.runtime_submission_barrier() if hasattr(host,"runtime_submission_barrier") else host.group_task_submission_lock):
                     result = await asyncio.to_thread(parallel_ack)
             return result
         except (flow.ScopeDecisionError, LegacyScopeControlError) as exc:

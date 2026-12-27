@@ -1,7 +1,8 @@
-"""Durable legacy queue, scheduled-task and conversation-log storage.
+"""Authoritative paged runtime queues, scheduled tasks and conversation log.
 
-The caller owns the same application locks as before. All SQL mutations use
-RegistryStore.transaction; no operation touches legacy files after activation.
+Each ordinary operation is a bounded SQL read or an atomic writer transaction.
+The v1 snapshot writers exist only for offline compatibility and migration.
+No operational queue/task collection is hydrated after v2 activation.
 """
 from __future__ import annotations
 
@@ -75,8 +76,8 @@ class RuntimeStore:
     def check_authority(self, history_path, queue_paths, scheduled_path):
         with self.registry.transaction() as con:
             values = dict(con.execute("SELECT key,value FROM authority WHERE key LIKE 'runtime_%'"))
-        if values.get("runtime_ready") != "1":
-            raise RuntimeError("runtime SQLite migration required; stop writers and upgrade offline")
+        if values.get("runtime_ready") != "2":
+            raise RuntimeError("paged runtime SQLite migration required; stop writers and upgrade offline")
         if json.loads(values["runtime_sources"]) != runtime_sources(history_path, queue_paths, scheduled_path):
             raise RuntimeError("legacy runtime sources changed after migration")
 
@@ -105,13 +106,15 @@ class RuntimeStore:
 
     def write_queues(self, queues):
         with self.registry.transaction(write=True) as con:
+            if con.execute("SELECT value FROM authority WHERE key='runtime_ready'").fetchone() == ("2",):
+                raise RuntimeError("bulk runtime replacement forbidden on paged runtime")
             self.write_queues_in(con, queues)
 
     def read_queue(self, name):
         self._queue_name(name)
         with self.registry.transaction() as con:
             return [_decoded(body, digest) for body, digest in con.execute(
-                "SELECT body_json,body_sha256 FROM runtime_queue_items WHERE queue=? ORDER BY position", (name,))]
+                "SELECT body_json,body_sha256 FROM runtime_queue_items WHERE queue=? ORDER BY rank,position", (name,))]
 
     @staticmethod
     def write_scheduled_in(con, tasks):
@@ -128,12 +131,318 @@ class RuntimeStore:
 
     def write_scheduled(self, tasks):
         with self.registry.transaction(write=True) as con:
+            if con.execute("SELECT value FROM authority WHERE key='runtime_ready'").fetchone() == ("2",):
+                raise RuntimeError("bulk runtime replacement forbidden on paged runtime")
             self.write_scheduled_in(con, tasks)
 
     def read_scheduled(self):
         with self.registry.transaction() as con:
             return {key: _decoded(body, digest) for key, body, digest in con.execute(
                 "SELECT task_id,body_json,body_sha256 FROM runtime_scheduled_tasks ORDER BY task_id")}
+
+    # v2 upgrades the SQLite rows in-place offline; v1 processes reject ready=2.
+    QUEUE_COLUMNS = ("item_id","context_key","conversation_phone","to_phone","group_id",
+                     "to_agent_id","request_scope","request_id","cycle_id","scope_controlled",
+                     "queued_at","identity_kind","assignment_id","sequential_identity")
+    QUEUE_ORDER = {"fifo":"rank,position","group":"queued_at,item_id,queue,position",
+                   "sequential":"(identity_kind<>'reviewer_bootstrap'),queued_at,item_id,queue,position"}
+
+    @staticmethod
+    def _context(metadata):
+        from main import git_context_key_from_metadata
+        return git_context_key_from_metadata(metadata)
+
+    @classmethod
+    def _queue_projection(cls,item):
+        m = item["metadata"]
+        def val(key):
+            return str(m.get(key) or "").strip()
+        return (item["id"],cls._context(m),val("conversation_phone"),val("to_phone"),
+                val("group_id"),val("to_agent_id"),val("task_request_scope"),val("request_id"),
+                val("cycle_id"),int(m.get("scope_controlled") is True),item["queued_at"],
+                val("identity_kind"),val("assignment_id"),int(m.get("sequential_identity_queue") is True))
+
+    @classmethod
+    def _task_projection(cls,task):
+        due = None
+        if task["schedule_mode"] == "delay":
+            due = time_key(datetime.fromisoformat(task["due_at"].strip().replace("Z","+00:00")))
+        return task["schedule_mode"],cls._context(task["metadata"]),due,task["created_at"]
+
+    @classmethod
+    def upgrade_paged_in(cls,con):
+        if con.execute("SELECT value FROM authority WHERE key='runtime_ready'").fetchone() != ("1",):
+            raise RuntimeError("paged runtime upgrade requires runtime schema version 1")
+        con.execute("ALTER TABLE runtime_queue_items ADD COLUMN rank INTEGER NOT NULL DEFAULT 0")
+        for col in cls.QUEUE_COLUMNS:
+            kind = "INTEGER NOT NULL DEFAULT 0" if col in {"scope_controlled","sequential_identity"} else "TEXT NOT NULL DEFAULT ''"
+            con.execute(f"ALTER TABLE runtime_queue_items ADD COLUMN {col} {kind}")
+        from main import validate_persisted_queue_item,validate_persisted_scheduled_task
+        for name in QUEUE_NAMES:
+            after = -1
+            while True:
+                rows = con.execute("""SELECT position FROM runtime_queue_items
+                    WHERE queue=? AND position>? ORDER BY position LIMIT 64""",(name,after)).fetchall()
+                if not rows:
+                    break
+                for pos, in rows:
+                    body,digest=con.execute("SELECT body_json,body_sha256 FROM runtime_queue_items WHERE queue=? AND position=?",(name,pos)).fetchone()
+                    item = validate_persisted_queue_item(_decoded(body,digest),name)
+                    con.execute("UPDATE runtime_queue_items SET rank=?, "+",".join(c+"=?" for c in cls.QUEUE_COLUMNS)+
+                                " WHERE queue=? AND position=?",(pos,*cls._queue_projection(item),name,pos))
+                    sid = str(item["metadata"].get("scheduled_task_id") or "").strip()
+                    if sid:
+                        con.execute("INSERT OR IGNORE INTO runtime_release_receipts VALUES(?)",(sid,))
+                after = rows[-1][0]
+        con.execute("CREATE TABLE runtime_queue_counters(queue TEXT PRIMARY KEY,next_position INTEGER NOT NULL,item_count INTEGER NOT NULL CHECK(item_count>=0))")
+        for name in QUEUE_NAMES:
+            con.execute("INSERT INTO runtime_queue_counters VALUES(?,(SELECT COALESCE(MAX(position),-1)+1 FROM runtime_queue_items WHERE queue=?),(SELECT count(*) FROM runtime_queue_items WHERE queue=?))",(name,name,name))
+        for name,cols in (("fifo","queue,rank,position"),("context","queue,context_key,rank,position"),
+            ("phone","queue,conversation_phone,to_phone,context_key,rank,position"),
+            ("item","queue,item_id,context_key"),("group","group_id,to_agent_id,queued_at,item_id"),
+            ("group_list","group_id,queued_at,item_id"),("request","request_scope,request_id"),
+            ("cycle","cycle_id,queue,rank"),("actor","context_key,to_agent_id,to_phone"),
+            ("project","conversation_phone,context_key,queued_at,item_id")):
+            con.execute(f"CREATE INDEX runtime_queue_{name} ON runtime_queue_items({cols})")
+        for col,typ in (("mode","TEXT NOT NULL DEFAULT ''"),("context_key","TEXT NOT NULL DEFAULT ''"),
+                         ("due_us","INTEGER"),("created_at","TEXT NOT NULL DEFAULT ''"),("trigger_sequence","INTEGER")):
+            con.execute(f"ALTER TABLE runtime_scheduled_tasks ADD COLUMN {col} {typ}")
+        after = None
+        while True:
+            rows = con.execute("SELECT task_id FROM runtime_scheduled_tasks "+
+                ("WHERE task_id>? " if after is not None else "")+"ORDER BY task_id LIMIT 64",
+                (after,) if after is not None else ()).fetchall()
+            if not rows:
+                break
+            for key, in rows:
+                body,digest=con.execute("SELECT body_json,body_sha256 FROM runtime_scheduled_tasks WHERE task_id=?",(key,)).fetchone()
+                task = validate_persisted_scheduled_task(_decoded(body,digest))
+                if key != task["id"]:
+                    raise RuntimeError("scheduled task key mismatch")
+                con.execute("UPDATE runtime_scheduled_tasks SET mode=?,context_key=?,due_us=?,created_at=? WHERE task_id=?",(*cls._task_projection(task),key))
+            after = rows[-1][0]
+        for name,cols in (("due","mode,due_us,task_id"),("pass","mode,context_key,trigger_sequence,task_id"),
+                          ("trigger","trigger_sequence,task_id"),("list","context_key,created_at,task_id")):
+            con.execute(f"CREATE INDEX runtime_scheduled_{name} ON runtime_scheduled_tasks({cols})")
+        cls.reconcile_in(con)
+        con.execute("UPDATE authority SET value='2' WHERE key='runtime_ready'")
+
+    @staticmethod
+    def reconcile_in(con):
+        con.execute("DELETE FROM runtime_scheduled_tasks WHERE task_id IN (SELECT task_id FROM runtime_release_receipts)")
+
+    @staticmethod
+    def _bounded(limit):
+        if not isinstance(limit,int) or not 1<=limit<=1000:
+            raise ValueError("runtime page limit must be between 1 and 1000")
+        return limit
+
+    @classmethod
+    def _queue_where(cls,queues,filters=None,*,extra="",extra_params=()):
+        names = tuple(queues)
+        if not names:
+            raise ValueError("empty queue selection")
+        for name in names:
+            cls._queue_name(name)
+        sql = "queue IN ("+",".join("?" for _ in names)+")"
+        params = list(names)
+        for col,value in (filters or {}).items():
+            if col not in cls.QUEUE_COLUMNS and col!="position":
+                raise ValueError("unknown queue filter")
+            sql += " AND "+col+"=?"
+            params.append(value)
+        if extra:
+            sql += " AND ("+extra+")"
+            params.extend(extra_params)
+        return sql,params
+
+    @classmethod
+    def _queue_row(cls,row):
+        queue,pos,body,digest,*projection = row
+        item = _decoded(body,digest)
+        if tuple(projection) != cls._queue_projection(item):
+            raise RuntimeError("runtime queue routing projection mismatch")
+        return queue,pos,item
+
+    @classmethod
+    def queue_page_in(cls,con,queues,filters=None,*,limit=100,offset=0,order="fifo",extra="",extra_params=()):
+        where,params = cls._queue_where(queues,filters,extra=extra,extra_params=extra_params)
+        if not isinstance(offset,int) or offset<0:
+            raise ValueError("negative queue offset")
+        sql="SELECT queue,position FROM runtime_queue_items WHERE "+where+" ORDER BY "+cls.QUEUE_ORDER[order]+" LIMIT ? OFFSET ?"
+        keys=con.execute(sql,(*params,cls._bounded(limit),offset)).fetchall()
+        row_sql="SELECT queue,position,body_json,body_sha256,"+",".join(cls.QUEUE_COLUMNS)+" FROM runtime_queue_items WHERE queue=? AND position=?"
+        return [cls._queue_row(con.execute(row_sql,key).fetchone()) for key in keys]
+
+    def queue_page(self,queues,filters=None,**kwargs):
+        with self.registry.transaction() as con:
+            return self.queue_page_in(con,queues,filters,**kwargs)
+
+    @classmethod
+    def queue_count_in(cls,con,queues,filters=None):
+        where,params = cls._queue_where(queues,filters)
+        if not filters:
+            return con.execute("SELECT COALESCE(SUM(item_count),0) FROM runtime_queue_counters WHERE "+where,params).fetchone()[0]
+        return con.execute("SELECT count(*) FROM runtime_queue_items WHERE "+where,params).fetchone()[0]
+
+    def queue_count(self,queues,filters=None):
+        with self.registry.transaction() as con:
+            return self.queue_count_in(con,queues,filters)
+
+    def queue_listing(self,queues,filters=None,**kwargs):
+        with self.registry.transaction() as con:
+            return self.queue_count_in(con,queues,filters),self.queue_page_in(con,queues,filters,**kwargs)
+
+    @classmethod
+    def enqueue_in(cls,con,name,item,*,front=False):
+        cls._queue_name(name)
+        pos = con.execute("SELECT next_position FROM runtime_queue_counters WHERE queue=?",(name,)).fetchone()[0]
+        con.execute("UPDATE runtime_queue_counters SET next_position=next_position+1,item_count=item_count+1 WHERE queue=?",(name,))
+        rank = con.execute("SELECT "+("COALESCE(MIN(rank),1)-1" if front else "COALESCE(MAX(rank),-1)+1")+
+                           " FROM runtime_queue_items WHERE queue=?",(name,)).fetchone()[0]
+        body,digest = _encoded(item)
+        con.execute("INSERT INTO runtime_queue_items(queue,position,body_json,body_sha256,rank,"+
+                    ",".join(cls.QUEUE_COLUMNS)+") VALUES("+",".join("?" for _ in range(5+len(cls.QUEUE_COLUMNS)))+")",
+                    (name,pos,body,digest,rank,*cls._queue_projection(item)))
+        return pos
+
+    @classmethod
+    def delete_selected_in(cls,con,queue,pos):
+        if con.execute("DELETE FROM runtime_queue_items WHERE queue=? AND position=?",(queue,pos)).rowcount!=1:
+            raise RuntimeError("selected queue item no longer exists")
+        con.execute("UPDATE runtime_queue_counters SET item_count=item_count-1 WHERE queue=?",(queue,))
+
+    def promote(self,queue,item_id):
+        with self.registry.transaction(write=True) as con:
+            first=self.queue_page_in(con,(queue,),{"item_id":item_id},limit=1)
+            if first:
+                rank=con.execute("SELECT MIN(rank)-1 FROM runtime_queue_items WHERE queue=?",(queue,)).fetchone()[0]
+                con.execute("UPDATE runtime_queue_items SET rank=? WHERE queue=? AND position=?",(rank,queue,first[0][1]))
+
+    @classmethod
+    def live_history_in(cls,con,record,indexes,trigger_pass=False):
+        sequence=cls.append_history_in(con,record,indexes)
+        if trigger_pass:
+            context=indexes[1]
+            sql="UPDATE runtime_scheduled_tasks SET trigger_sequence=? WHERE mode='pass' AND trigger_sequence IS NULL"
+            con.execute(sql+(" AND context_key=?" if context else ""),(sequence,context) if context else (sequence,))
+        return record
+
+    def append_live_history(self,record,indexes,trigger_pass=False):
+        with self.registry.transaction(write=True) as con:
+            return self.live_history_in(con,record,indexes,trigger_pass)
+
+    def enqueue_event(self,queue,item,event,*,front=False):
+        with self.registry.transaction(write=True) as con:
+            self.enqueue_in(con,queue,item,front=front)
+            self.live_history_in(con,*event)
+            return self.queue_count_in(con,(queue,))
+
+    def take_event(self,queues,filters,event_factory,*,protect=None,order="fifo",extra="",extra_params=()):
+        with self.registry.transaction(write=True) as con:
+            if protect is not None:
+                guarded=self.queue_page_in(con,queues,{**filters,"scope_controlled":1},limit=1,extra=extra,extra_params=extra_params)
+                if guarded:
+                    protect(guarded[0][2])
+            rows=self.queue_page_in(con,queues,filters,limit=1,order=order,extra=extra,extra_params=extra_params)
+            if not rows:
+                return None
+            queue,pos,item=rows[0]
+            event=event_factory(queue,item)
+            self.delete_selected_in(con,queue,pos)
+            self.live_history_in(con,*event)
+            return queue,item,event[0],self.queue_count_in(con,(queue,))
+
+    def remove_matching(self,queues,filters,callback,*,extra="",extra_params=()):
+        results=[]
+        with self.registry.transaction(write=True) as con:
+            for name in sorted(queues):
+                while True:
+                    rows=self.queue_page_in(con,(name,),filters,limit=1,extra=extra,extra_params=extra_params)
+                    if not rows:
+                        break
+                    queue,pos,item=rows[0]
+                    summary,event=callback(queue,item)
+                    self.delete_selected_in(con,queue,pos)
+                    self.live_history_in(con,*event)
+                    results.append((summary,event[0]["id"]))
+        return results
+
+    @classmethod
+    def task_row(cls,row):
+        key,body,digest,mode,context,due,created,trigger=row
+        task=_decoded(body,digest)
+        if task["id"]!=key or cls._task_projection(task)!=(mode,context,due,created):
+            raise RuntimeError("runtime scheduled task projection mismatch")
+        return task,trigger
+
+    TASK_SELECT="SELECT task_id,body_json,body_sha256,mode,context_key,due_us,created_at,trigger_sequence FROM runtime_scheduled_tasks"
+
+    def schedule_event(self,task,event):
+        with self.registry.transaction(write=True) as con:
+            body,digest=_encoded(task)
+            con.execute("""INSERT INTO runtime_scheduled_tasks(task_id,body_json,body_sha256,mode,context_key,due_us,created_at)
+                VALUES(?,?,?,?,?,?,?)""",(task["id"],body,digest,*self._task_projection(task)))
+            self.live_history_in(con,*event)
+
+    def scheduled_listing(self,context="",*,limit=100,offset=0):
+        if not isinstance(offset,int) or offset<0:
+            raise ValueError("negative scheduled offset")
+        where=" WHERE context_key=?" if context else ""
+        params=(context,) if context else ()
+        with self.registry.transaction() as con:
+            count=con.execute("SELECT count(*) FROM runtime_scheduled_tasks"+where,params).fetchone()[0]
+            keys=con.execute("SELECT task_id FROM runtime_scheduled_tasks"+where+
+                " ORDER BY due_us IS NULL,due_us,created_at,task_id LIMIT ? OFFSET ?",(*params,self._bounded(limit),offset)).fetchall()
+            tasks=[self.task_row(con.execute(self.TASK_SELECT+" WHERE task_id=?",key).fetchone())[0] for key in keys]
+            return count,tasks
+
+    def scheduled_ready_ids(self,now_us,*,limit=64,trigger_only=False):
+        with self.registry.transaction() as con:
+            ids=[]
+            if not trigger_only:
+                ids=[r[0] for r in con.execute("""SELECT task_id FROM runtime_scheduled_tasks
+                    WHERE mode='delay' AND due_us<=? ORDER BY due_us,task_id LIMIT ?""",(now_us,max(1,self._bounded(limit)//2)))]
+            if len(ids)<limit:
+                ids.extend(r[0] for r in con.execute("""SELECT task_id FROM runtime_scheduled_tasks
+                    WHERE trigger_sequence IS NOT NULL ORDER BY trigger_sequence,task_id LIMIT ?""",(self._bounded(limit)-len(ids),)))
+            if not trigger_only and len(ids)<limit:
+                selected=set(ids)
+                for (key,) in con.execute("""SELECT task_id FROM runtime_scheduled_tasks
+                    WHERE mode='delay' AND due_us<=? ORDER BY due_us,task_id LIMIT ?""",(now_us,limit)):
+                    if key not in selected:
+                        ids.append(key)
+                        if len(ids)==limit:
+                            break
+            return ids
+
+    def transition_scheduled(self,task_id,callback,*,cancel=False,ready_at=None):
+        # A candidate ID is only a hint; re-check inside the write transaction.
+        with self.registry.transaction(write=True) as con:
+            row=con.execute(self.TASK_SELECT+" WHERE task_id=?",(task_id,)).fetchone()
+            if row is None:
+                return None
+            task,trigger_sequence=self.task_row(row)
+            if con.execute("SELECT 1 FROM runtime_release_receipts WHERE task_id=?",(task_id,)).fetchone():
+                con.execute("DELETE FROM runtime_scheduled_tasks WHERE task_id=?",(task_id,))
+                return None
+            trigger=None
+            if trigger_sequence is not None:
+                rec=con.execute("SELECT body_json,body_sha256 FROM runtime_history WHERE sequence=?",(trigger_sequence,)).fetchone()
+                if not rec:
+                    raise RuntimeError("scheduled PASS trigger record missing")
+                trigger=_decoded(*rec)
+            if ready_at is not None and not (trigger is not None or (row[5] is not None and row[5]<=ready_at)):
+                return None
+            item,event=callback(task,trigger)
+            result=None
+            if not cancel:
+                self.enqueue_in(con,task["queue"],item)
+                con.execute("INSERT INTO runtime_release_receipts VALUES(?)",(task_id,))
+                result=self.queue_count_in(con,(task["queue"],))
+            self.live_history_in(con,*event)
+            con.execute("DELETE FROM runtime_scheduled_tasks WHERE task_id=?",(task_id,))
+            return task,item,event[0],result
 
     @staticmethod
     def append_history_in(con, record, indexes, *, sequence=None):
@@ -142,13 +451,14 @@ class RuntimeStore:
         if not isinstance(record_id, str):
             record_id = None
         timestamp_us, context, scope, request, release, cycle, phone, removable = indexes
-        con.execute("""INSERT INTO runtime_history(sequence,record_id,timestamp_us,context_key,
+        inserted = con.execute("""INSERT INTO runtime_history(sequence,record_id,timestamp_us,context_key,
             request_scope,request_id,released_task_id,cycle_id,project_phone,removable,byte_size,body_json,body_sha256)
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (sequence, record_id, timestamp_us, context, scope, request, release, cycle, phone, int(removable),
              len(body.encode("utf-8")) + 1, body, digest))
         if release:
             con.execute("INSERT OR IGNORE INTO runtime_release_receipts VALUES(?)", (release,))
+        return inserted.lastrowid
 
     def append_history(self, record, indexes):
         with self.registry.transaction(write=True) as con:
@@ -226,8 +536,8 @@ class RuntimeStore:
             for body, digest, removable in con.execute(
                     "SELECT body_json,body_sha256,removable FROM runtime_history WHERE record_id=?", (record_id,)):
                 _decoded(body, digest)
-                protected |= not removable
-            deleted = con.execute("DELETE FROM runtime_history WHERE record_id=? AND removable=1", (record_id,)).rowcount > 0
+                protected |= not removable or con.execute("""SELECT 1 FROM runtime_scheduled_tasks s JOIN runtime_history h ON h.sequence=s.trigger_sequence WHERE h.record_id=? LIMIT 1""",(record_id,)).fetchone() is not None
+            deleted = con.execute("DELETE FROM runtime_history WHERE record_id=? AND removable=1 AND sequence NOT IN (SELECT trigger_sequence FROM runtime_scheduled_tasks WHERE trigger_sequence IS NOT NULL)", (record_id,)).rowcount > 0
             remaining = con.execute("SELECT count(*) FROM runtime_history").fetchone()[0]
             return {"deleted": deleted, "remaining": remaining,
                     "reason": "protected_event" if protected else "not_found"}

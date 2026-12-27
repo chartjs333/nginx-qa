@@ -1822,7 +1822,7 @@ def utc_now() -> str:
 def _write_history_line_unlocked(record: dict[str, Any]) -> None:
     store = _runtime_sqlite()
     if store is not None:
-        store.append_history(record, runtime_history_indexes(record))
+        store.append_live_history(record,runtime_history_indexes(record),should_release_scheduled_on_pass(record.get("message"),git_context_metadata_from_record(record)))
         return
     history_path.parent.mkdir(parents=True, exist_ok=True)
     with history_path.open("a", encoding="utf-8") as file:
@@ -1931,8 +1931,27 @@ def read_git_config_file() -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+_file_lock_ownership = threading.local()
+
 @contextmanager
 def interprocess_file_lock(lock_path: Path, timeout_seconds: float = 30.0):
+    canonical = lock_path.resolve()
+    held = getattr(_file_lock_ownership, "paths", None)
+    if held is None:
+        held = _file_lock_ownership.paths = set()
+    if canonical in held:
+        yield
+        return
+    with _interprocess_file_lock_impl(lock_path, timeout_seconds):
+        held.add(canonical)
+        try:
+            yield
+        finally:
+            held.remove(canonical)
+
+
+@contextmanager
+def _interprocess_file_lock_impl(lock_path: Path, timeout_seconds: float = 30.0):
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a+b") as lock_file:
         lock_file.seek(0, os.SEEK_END)
@@ -8299,7 +8318,20 @@ async def read_group_with_agents(group_id: str) -> dict[str, Any]:
             return await asyncio.to_thread(read_group_with_agents_file, group_id)
 
 
-async def queued_group_tasks(group_id: str) -> list[dict[str, Any]]:
+def group_task_snapshot(queue_name,item):
+    metadata=deepcopy(queue_item_metadata(item))
+    return {"queue":queue_name,"id":queue_item_id(item),"queued_at":queue_item_queued_at(item),
+            "message":deepcopy(queue_item_message(item)),
+            **{key:metadata.get(key) for key in ("task_id","cycle_id","request_id","connection_id","from_agent_id","to_agent_id")},
+            "metadata":metadata}
+
+
+async def queued_group_tasks(group_id: str, limit: int=100, offset: int=0) -> list[dict[str, Any]]:
+    store=await asyncio.to_thread(_runtime_sqlite)
+    if store is not None:
+        rows=await asyncio.to_thread(store.queue_page,tuple(sorted(GROUP_QUEUE_NAMES)),{"group_id":group_id},
+                                     limit=limit,offset=offset,order="group")
+        return [group_task_snapshot(queue,item) for queue,_,item in rows]
     tasks: list[dict[str, Any]] = []
     for queue_name in sorted(GROUP_QUEUE_NAMES):
         async with locks[queue_name]:
@@ -8336,6 +8368,20 @@ async def queued_group_tasks(group_id: str) -> list[dict[str, Any]]:
 
 
 async def remove_queued_cycle_items(cycle_id: str) -> list[dict[str, Any]]:
+    store=await asyncio.to_thread(_runtime_sqlite)
+    if store is not None:
+        def callback(queue,item):
+            meta=queue_item_metadata(item)
+            summary={"queue":queue,"queue_item_id":queue_item_id(item),"task_id":meta.get("task_id"),
+                     "task_node_id":meta.get("task_node_id"),"group_id":meta.get("group_id")}
+            event=runtime_event(f"removed_from_{QUEUE_DEFINITIONS[queue]['context']}_queue",queue,queue_item_message(item),
+                 {"queue_item_id":queue_item_id(item),**meta,"action":"cancelled_by_cycle_completion",
+                 "scheduled_event":"cycle_completion_cancelled"},scheduled_runtime_context({"metadata":meta}))
+            return summary,event
+        results=await durable_runtime_call(store.remove_matching,tuple(sorted(GROUP_QUEUE_NAMES)),{"cycle_id":cycle_id},callback)
+        for _,record_id in results:
+            await notify_runtime_history(await asyncio.to_thread(store.find,record_id))
+        return [summary for summary,_ in results]
     removed: list[dict[str, Any]] = []
     removed_items: list[tuple[str, Any]] = []
     acquired_queue_locks: list[asyncio.Lock] = []
@@ -8597,6 +8643,14 @@ async def find_existing_group_task_request(
     request_scope: str,
     request_id: str,
 ) -> dict[str, Any] | None:
+    store=await asyncio.to_thread(_runtime_sqlite)
+    if store is not None:
+        rows=await asyncio.to_thread(store.queue_page,tuple(sorted(GROUP_QUEUE_NAMES)),
+                          {"request_scope":request_scope,"request_id":request_id},limit=1)
+        if rows:
+            queue,_,item=rows[0]
+            return {"queue":queue,"id":queue_item_id(item) or "","metadata":deepcopy(queue_item_metadata(item)),"state":"queued"}
+        return await asyncio.to_thread(persisted_group_task_request,request_scope,request_id)
     for candidate_queue in sorted(GROUP_QUEUE_NAMES):
         async with locks[candidate_queue]:
             for item in queues[candidate_queue]:
@@ -8645,7 +8699,7 @@ def deduplicated_group_task_result(
         "status": existing.get("state") or "queued",
         "queue": existing_queue,
         "id": existing.get("id"),
-        "size": len(queues.get(existing_queue, [])),
+        "size": store.queue_count((existing_queue,)) if (store := _runtime_sqlite()) is not None else len(queues.get(existing_queue, [])),
         "deduplicated": True,
         "metadata": deepcopy(existing_metadata)
         if isinstance(existing_metadata, dict)
@@ -8678,7 +8732,8 @@ async def enqueue_idempotent_group_task(
 
     acquired_submission_lock = False
     if not submission_lock_held:
-        await group_task_submission_lock.acquire()
+        submission_barrier = runtime_submission_barrier()
+        await submission_barrier.__aenter__()
         acquired_submission_lock = True
     try:
         existing = await find_existing_group_task_request(
@@ -8706,7 +8761,7 @@ async def enqueue_idempotent_group_task(
         return queued
     finally:
         if acquired_submission_lock:
-            group_task_submission_lock.release()
+            await submission_barrier.__aexit__(None, None, None)
 
 
 def entrypoint_binding_for_group(group: dict[str, Any]) -> dict[str, Any]:
@@ -8893,7 +8948,7 @@ async def enqueue_external_group_task(
         if isinstance(task_template, dict) and "agents" in task_template
         else None
     )
-    async with group_task_submission_lock:
+    async with runtime_submission_barrier():
         initial_group_data = await read_group_with_agents(group_id)
         initial_components = external_group_task_components(
             initial_group_data,
@@ -9392,7 +9447,7 @@ def queue_graph_scope_handoff_transaction(project_id: str, metadata: dict[str, A
 
 
 async def enqueue_scope_aware_phone_channel(queue_name: str, conversation_phone: str, message: Any, metadata: dict[str, Any], port: int | None, git_context: dict[str, Any] | None, supplied_role_token: str) -> dict[str, Any]:
-    async with group_task_submission_lock:
+    async with runtime_submission_barrier():
         await asyncio.to_thread(parallel_scope_raw_channel_guard, conversation_phone, str(metadata.get("from_phone") or ""), True)
         metadata = deepcopy(metadata)
         metadata["scope_handoff_fingerprint"] = scope_canonical_json_sha256({"queue": queue_name, "message": message, "metadata": metadata})
@@ -9416,7 +9471,7 @@ async def enqueue_group_connection_task(
     port: int | None,
     supplied_role_token: str = "",
 ) -> dict[str, Any]:
-    async with group_task_submission_lock:
+    async with runtime_submission_barrier():
         # Keep the project mutation lock until the queue item is committed.
         async with git_config_lock:
             async with agents_lock:
@@ -9456,12 +9511,64 @@ async def enqueue_group_connection_task(
             return result
 
 
+def sqlite_dispatch_atomic(store, callback):
+    # Lock ordering is dispatch barrier -> config -> agents -> SQLite writer.
+    # RegistryStore.atomic joins the nested registry writer to that transaction.
+    with git_config_file_lock(), agents_file_lock(), store.registry.atomic() as con:
+        return callback(con)
+
+
+async def call_sqlite_dispatch_atomic(store, callback):
+    async with git_config_lock:
+        async with agents_lock:
+            return await durable_runtime_call(sqlite_dispatch_atomic,store,callback)
+
+
 async def dequeue_group_agent_task(
     group_id: str,
     agent_id: str,
     port: int | None,
     supplied_role_token: str = "",
 ) -> dict[str, Any]:
+    store=await asyncio.to_thread(_runtime_sqlite)
+    if store is not None:
+        async with runtime_submission_barrier():
+            def claim(con):
+                current=read_group_with_agents_file(group_id)
+                current_group=current["group"]
+                current_assignment=current["project_entry"].get(PROJECT_AGENT_ASSIGNMENT_KEY) or {}
+                if current_assignment.get("mode")=="sequential" and current_assignment.get("scope_control"):
+                    raise HTTPException(409,detail={"error":"SCOPE_GOVERNED_WHOAMI_REQUIRED"})
+                ensure_group_accepts_tasks(current_group)
+                if not any(isinstance(binding,dict) and str(binding.get("agent_id") or "").strip()==agent_id
+                           for binding in current_group.get("agents",[])):
+                    raise HTTPException(404,detail={"error":"agent_not_in_group","group_id":group_id,"agent_id":agent_id})
+                rows=store.queue_page_in(con,tuple(sorted(GROUP_QUEUE_NAMES)),
+                        {"group_id":group_id,"to_agent_id":agent_id},limit=1,order="group")
+                if not rows:
+                    return None
+                queue,pos,item=rows[0]
+                scope=parallel_scope_claim_transaction(str(current_group["project_phone"]),agent_id,queue,item,supplied_role_token,utc_now())
+                meta=deepcopy(queue_item_metadata(item))
+                event=runtime_event(QUEUE_DEFINITIONS[queue]["get_event"],queue,queue_item_message(item),
+                    {"queue_item_id":queue_item_id(item),**meta},group_git_context_for_queue(current))
+                store.delete_selected_in(con,queue,pos)
+                store.live_history_in(con,*event)
+                return queue,item,scope,event[0]
+            try:
+                result=await call_sqlite_dispatch_atomic(store,claim)
+            except LegacyScopeControlError as exc:
+                raise_legacy_scope_control_error(exc)
+            if result is None:
+                raise HTTPException(404,detail="No queued group task for this agent")
+            delivered_queue,delivered_item,claimed_scope,record=result
+            await notify_runtime_history(record,port)
+            metadata=deepcopy(queue_item_metadata(delivered_item))
+            return {**claimed_scope,"message":queue_item_message(delivered_item),"id":queue_item_id(delivered_item),
+                "queue":delivered_queue,"group_id":group_id,"agent_id":agent_id,
+                **{key:metadata.get(key) for key in ("cycle_id","task_id","task_node_id","parent_task_id","parent_task_node_id")},
+                "metadata":metadata}
+
     group_data = await read_group_with_agents(group_id)
     group = group_data["group"]
     group_assignment = group_data["project_entry"].get(PROJECT_AGENT_ASSIGNMENT_KEY) or {}
@@ -9487,7 +9594,7 @@ async def dequeue_group_agent_task(
     # The same barrier is used by request-id submission. Keep it until the
     # delivered history record is durable so a concurrent retry cannot mistake
     # the short queue-to-history transition for a lost task.
-    async with group_task_submission_lock:
+    async with runtime_submission_barrier():
         delivered_item: Any | None = None
         delivered_queue = ""
         queue_names = sorted(GROUP_QUEUE_NAMES)
@@ -9867,23 +9974,9 @@ def metadata_with_git_context(
     return merged
 
 
-async def append_history(
-    event: str,
-    queue_name: str,
-    message: Any,
-    metadata: dict[str, Any] | None = None,
-    port: int | None = None,
-    git_context: dict[str, Any] | None = None,
-) -> dict[str, Any]:
+def runtime_event(event, queue_name, message, metadata, history_git_context):
     queue_meta = queue_definition(queue_name)
-    submitted_metadata = {
-        key: value for key, value in (metadata or {}).items() if value is not None
-    }
-    history_git_context = (
-        {key: value for key, value in git_context.items() if value is not None}
-        if git_context is not None
-        else await git_context_for_port(port)
-    )
+    submitted_metadata = {key:value for key,value in (metadata or {}).items() if value is not None}
     enriched_metadata = metadata_with_git_context(
         {
             "route": queue_meta["route"],
@@ -9908,19 +10001,34 @@ async def append_history(
         "message": message,
         "metadata": enriched_metadata,
     }
-    async with history_lock:
-        await asyncio.to_thread(write_history_line, record)
+    return record, runtime_history_indexes(record), should_release_scheduled_on_pass(message, enriched_metadata)
+
+
+async def notify_runtime_history(record, port=None, *, process_pass=True):
     try:
         await maybe_forward_history_record_to_telegram(record)
     except Exception as exc:
-        # History persistence and queue delivery must remain available even if
-        # Telegram or its project setting cannot be read temporarily.
-        print(
-            "Telegram history forwarding failed for record "
-            f"{record.get('id')}: {type(exc).__name__}"
-        )
-    if should_release_scheduled_on_pass(message, enriched_metadata):
-        await release_pass_scheduled_tasks(record, port)
+        print("Telegram history forwarding failed for record "
+              f"{record.get('id')}: {type(exc).__name__}")
+    if process_pass and should_release_scheduled_on_pass(record.get("message"),git_context_metadata_from_record(record)):
+        await release_pass_scheduled_tasks(record,port)
+
+
+async def append_history(
+    event: str, queue_name: str, message: Any,
+    metadata: dict[str, Any] | None = None, port: int | None = None,
+    git_context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    history_git_context = ({key:value for key,value in git_context.items() if value is not None}
+                           if git_context is not None else await git_context_for_port(port))
+    record, indexes, trigger = runtime_event(event,queue_name,message,metadata,history_git_context)
+    store = await asyncio.to_thread(_runtime_sqlite)
+    if store is not None:
+        await durable_runtime_call(store.append_live_history,record,indexes,trigger)
+    else:
+        async with history_lock:
+            await asyncio.to_thread(write_history_line,record)
+    await notify_runtime_history(record,port)
     return record
 
 
@@ -12724,6 +12832,46 @@ def _runtime_sqlite():
     return store
 
 
+async def durable_runtime_call(fn, *args, **kwargs):
+    """Cancellation must not release a barrier while its SQL write is running."""
+    pending = asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs))
+    cancelled = False
+    while not pending.done():
+        try:
+            await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            cancelled = True
+    result = pending.result()
+    if cancelled:
+        raise asyncio.CancelledError()
+    return result
+
+
+@asynccontextmanager
+async def runtime_submission_barrier():
+    async with group_task_submission_lock:
+        store = await asyncio.to_thread(_runtime_sqlite)
+        if store is None:
+            yield
+            return
+        lock_path = store.registry.path.with_name(store.registry.path.name + ".dispatch.lock")
+        cm = _interprocess_file_lock_impl(lock_path)
+        pending = asyncio.create_task(asyncio.to_thread(cm.__enter__))
+        cancelled = False
+        while not pending.done():
+            try:
+                await asyncio.shield(pending)
+            except asyncio.CancelledError:
+                cancelled = True
+        pending.result()
+        try:
+            if cancelled:
+                raise asyncio.CancelledError()
+            yield
+        finally:
+            await durable_runtime_call(cm.__exit__, None, None, None)
+
+
 def runtime_history_indexes(record):
     """Use the application's canonical filters when importing and appending."""
     from nginx_qa.runtime_sqlite import time_key
@@ -13056,12 +13204,74 @@ async def delayed_release_task(task_id: str, delay_seconds: float) -> None:
         return
 
 
+_RUNTIME_PAGE_LIMIT = 100
+_RUNTIME_SCHEDULER_BATCH = 64
+runtime_scheduler_task: asyncio.Task[Any] | None = None
+
+
+def scheduled_runtime_context(task):
+    metadata = task["metadata"]
+    return {key:metadata[key] for key in ("fastapi_port","project_name","git_context_key","git_address",
+                  "git_commit","git_commit_short","git_branch","git_error") if metadata.get(key) is not None}
+
+
+async def release_sqlite_scheduled(store,task_id,reason,trigger_record=None,port=None,*,ready_at=None):
+    def create(task,stored_trigger):
+        trigger = stored_trigger or trigger_record
+        metadata = {**task["metadata"],"submitted_via":"scheduled_release","scheduled_release":True,
+                    "scheduled_task_id":task_id,"scheduled_mode":task["schedule_mode"],
+                    "scheduled_created_at":task["created_at"],"scheduled_due_at":task.get("due_at"),
+                    "scheduled_release_reason":("status_pass" if stored_trigger else reason)}
+        if trigger is not None:
+            metadata.update(scheduled_trigger_record_id=trigger.get("id"),scheduled_trigger_event=trigger.get("event"),
+                            scheduled_trigger_queue=trigger.get("queue"))
+        context=scheduled_runtime_context(task)
+        item=make_queue_item(task["message"],metadata_with_git_context(metadata,context))
+        event=runtime_event(queue_definition(task["queue"])["post_event"],task["queue"],task["message"],
+                            {"queue_item_id":item["id"],**metadata},context)
+        return item,event
+    result=await durable_runtime_call(store.transition_scheduled,task_id,create,ready_at=ready_at)
+    if result is None:
+        return None
+    task,item,record,size=result
+    await notify_runtime_history(record,port,process_pass=False)
+    return {"status":"queued","queue":task["queue"],"id":item["id"],"size":size}
+
+
+async def poll_sqlite_scheduler_once(store,*,trigger_only=False):
+    from nginx_qa.runtime_sqlite import time_key
+    now=time_key(datetime.now(timezone.utc))
+    ids=await asyncio.to_thread(store.scheduled_ready_ids,now,limit=_RUNTIME_SCHEDULER_BATCH,trigger_only=trigger_only)
+    results=[]
+    for task_id in ids:
+        result=await release_sqlite_scheduled(store,task_id,"delay_elapsed",ready_at=now)
+        if result is not None:
+            results.append(result)
+    return results
+
+
+async def sqlite_scheduler_loop(store):
+    while True:
+        try:
+            released=await poll_sqlite_scheduler_once(store)
+            await asyncio.sleep(0 if len(released)==_RUNTIME_SCHEDULER_BATCH else 0.5)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # Durable candidates remain eligible for retry after transient errors.
+            print(f"SQLite scheduler poll failed: {type(exc).__name__}")
+            await asyncio.sleep(0.5)
+
+
 async def release_scheduled_task(
     task_id: str,
     reason: str,
     trigger_record: dict[str, Any] | None = None,
     port: int | None = None,
 ) -> dict[str, Any] | None:
+    store = await asyncio.to_thread(_runtime_sqlite)
+    if store is not None:
+        return await release_sqlite_scheduled(store,task_id,reason,trigger_record,port)
     async with scheduled_tasks_lock:
         task = scheduled_tasks.pop(task_id, None)
         timer = scheduled_timer_tasks.pop(task_id, None)
@@ -13139,6 +13349,11 @@ async def release_pass_scheduled_tasks(
     trigger_record: dict[str, Any],
     port: int | None = None,
 ) -> list[dict[str, Any]]:
+    store = await asyncio.to_thread(_runtime_sqlite)
+    if store is not None:
+        # The durable trigger was recorded with the event already. Process one
+        # bounded batch immediately; the shared scheduler drains any remainder.
+        return await poll_sqlite_scheduler_once(store,trigger_only=True)
     async with scheduled_tasks_lock:
         trigger_context_key = git_context_key_from_metadata(
             git_context_metadata_from_record(trigger_record)
@@ -13210,6 +13425,19 @@ async def schedule_message(
     else:
         task["trigger_text"] = "STATUS: PASS"
 
+    store = await asyncio.to_thread(_runtime_sqlite)
+    if store is not None:
+        history_context = git_context if git_context is not None else await git_context_for_port(port)
+        # The scheduled task carries the same routing context as its creation.
+        task["metadata"] = metadata_with_git_context(task["metadata"],history_context)
+        event = runtime_event("scheduled_for_delay" if mode=="delay" else "scheduled_waiting_for_pass",
+            queue_name,message,{**(metadata or {}),"scheduled_event":"created","scheduled_task_id":task_id,
+            "scheduled_mode":mode,"scheduled_due_at":task.get("due_at"),"scheduled_delay_minutes":task.get("delay_minutes"),
+            "scheduled_trigger_text":task.get("trigger_text")},history_context)
+        await durable_runtime_call(store.schedule_event,task,event)
+        await notify_runtime_history(event[0],port)
+        return {"status":"scheduled","queue":queue_name,"id":task_id,"task":scheduled_task_snapshot(task)}
+
     async with scheduled_tasks_lock:
         scheduled_tasks[task_id] = task
         if mode == "delay":
@@ -13248,6 +13476,10 @@ async def schedule_message(
 
 
 async def list_scheduled_tasks(git_context_key: str | None = None) -> list[dict[str, Any]]:
+    store=await asyncio.to_thread(_runtime_sqlite)
+    if store is not None:
+        _,page=await asyncio.to_thread(store.scheduled_listing,git_context_key or "",limit=_RUNTIME_PAGE_LIMIT)
+        return [scheduled_task_snapshot(task) for task in page]
     async with scheduled_tasks_lock:
         tasks = [
             scheduled_task_snapshot(task)
@@ -13272,6 +13504,19 @@ async def cancel_scheduled_task(
     task_id: str,
     port: int | None = None,
 ) -> dict[str, Any]:
+    store=await asyncio.to_thread(_runtime_sqlite)
+    if store is not None:
+        def cancel_event(task,trigger):
+            event=runtime_event("scheduled_cancelled",task["queue"],task["message"],
+                                {**task["metadata"],"scheduled_event":"cancelled","scheduled_task_id":task_id,
+                                 "scheduled_mode":task["schedule_mode"]},scheduled_runtime_context(task))
+            return None,event
+        result=await durable_runtime_call(store.transition_scheduled,task_id,cancel_event,cancel=True)
+        if result is None:
+            raise HTTPException(404,detail="Scheduled task not found")
+        task,_,record,_=result
+        await notify_runtime_history(record,port)
+        return {"status":"cancelled","id":task_id,"queue":task["queue"],"task":scheduled_task_snapshot(task)}
     async with scheduled_tasks_lock:
         task = scheduled_tasks.pop(task_id, None)
         timer = scheduled_timer_tasks.pop(task_id, None)
@@ -13355,6 +13600,16 @@ def released_scheduled_task_ids_from_history(task_ids: set[str]) -> set[str]:
 
 
 async def restore_runtime_state() -> None:
+    global runtime_scheduler_task
+    store=await asyncio.to_thread(_runtime_sqlite)
+    if store is not None:
+        await shutdown_runtime_state()
+        for name in QUEUE_DEFINITIONS:
+            queues[name].clear()
+        scheduled_tasks.clear()
+        await poll_sqlite_scheduler_once(store)
+        runtime_scheduler_task=asyncio.create_task(sqlite_scheduler_loop(store))
+        return
     restored_queues = {
         queue_name: await asyncio.to_thread(read_queue_runtime_state, queue_name)
         for queue_name in sorted(QUEUE_DEFINITIONS)
@@ -13403,6 +13658,12 @@ async def restore_runtime_state() -> None:
 
 
 async def shutdown_runtime_state() -> None:
+    global runtime_scheduler_task
+    if runtime_scheduler_task is not None:
+        task=runtime_scheduler_task
+        runtime_scheduler_task=None
+        task.cancel()
+        await asyncio.gather(task,return_exceptions=True)
     async with scheduled_tasks_lock:
         timers = list(scheduled_timer_tasks.values())
         scheduled_timer_tasks.clear()
@@ -24696,6 +24957,9 @@ ${question}`;
       await refreshQueues();
     }
 
+    let runtimeQueuePagePhone = "", runtimeQueueOffset = 0;
+    let runtimeScheduledPagePhone = "", runtimeScheduledOffset = 0;
+
     async function refreshQueues() {
       const phone = activeMappedQueuePhone();
       if (!phone) {
@@ -24711,6 +24975,9 @@ ${question}`;
       }
       const params = new URLSearchParams();
       params.set("phone", phone);
+      if (runtimeQueuePagePhone !== phone) { runtimeQueuePagePhone = phone; runtimeQueueOffset = 0; }
+      params.set("limit", "100");
+      params.set("offset", String(runtimeQueueOffset));
       const response = await fetch(`/queues${params.toString() ? "?" + params.toString() : ""}`);
       const data = await response.json();
       if (!response.ok) {
@@ -24744,7 +25011,10 @@ ${question}`;
           <strong>${escapeHtml(size)}</strong>
           ${itemHtml}
         </div>`;
-      }).join("");
+      }).join("") + (runtimeQueueOffset || Object.values(data.next_offsets || {}).some(v => v !== null)
+        ? `<div class="queue-stat"><button data-action="runtime-queue-page" data-offset="${Math.max(0,runtimeQueueOffset-100)}" ${runtimeQueueOffset ? "" : "disabled"}>Назад</button>
+           <span class="subtle">Страница ${Math.floor(runtimeQueueOffset/100)+1}</span>
+           <button data-action="runtime-queue-page" data-offset="${runtimeQueueOffset+100}" ${Object.values(data.next_offsets || {}).some(v => v !== null) ? "" : "disabled"}>Далее</button></div>` : "");
     }
 
     function scheduledModeLabel(task) {
@@ -24767,6 +25037,9 @@ ${question}`;
       }
       const params = new URLSearchParams();
       params.set("phone", phone);
+      if (runtimeScheduledPagePhone !== phone) { runtimeScheduledPagePhone = phone; runtimeScheduledOffset = 0; }
+      params.set("limit", "100");
+      params.set("offset", String(runtimeScheduledOffset));
       const response = await fetch(`/scheduled-tasks${params.toString() ? "?" + params.toString() : ""}`);
       const data = await response.json();
       if (!response.ok) {
@@ -24774,7 +25047,7 @@ ${question}`;
         return;
       }
       const tasks = data.tasks || [];
-      scheduledTasksCountEl.textContent = tasks.length ? `${tasks.length} ожидает` : "нет ожидающих";
+      scheduledTasksCountEl.textContent = data.count ? `${data.count} ожидает` : "нет ожидающих";
       scheduledTasksEl.innerHTML = tasks.map((task) => {
         const meta = task.metadata || {};
         const context = task.context || "unknown";
@@ -24799,6 +25072,11 @@ ${question}`;
           </div>
         </div>`;
       }).join("") || `<div class="subtle">Ожидающих заданий нет.</div>`;
+      if (runtimeScheduledOffset || data.next_offset != null) {
+        scheduledTasksEl.insertAdjacentHTML("beforeend", `<div class="scheduled-card"><button data-action="runtime-scheduled-page" data-offset="${Math.max(0,runtimeScheduledOffset-100)}" ${runtimeScheduledOffset ? "" : "disabled"}>Назад</button>
+          <span class="subtle">Страница ${Math.floor(runtimeScheduledOffset/100)+1}</span>
+          <button data-action="runtime-scheduled-page" data-offset="${runtimeScheduledOffset+100}" ${data.next_offset != null ? "" : "disabled"}>Далее</button></div>`);
+      }
       setScheduledTasksStatus("");
     }
 
@@ -26570,12 +26848,22 @@ ${data.patch || ""}
     });
     queueStatsEl.addEventListener("click", (event) => {
       const target = event.target;
+      if (target?.dataset?.action === "runtime-queue-page") {
+        runtimeQueueOffset = Number(target.dataset.offset);
+        refreshQueues().catch(error => setStatus(error.message,"error"));
+        return;
+      }
       if (target && target.dataset && target.dataset.action === "delete-queued-message") {
         deleteQueuedMessage(target.dataset.queue, target.dataset.queueItemId).catch((error) => setStatus(error.message, "error"));
       }
     });
     scheduledTasksEl.addEventListener("click", (event) => {
       const target = event.target;
+      if (target?.dataset?.action === "runtime-scheduled-page") {
+        runtimeScheduledOffset = Number(target.dataset.offset);
+        refreshScheduledTasks().catch(error => setScheduledTasksStatus(error.message,"error"));
+        return;
+      }
       if (target && target.dataset && target.dataset.action === "cancel-scheduled-task") {
         cancelScheduledTask(target.dataset.taskId).catch((error) => setScheduledTasksStatus(error.message, "error"));
       }
@@ -26951,6 +27239,12 @@ async def enqueue(
         metadata_with_git_context(clean_metadata, item_git_context),
     )
     item_id = item["id"]
+    store = await asyncio.to_thread(_runtime_sqlite)
+    if store is not None:
+        event=runtime_event(queue_meta["post_event"],queue_name,message,{"queue_item_id":item_id,**clean_metadata},item_git_context)
+        size=await durable_runtime_call(store.enqueue_event,queue_name,item,event)
+        await notify_runtime_history(event[0],port)
+        return {"status":"queued","queue":queue_name,"id":item_id,"size":size}
     async with locks[queue_name]:
         original_queues = {queue_name: deque(queues[queue_name])}
         queues[queue_name].append(item)
@@ -26980,6 +27274,19 @@ async def dequeue(
         if isinstance(git_context, dict)
         else ""
     )
+    store=await asyncio.to_thread(_runtime_sqlite)
+    if store is not None:
+        history_context=git_context if git_context is not None else await git_context_for_port(port)
+        filters={"context_key":target_context_key} if target_context_key else {}
+        def event_factory(queue,item):
+            return runtime_event(queue_meta["get_event"],queue,queue_item_message(item),
+                                 {"queue_item_id":queue_item_id(item),**queue_item_metadata(item)},history_context)
+        result=await durable_runtime_call(store.take_event,(queue_name,),filters,event_factory)
+        if result is None:
+            raise HTTPException(404,detail="Queue has no message for this phone Git context" if target_context_key else "Queue is empty")
+        _,item,record,_=result
+        await notify_runtime_history(record,port)
+        return {"message":queue_item_message(item),"id":queue_item_id(item)}
     delivered_item: Any | None = None
     async with locks[queue_name]:
         original_queues = {queue_name: deque(queues[queue_name])}
@@ -27082,7 +27389,6 @@ async def _dequeue_phone_channel_unlocked(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="conversation_phone and to_phone are required",
         )
-    await asyncio.to_thread(parallel_scope_raw_channel_guard, conversation_phone, to_phone)
 
     queue_meta = queue_definition(queue_name)
     target_context_key = (
@@ -27090,54 +27396,77 @@ async def _dequeue_phone_channel_unlocked(
         if isinstance(git_context, dict)
         else ""
     )
-    delivered_item: Any | None = None
-    async with locks[queue_name]:
-        original_queues = {queue_name: deque(queues[queue_name])}
-        governed_candidate = next(
-            (
-                item
-                for item in queues[queue_name]
-                if phone_channel_item_matches(item, conversation_phone, to_phone)
-                and (
-                    not target_context_key
-                    or queue_item_matches_git_context(item, target_context_key)
-                )
-                and queue_item_metadata(item).get("scope_controlled") is True
-            ),
-            None,
-        )
-        if governed_candidate is not None:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail={
-                    "error": "SCOPE_CONTROLLED_IDENTITY_REQUIRES_WHOAMI",
-                    "message": (
-                        "Claim this governed assignment through /api/v1/agents/"
-                        "whoami with its role token"
-                    ),
-                    "assignment_id": queue_item_metadata(
-                        governed_candidate
-                    ).get("assignment_id"),
-                },
+    store=await asyncio.to_thread(_runtime_sqlite)
+    if store is not None:
+        history_context=git_context if git_context is not None else await git_context_for_port(port)
+        filters={"conversation_phone":conversation_phone,"to_phone":to_phone}
+        if target_context_key:
+            filters["context_key"]=target_context_key
+        def protect(item):
+            raise HTTPException(409,detail={
+                "error":"SCOPE_CONTROLLED_IDENTITY_REQUIRES_WHOAMI",
+                "message":"Claim this governed assignment through /api/v1/agents/whoami with its role token",
+                "assignment_id":queue_item_metadata(item).get("assignment_id")})
+        def event_factory(queue,item):
+            return runtime_event(queue_meta["get_event"],queue,queue_item_message(item),
+                                 {"queue_item_id":queue_item_id(item),**queue_item_metadata(item)},history_context)
+        def take(con):
+            parallel_scope_raw_channel_guard(conversation_phone,to_phone)
+            return store.take_event((queue_name,),filters,event_factory,protect=protect)
+        result=await call_sqlite_dispatch_atomic(store,take)
+        delivered_item=result[1] if result is not None else None
+        if result is not None:
+            await notify_runtime_history(result[2],port)
+    else:
+        await asyncio.to_thread(parallel_scope_raw_channel_guard,conversation_phone,to_phone)
+        delivered_item: Any | None = None
+        async with locks[queue_name]:
+            original_queues = {queue_name: deque(queues[queue_name])}
+            governed_candidate = next(
+                (
+                    item
+                    for item in queues[queue_name]
+                    if phone_channel_item_matches(item, conversation_phone, to_phone)
+                    and (
+                        not target_context_key
+                        or queue_item_matches_git_context(item, target_context_key)
+                    )
+                    and queue_item_metadata(item).get("scope_controlled") is True
+                ),
+                None,
             )
-        kept_items: deque[Any] = deque()
-        while queues[queue_name]:
-            item = queues[queue_name].popleft()
-            if (
-                delivered_item is None
-                and phone_channel_item_matches(item, conversation_phone, to_phone)
-                and (
-                    not target_context_key
-                    or queue_item_matches_git_context(item, target_context_key)
+            if governed_candidate is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={
+                        "error": "SCOPE_CONTROLLED_IDENTITY_REQUIRES_WHOAMI",
+                        "message": (
+                            "Claim this governed assignment through /api/v1/agents/"
+                            "whoami with its role token"
+                        ),
+                        "assignment_id": queue_item_metadata(
+                            governed_candidate
+                        ).get("assignment_id"),
+                    },
                 )
-            ):
-                delivered_item = item
-                continue
-            kept_items.append(item)
-        queues[queue_name] = kept_items
+            kept_items: deque[Any] = deque()
+            while queues[queue_name]:
+                item = queues[queue_name].popleft()
+                if (
+                    delivered_item is None
+                    and phone_channel_item_matches(item, conversation_phone, to_phone)
+                    and (
+                        not target_context_key
+                        or queue_item_matches_git_context(item, target_context_key)
+                    )
+                ):
+                    delivered_item = item
+                    continue
+                kept_items.append(item)
+            queues[queue_name] = kept_items
 
-        if delivered_item is not None:
-            await persist_queue_mutations_locked({queue_name}, original_queues)
+            if delivered_item is not None:
+                await persist_queue_mutations_locked({queue_name}, original_queues)
 
     if delivered_item is None:
         raise HTTPException(
@@ -27148,14 +27477,15 @@ async def _dequeue_phone_channel_unlocked(
     item_id = queue_item_id(delivered_item)
     message = queue_item_message(delivered_item)
     metadata = {"queue_item_id": item_id, **queue_item_metadata(delivered_item)}
-    await append_history(
-        queue_meta["get_event"],
-        queue_name,
-        message,
-        metadata,
-        port=port,
-        git_context=git_context,
-    )
+    if store is None:
+        await append_history(
+            queue_meta["get_event"],
+            queue_name,
+            message,
+            metadata,
+            port=port,
+            git_context=git_context,
+        )
     return {
         "message": message,
         "id": item_id,
@@ -27179,7 +27509,7 @@ async def dequeue_phone_channel(
     port: int | None = None,
     git_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    async with group_task_submission_lock:
+    async with runtime_submission_barrier():
         return await _dequeue_phone_channel_unlocked(
             queue_name,
             conversation_phone,
@@ -27201,6 +27531,28 @@ async def _delete_queued_item_unlocked(
         if isinstance(git_context, dict)
         else ""
     )
+    store=await asyncio.to_thread(_runtime_sqlite)
+    if store is not None:
+        filters={"item_id":item_id}
+        if target_context_key:
+            filters["context_key"]=target_context_key
+        def protect(item):
+            raise HTTPException(409,detail={
+                "error":"SCOPE_CONTROLLED_QUEUE_MUTATION_FORBIDDEN",
+                "message":"A governed identity item can only be consumed by the scope-aware whoami flow",
+                "assignment_id":queue_item_metadata(item).get("assignment_id")})
+        def event_factory(queue,item):
+            metadata=queue_item_metadata(item)
+            context=git_context or scheduled_runtime_context({"metadata":metadata})
+            return runtime_event(f"removed_from_{queue_meta['context']}_queue",queue,queue_item_message(item),
+                {"queue_item_id":item_id,**metadata,"sender":"Owner","receiver":queue_meta["default_receiver"],
+                 "action":"deleted_from_queue"},context)
+        result=await durable_runtime_call(store.take_event,(queue_name,),filters,event_factory,protect=protect)
+        if result is None:
+            raise HTTPException(404,detail="Queue item not found")
+        _,_,record,size=result
+        await notify_runtime_history(record,port)
+        return {"status":"deleted","queue":queue_name,"id":item_id,"size":size}
     deleted_item: Any | None = None
     async with locks[queue_name]:
         original_queues = {queue_name: deque(queues[queue_name])}
@@ -27296,7 +27648,7 @@ async def delete_queued_item(
     port: int | None = None,
     git_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    async with group_task_submission_lock:
+    async with runtime_submission_barrier():
         return await _delete_queued_item_unlocked(
             queue_name,
             item_id,
@@ -27315,6 +27667,27 @@ async def remove_project_actor_queue_items(
     if not actor_ids and not actor_phones:
         return []
     context_key = git_context_key_from_metadata(queue_context)
+    store=await asyncio.to_thread(_runtime_sqlite)
+    if store is not None:
+        clauses=[];params=[]
+        if actor_ids:
+            clauses.append("(to_agent_id<>'' AND to_agent_id IN ("+",".join("?" for _ in actor_ids)+"))")
+            params.extend(sorted(actor_ids))
+        if actor_phones:
+            clauses.append("(to_agent_id='' AND to_phone IN ("+",".join("?" for _ in actor_phones)+"))")
+            params.extend(sorted(actor_phones))
+        def callback(queue,item):
+            meta=queue_item_metadata(item)
+            summary={"queue":queue,"id":queue_item_id(item),"task_id":meta.get("task_id"),
+                     "to_agent_id":meta.get("to_agent_id"),"to_phone":meta.get("to_phone")}
+            event=runtime_event(f"removed_from_{QUEUE_DEFINITIONS[queue]['context']}_queue",queue,queue_item_message(item),
+                {"queue_item_id":queue_item_id(item),**meta,"action":action},queue_context)
+            return summary,event
+        results=await durable_runtime_call(store.remove_matching,tuple(sorted(GROUP_QUEUE_NAMES)),
+                    {"context_key":context_key} if context_key else {},callback,extra=" OR ".join(clauses),extra_params=params)
+        for _,record_id in results:
+            await notify_runtime_history(await asyncio.to_thread(store.find,record_id))
+        return [summary for summary,_ in results]
     removed_items: list[tuple[str, Any]] = []
     acquired: list[asyncio.Lock] = []
     previous_queues: dict[str, deque[Any]] = {}
@@ -27837,26 +28210,30 @@ async def enqueue_sequential_agent_node(
     if isinstance(workflow, dict) and workflow.get("enabled"):
         # The active graph node/review must be consumed before one-time reviewer
         # bootstrap cards that may already be waiting in the shared queue.
-        async with locks["worker-all"]:
-            original_queues = {"worker-all": deque(queues["worker-all"])}
-            promoted_item: Any | None = None
-            remaining: deque[Any] = deque()
-            while queues["worker-all"]:
-                queue_item = queues["worker-all"].popleft()
-                if (
-                    promoted_item is None
-                    and str(queue_item_id(queue_item) or "") == str(queued["id"])
-                ):
-                    promoted_item = queue_item
-                else:
-                    remaining.append(queue_item)
-            if promoted_item is not None:
-                remaining.appendleft(promoted_item)
-            queues["worker-all"] = remaining
-            await persist_queue_mutations_locked(
-                {"worker-all"},
-                original_queues,
-            )
+        store=await asyncio.to_thread(_runtime_sqlite)
+        if store is not None:
+            await durable_runtime_call(store.promote,"worker-all",str(queued["id"]))
+        else:
+            async with locks["worker-all"]:
+                original_queues = {"worker-all": deque(queues["worker-all"])}
+                promoted_item: Any | None = None
+                remaining: deque[Any] = deque()
+                while queues["worker-all"]:
+                    queue_item = queues["worker-all"].popleft()
+                    if (
+                        promoted_item is None
+                        and str(queue_item_id(queue_item) or "") == str(queued["id"])
+                    ):
+                        promoted_item = queue_item
+                    else:
+                        remaining.append(queue_item)
+                if promoted_item is not None:
+                    remaining.appendleft(promoted_item)
+                queues["worker-all"] = remaining
+                await persist_queue_mutations_locked(
+                    {"worker-all"},
+                    original_queues,
+                )
     return {
         "agent_id": agent_id,
         "agent_name": agent_name,
@@ -29923,7 +30300,7 @@ async def import_project_actors_data(
     options["source"] = source
     options["expected_git_context_key"] = expected_git_context_key
     options["expected_repository_key"] = expected_repository_key
-    async with group_task_submission_lock:
+    async with runtime_submission_barrier():
         previous_state = await project_state_json(
             project_id,
             history_limit=SPRINT_HISTORY_ACTIVITY_LIMIT,
@@ -30214,7 +30591,7 @@ async def delete_project_actors_data(
         "actors": [],
         "source": "bulk-delete",
     }
-    async with group_task_submission_lock:
+    async with runtime_submission_barrier():
         result = await run_group_write_transaction(
             project_actor_mutation_transaction,
             project_id,
@@ -30814,34 +31191,56 @@ async def index() -> HTMLResponse:
     )
 
 
+def validate_runtime_page(limit,offset):
+    if not isinstance(limit,int) or not 1 <= limit <= 1000 or not isinstance(offset,int) or offset<0:
+        raise HTTPException(422,detail="limit must be 1..1000 and offset must be nonnegative")
+
+
 @app.get("/queues")
-async def get_queues(phone: str | None = None) -> dict[str, Any]:
+async def get_queues(phone: str | None = None, limit: int=100, offset: int=0,
+                     queue: str | None=None) -> dict[str, Any]:
+    validate_runtime_page(limit,offset)
+    if queue is not None:
+        queue_definition(queue)
+    names=(queue,) if queue else tuple(QUEUE_DEFINITIONS)
     git_context = await git_context_for_phone(phone) if phone else None
-    git_context_key = (
-        git_context_key_from_metadata(git_context)
-        if isinstance(git_context, dict)
-        else ""
-    )
-    result: dict[str, int] = {}
-    items: dict[str, list[dict[str, Any]]] = {}
-    for queue_name in queues:
-        async with locks[queue_name]:
-            queue_items = queue_items_for_git_context(queues[queue_name], git_context_key)
-            result[queue_name] = len(queue_items)
-            items[queue_name] = [queue_item_snapshot(item) for item in queue_items]
-    return {"queues": result, "items": items}
+    context=git_context_key_from_metadata(git_context) if isinstance(git_context,dict) else ""
+    result={};items={}
+    store=await asyncio.to_thread(_runtime_sqlite)
+    if store is not None:
+        # Exactly one consistent read snapshot for counts and pages.
+        def load():
+            with store.registry.transaction() as con:
+                filters={"context_key":context} if context else {}
+                for name in names:
+                    result[name]=store.queue_count_in(con,(name,),filters)
+                    rows=store.queue_page_in(con,(name,),filters,limit=limit,offset=offset)
+                    items[name]=[queue_item_snapshot(item) for _,_,item in rows]
+        await asyncio.to_thread(load)
+    else:
+        for name in names:
+            async with locks[name]:
+                matching=queue_items_for_git_context(queues[name],context)
+                result[name]=len(matching)
+                items[name]=[queue_item_snapshot(item) for item in matching[offset:offset+limit]]
+    return {"queues":result,"items":items,"limit":limit,"offset":offset,
+            "next_offsets":{name:offset+len(items[name]) if offset+len(items[name])<total else None for name,total in result.items()}}
 
 
 @app.get("/scheduled-tasks")
-async def get_scheduled_tasks(phone: str | None = None) -> dict[str, Any]:
-    git_context = await git_context_for_phone(phone) if phone else None
-    git_context_key = (
-        git_context_key_from_metadata(git_context)
-        if isinstance(git_context, dict)
-        else None
-    )
-    tasks = await list_scheduled_tasks(git_context_key)
-    return {"tasks": tasks, "count": len(tasks)}
+async def get_scheduled_tasks(phone: str | None=None, limit: int=100, offset: int=0) -> dict[str, Any]:
+    validate_runtime_page(limit,offset)
+    git_context=await git_context_for_phone(phone) if phone else None
+    context=git_context_key_from_metadata(git_context) if isinstance(git_context,dict) else ""
+    store=await asyncio.to_thread(_runtime_sqlite)
+    if store is not None:
+        count,page=await asyncio.to_thread(store.scheduled_listing,context,limit=limit,offset=offset)
+        tasks=[scheduled_task_snapshot(task) for task in page]
+    else:
+        all_tasks=await list_scheduled_tasks(context)
+        count=len(all_tasks);tasks=all_tasks[offset:offset+limit]
+    return {"tasks":tasks,"count":count,"limit":limit,"offset":offset,
+            "next_offset":offset+len(tasks) if offset+len(tasks)<count else None}
 
 
 @app.delete("/scheduled-tasks/{task_id}")
@@ -33377,7 +33776,7 @@ async def identify_sequential_project_agent(
         )
     if submitted_outcome:
         complete_current = True
-    async with group_task_submission_lock:
+    async with runtime_submission_barrier():
         result = await run_group_write_transaction(
             sequential_agent_assignment_transaction,
             project_id,
@@ -33910,7 +34309,10 @@ async def project_state_json(
     history_limit: int = 200,
     include_patch_content: bool = True,
     include_patch_history: bool = True,
+    pending_limit: int=100,
+    pending_offset: int=0,
 ) -> dict[str, Any]:
+    validate_runtime_page(pending_limit,pending_offset)
     snapshot = await run_group_write_transaction(
         sequential_runtime_project_snapshot_transaction,
         project_id,
@@ -33928,25 +34330,40 @@ async def project_state_json(
             str(snapshot["project"].get("git_address") or ""),
             include_patch_content=include_patch_content,
         )
-    pending_work: dict[str, list[dict[str, Any]]] = {}
-    acquired: list[asyncio.Lock] = []
-    try:
-        for queue_name in sorted(GROUP_QUEUE_NAMES):
-            await locks[queue_name].acquire()
-            acquired.append(locks[queue_name])
-        for queue_name in sorted(GROUP_QUEUE_NAMES):
-            pending_work[queue_name] = [
-                queue_item_snapshot(item)
-                for item in queues[queue_name]
-                if str(
-                    queue_item_metadata(item).get("conversation_phone") or ""
-                ).strip()
-                == snapshot["project_phone"]
-                and queue_item_matches_git_context(item, snapshot["context_key"])
-            ]
-    finally:
-        for queue_lock in reversed(acquired):
-            queue_lock.release()
+    store=await asyncio.to_thread(_runtime_sqlite)
+    pending_counts={}
+    if store is not None:
+        pending_work={}
+        def load_pending():
+            with store.registry.transaction() as con:
+                filters={"conversation_phone":snapshot["project_phone"],"context_key":snapshot["context_key"]}
+                for name in sorted(GROUP_QUEUE_NAMES):
+                    pending_counts[name]=store.queue_count_in(con,(name,),filters)
+                    rows=store.queue_page_in(con,(name,),filters,limit=pending_limit,offset=pending_offset)
+                    pending_work[name]=[queue_item_snapshot(item) for _,_,item in rows]
+        await asyncio.to_thread(load_pending)
+    else:
+        pending_work: dict[str, list[dict[str, Any]]] = {}
+        acquired: list[asyncio.Lock] = []
+        try:
+            for queue_name in sorted(GROUP_QUEUE_NAMES):
+                await locks[queue_name].acquire()
+                acquired.append(locks[queue_name])
+            for queue_name in sorted(GROUP_QUEUE_NAMES):
+                pending_work[queue_name] = [
+                    queue_item_snapshot(item)
+                    for item in queues[queue_name]
+                    if str(
+                        queue_item_metadata(item).get("conversation_phone") or ""
+                    ).strip()
+                    == snapshot["project_phone"]
+                    and queue_item_matches_git_context(item, snapshot["context_key"])
+                ]
+        finally:
+            for queue_lock in reversed(acquired):
+                queue_lock.release()
+        pending_counts={name:len(items) for name,items in pending_work.items()}
+        pending_work={name:items[pending_offset:pending_offset+pending_limit] for name,items in pending_work.items()}
     assignment = snapshot["assignment"]
     execution = deepcopy(assignment)
     try:
@@ -33998,6 +34415,9 @@ async def project_state_json(
         "workflow": deepcopy(assignment.get("workflow")),
         "agents": snapshot["agents"],
         "pending_work": pending_work,
+        "pending_work_counts": pending_counts,
+        "pending_work_page": {"limit":pending_limit,"offset":pending_offset,
+            "next_offsets":{name:pending_offset+len(pending_work[name]) if pending_offset+len(pending_work[name])<count else None for name,count in pending_counts.items()}},
         "recent_activity": recent_activity,
     }
     if history_with_patches is not None:
@@ -34422,7 +34842,7 @@ async def dequeue_sequential_runtime_task(
     port: int | None,
     supplied_role_token: str = "",
 ) -> dict[str, Any]:
-    async with group_task_submission_lock:
+    async with runtime_submission_barrier():
         snapshot = await run_group_write_transaction(
             sequential_runtime_project_snapshot_transaction,
             project_id,
@@ -34447,6 +34867,95 @@ async def dequeue_sequential_runtime_task(
                     ),
                 },
             )
+
+        store=await asyncio.to_thread(_runtime_sqlite)
+        if store is not None:
+            def claim(con):
+                # The group barrier guards cross-process selection, and this
+                # recheck also detects registry changes by other scope writers.
+                fresh=sequential_runtime_project_snapshot_transaction(project_id)
+                if fresh["assignment"] != assignment:
+                    raise HTTPException(409,detail="Sequential assignment changed; retry selection")
+                filters={"conversation_phone":snapshot["project_phone"],"context_key":snapshot["context_key"]}
+                extra="";params=()
+                if assignment.get("strategy")=="conditional_graph":
+                    filters["sequential_identity"]=1
+                    current=str(assignment.get("current_assignment_id") or "").strip()
+                    if current:
+                        extra="identity_kind='reviewer_bootstrap' OR assignment_id=?";params=(current,)
+                rows=store.queue_page_in(con,tuple(sorted(GROUP_QUEUE_NAMES)),filters,
+                                        limit=1,order="sequential",extra=extra,extra_params=params)
+                if not rows:
+                    return None
+                selected_queue,pos,selected_item=rows[0]
+                selected_id=queue_item_id(selected_item)
+                selected_metadata = queue_item_metadata(selected_item)
+                target_agent = sequential_runtime_target_agent(
+                    selected_metadata,
+                    fresh["agents"],
+                    fresh["project_phone"],
+                )
+                if target_agent is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail={
+                            "error": "queued_target_agent_not_found",
+                            "message": (
+                                "The next queue item is not addressed to an agent "
+                                "from the imported project team"
+                            ),
+                            "queue_item_id": selected_id,
+                            "to_agent_id": selected_metadata.get("to_agent_id"),
+                            "to_phone": selected_metadata.get("logical_to_phone")
+                            or selected_metadata.get("to_phone"),
+                        },
+                    )
+                try:
+                    queued_binding = assignment_binding(
+                        assignment,
+                        selected_metadata.get("assignment_id"),
+                    )
+                    if queued_binding is None and assignment.get("strategy") == "queue_graph":
+                        queued_amendment = active_amendment(assignment.get("scope_control") or {})
+                        if queued_amendment and str(target_agent.get("id")) in (queued_amendment.get("node_overrides") or {}):
+                            verify_role_token(target_agent.get("phone"), supplied_role_token)
+                    if queued_binding is not None:
+                        verify_role_token(
+                            queued_binding.get("agent_phone"),
+                            supplied_role_token,
+                        )
+                        # Validate the immutable actor snapshot before removing
+                        # the queue item or recording a delivery.  A drifted
+                        # agents.json must fail without consuming work.
+                        effective_agent_for_binding(
+                            target_agent,
+                            queued_binding,
+                        )
+                except LegacyScopeControlError as exc:
+                    raise_legacy_scope_control_error(exc)
+
+                identity_transaction=(record_conditional_graph_identity_delivery_transaction
+                    if assignment.get("strategy")=="conditional_graph" else record_sequential_runtime_identity_transaction)
+                identity_state=identity_transaction(project_id,target_agent,selected_queue,selected_item,utc_now())
+                metadata=deepcopy(queue_item_metadata(selected_item))
+                event=runtime_event(QUEUE_DEFINITIONS[selected_queue]["get_event"],selected_queue,queue_item_message(selected_item),
+                    {"queue_item_id":selected_id,**metadata,"submitted_via":"sequential_agent_runtime","action":"sequential_graph_node_delivered"},
+                    snapshot["queue_context"])
+                store.delete_selected_in(con,selected_queue,pos)
+                store.live_history_in(con,*event)
+                return selected_queue,selected_item,target_agent,identity_state,event[0]
+            result=await call_sqlite_dispatch_atomic(store,claim)
+            if result is None:
+                recovered=await recover_sequential_runtime_identity(snapshot)
+                if recovered is not None:
+                    return legacy_scope_project_runtime(recovered,supplied_role_token)
+                raise HTTPException(404,detail={"error":"sequential_graph_queue_empty","message":"There is no active identity and no next graph node in the project queues yet. Send the current result or task and ask again.","project_phone":snapshot["project_phone"]})
+            selected_queue,selected_item,target_agent,identity_state,record=result
+            snapshot.update(identity_state)
+            await notify_runtime_history(record,port)
+            return legacy_scope_project_runtime({**snapshot,"agent":deepcopy(target_agent),
+                "task":sequential_runtime_task_snapshot(selected_queue,selected_item),
+                "identity_reused":False,"active_task_recovered_from_history":False},supplied_role_token)
 
         acquired: list[asyncio.Lock] = []
         selected_queue = ""
@@ -35014,8 +35523,9 @@ async def identify_sequential_agent_from_repository(
 async def get_project_state_json(
     project_id: str,
     history_limit: int = Query(default=200, ge=1, le=10000),
+    pending_limit: int=100, pending_offset: int=0,
 ) -> dict[str, Any]:
-    return await project_state_json(project_id, history_limit=history_limit)
+    return await project_state_json(project_id, history_limit=history_limit,pending_limit=pending_limit,pending_offset=pending_offset)
 
 
 def project_sprint_history_file_snapshot(
@@ -36555,7 +37065,7 @@ async def start_project_pending_sprint(
         # Wait for any still-running attempt before deciding whether recovery
         # requires a new import. This closes the lease-expiry race where the
         # canonical marker is written while the retry is waiting.
-        async with group_task_submission_lock:
+        async with runtime_submission_barrier():
             async with sprint_history_lock:
                 existing_sprint = await asyncio.to_thread(
                     project_sprint_for_pending_id_file,
@@ -37141,7 +37651,7 @@ async def preflight_legacy_scope_amendment(
         verify_admin_token(request.headers.get(ADMIN_TOKEN_HEADER))
     except LegacyScopeControlError as exc:
         raise_legacy_scope_control_error(exc)
-    async with group_task_submission_lock:
+    async with runtime_submission_barrier():
         (
             project_phone,
             _,
@@ -37285,7 +37795,7 @@ async def apply_legacy_scope_amendment(
                 "current_sprint_id": current_sprint_id or None,
             },
         )
-    async with group_task_submission_lock:
+    async with runtime_submission_barrier():
         replay = await run_group_write_transaction(
             legacy_scope_replay_transaction,
             project_phone,
@@ -37316,7 +37826,7 @@ async def apply_legacy_scope_amendment(
     except LegacyScopeControlError as exc:
         raise_legacy_scope_control_error(exc)
 
-    async with group_task_submission_lock:
+    async with runtime_submission_barrier():
         (
             _,
             _,
@@ -37421,7 +37931,7 @@ async def get_legacy_assignment_effective_scope(
     managed_scope = await scope_api_managed_effective(project_id, assignment_id, request)
     if managed_scope is not None:
         return managed_scope
-    async with group_task_submission_lock:
+    async with runtime_submission_barrier():
         snapshot = await run_group_write_transaction(
             legacy_scope_binding_snapshot_transaction,
             project_id,
@@ -37534,7 +38044,7 @@ async def acknowledge_legacy_assignment_effective_scope(
         raw_payload,
         "legacy-scope-ack-v1.schema.json",
     )
-    async with group_task_submission_lock:
+    async with runtime_submission_barrier():
         snapshot = await run_group_write_transaction(
             legacy_scope_binding_snapshot_transaction,
             project_id,
@@ -38662,16 +39172,20 @@ async def post_project_group(
 
 
 @app.get("/api/v1/groups/{group_id}")
-async def get_group(group_id: str) -> dict[str, Any]:
-    group_data = await read_group_with_agents(group_id)
-    queue_tasks = await queued_group_tasks(group_id)
-    return {
-        "project": group_data["project"],
-        "group": group_data["group"],
-        "agent_profiles": group_data["agents"],
-        "queue_size": len(queue_tasks),
-        "queue_tasks": queue_tasks,
-    }
+async def get_group(group_id: str, limit: int=100, offset: int=0) -> dict[str, Any]:
+    validate_runtime_page(limit,offset)
+    group_data=await read_group_with_agents(group_id)
+    store=await asyncio.to_thread(_runtime_sqlite)
+    if store is not None:
+        count,rows=await asyncio.to_thread(store.queue_listing,tuple(sorted(GROUP_QUEUE_NAMES)),{"group_id":group_id},
+                                           limit=limit,offset=offset,order="group")
+        queue_tasks=[group_task_snapshot(queue,item) for queue,_,item in rows]
+    else:
+        all_tasks=await queued_group_tasks(group_id)
+        count=len(all_tasks);queue_tasks=all_tasks[offset:offset+limit]
+    return {"project":group_data["project"],"group":group_data["group"],"agent_profiles":group_data["agents"],
+            "queue_size":count,"queue_tasks":queue_tasks,"limit":limit,"offset":offset,
+            "next_offset":offset+len(queue_tasks) if offset+len(queue_tasks)<count else None}
 
 
 @app.put("/api/v1/groups/{group_id}")
@@ -38845,7 +39359,7 @@ async def post_cycle_event(
             detail="Expected JSON object",
         )
     normalized_payload = normalize_cycle_lifecycle_payload(payload)
-    async with group_task_submission_lock:
+    async with runtime_submission_barrier():
         records, summary = await cycle_records_and_summary(clean_cycle_id)
         canonicalize_cycle_task_reference(records, normalized_payload)
         deduplicated = deduplicated_cycle_lifecycle_result(

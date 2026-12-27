@@ -42,12 +42,32 @@ database. This is not a change of production configuration.
   history. Internal continuity reads and discarded mutation results request
   compact state; public readers default to the complete historical shape.
   The external ledger remains authoritative after removing the feature flag.
-- The seven runtime queues are persisted as individually hashed ordered rows;
-  mutations spanning queues commit together. Scheduled tasks are keyed by task
-  ID. A durable scheduled-release receipt is committed with the queue item,
-  so a task is not released again if the item was already consumed before the
-  scheduler/history cleanup. Existing application locks and in-memory queues
-  are retained: this is a single runtime owner, not a distributed queue.
+- The seven runtime queues are individually hashed ordered rows, with
+  indexed routing projections (project, phone, group/agent, request, cycle).
+  Runtime schema **v2** makes SQLite the live authority, not a mirror of
+  process-local deques. Enqueue allocates a stable monotonic position; FIFO
+  rank permits promotion without rewriting subsequent items. Unfiltered
+  queue counts are maintained transactionally. Dequeue selects one matching
+  row, validates its payload/routing projection, removes it and records its
+  delivery event in one `BEGIN IMMEDIATE` transaction. Multi-queue cancellation
+  evaluates matching rows individually and publishes all removals and history
+  together. Lists select only page keys before reading message payloads.
+- Scheduled tasks remain individual indexed rows. No per-task timer or
+  dictionary is restored in SQLite mode. Each process has one scheduler loop
+  which selects up to 64 eligible task IDs at a time. Delay tasks use UTC
+  due-time indexes. A PASS event durably marks matching waiting tasks in the
+  same history transaction; tasks scheduled after that event are not eligible
+  for that trigger. A competing process rechecks the task inside the writer
+  transaction before enqueuing, recording its receipt and journal event, and
+  deleting the scheduled row atomically. Cancellation races are serialized.
+- Group and sequential identity deliveries join registry/checkpoint writes,
+  queue removal, and journal append in the same SQLite transaction. Scope and
+  routing validation happens before the row is consumed. A database-adjacent
+  dispatch file lock extends the existing group submission barrier to the
+  other local processes, including request-ID retries and scope mutations;
+  lock ordering is dispatch, config, agents, then SQLite writer. Each process
+  owns its own SQLite connections; WAL allows concurrent readers and SQLite
+  serializes writers. No distributed lock service is required.
 - The conversation JSONL becomes an ordered, indexed history table. Appends,
   exact ID/request lookups, date/context/cycle queries and bounded agent tails
   use SQLite. Existing protected-event deletion rules remain. Complete history
@@ -80,8 +100,8 @@ database.
    registries are initialized with the existing empty semantic documents.
    A new DB is required; the migration will not overwrite one. It strictly
    parses the registry a project at a time, verifies each partition's
-   logical round trip, validates and imports the seven queue files and
-   scheduled tasks, and streams JSONL line by line. Malformed nonblank journal
+   logical round trip, streams and validates each queue and scheduled-task
+   record separately, verifies its round trip, and streams JSONL line by line. Malformed nonblank journal
    lines abort the migration rather than silently losing records. Source
    hashes and file identities are checked before/after the transaction.
    The authority marker is created only after verification. Original files remain untouched. Failure leaves an
@@ -100,6 +120,24 @@ database.
    runtime sources. Do not use fresh migration or re-import the now-stale
    legacy registry. Upgrade requires the stopped, backed-up existing deployment
    at its original paths; do not pass `--activate` again.
+
+   **If runtime SQLite was already activated in the immediately preceding
+   phase** (authority `runtime_ready=1`, including commit `a7d9e5d`), upgrade
+   the existing authoritative DB rather than re-importing the original queue
+   JSON, task JSON or JSONL:
+
+   ```sh
+   python -m tools.migrate_registry_sqlite --root /offline/nginx-qa \
+     --database /offline/nginx-qa/registry.sqlite --confirm-offline --upgrade-paged
+   ```
+
+   This builds routing/due-time indexes and stable positions from live SQLite
+   rows, preserves committed queue order, task/journal bodies, registry and
+   checkpoints, removes obsolete scheduled rows that already have release
+   receipts, and commits `runtime_ready=2`. It never reads stale legacy
+   runtime payloads as authoritative data. Version-1 code rejects readiness
+   version 2; do not run mixed-version workers. Fresh migration and
+   `--upgrade-runtime` now produce v2 directly.
 3. Only on the authorized service using those exact paths, set
    `NGINX_QA_REGISTRY_SQLITE=/offline/nginx-qa/registry.sqlite`.
    The marker binds the database to the original source paths and identities.
@@ -117,6 +155,41 @@ database.
    made since cutover; plan reconciliation/export before attempting rollback.
    Older binaries cannot interpret externalized managed checkpoint history.
 
+## Runtime pages and worker deployment
+
+The existing APIs remain compatible for small queues. Lists now return an
+explicit page and **total** count; the default page size is 100 and the maximum
+is 1,000. Offset pagination is a snapshot of a live, changing queue (concurrent
+deletes can shift offsets; clients should refresh). The UI provides previous
+and next page controls.
+
+- `GET /queues?queue=worker-all&limit=100&offset=0` returns counts and
+  page snapshots with `next_offsets` by queue. Omitting the queue returns
+  one page per queue. The optional phone still filters by Git routing context.
+- `GET /scheduled-tasks?limit=100&offset=0` returns `count`, `tasks` and
+  `next_offset`. Delay/pass order is due time, creation time, ID.
+- `GET /api/v1/groups/{group_id}?limit=100&offset=0` returns total
+  `queue_size` and page `queue_tasks`.
+- Project state accepts `pending_limit` and `pending_offset`; the response
+  includes `pending_work_counts` and `pending_work_page`. Archived state
+  snapshots retain these totals/page descriptors; they do not pretend the
+  bounded list contains every pending task.
+
+The queue/scheduler storage supports multiple local server processes sharing
+the **same absolute authority path**, local filesystem, source paths and
+dispatch lock. Ordinary legacy GET delivery remains destructive (at-most-once
+database consumption): a committed delivery is not replayed if its HTTP
+response is lost. This API does not implement client ACKs, visibility leases
+or exactly-once execution of external side effects. Journal/queue/registry
+mutations are transactional; Telegram forwarding remains best-effort after
+commit. The dispatch lock is intentionally coarse to preserve group and scope
+semantics, not a claim of linear write throughput. Do not place WAL/lock files
+on unsupported shared network filesystems. Managed process supervisors,
+prompt archives, notification workers and other non-queue components have
+separate ownership requirements; multi-process tests here cover the runtime
+storage/dispatch, not every ASGI lifespan service. Rehearse full application
+deployment before increasing the Uvicorn worker count.
+
 ## Remaining scaling work and rollout gate
 
 The normal opted-in request path no longer deserializes every project's full
@@ -126,16 +199,23 @@ project, or imports/exports that intentionally require its historical payload,
 can still be large. Offline migration is bounded by the largest decoded
 project partition plus root fields (not by a constant regardless of data).
 Legacy-mode fallback and explicitly requested full-document exports still
-hydrate all records. Queue restoration still loads all operational items into
-deques and scheduled task dictionaries at startup; queue persistence still
-examines the changed queues. Multi-worker ownership and queue paging are
-separate scaling work, not enabled by this change.
+hydrate all records. In activated runtime v2, startup restores no queue or
+scheduled-task collection; at most one bounded ready batch is processed.
+Pages are bounded by record count, not by arbitrarily large individual message
+sizes. Bulk cancellation retains only response summaries for matched records;
+large bulk transactions and offset scans can still be expensive. The
+single-machine SQLite writer and coarse dispatch lock limit parallel write
+throughput; sharding, distributed worker ownership and acknowledged delivery
+are separate improvements.
 Managed process/import writers that did not previously append audit checkpoints
 retain their original semantics. These are not new checkpoint producers.
 
 The native SQLite page cache is bounded per registry connection (8 MiB target),
-not a process-wide RSS guarantee. No production 434 MB registry, Windows
-deployment or multi-worker/multi-host performance result is implied. Measure
+not a process-wide RSS guarantee. A synthetic runtime test containing
+1,000 queued messages and 1,000 future PASS tasks (433,998,863 bytes of
+legacy input) measured about 482 MiB peak process RSS for full compatibility
+reads, 72 MiB at new startup and 79 MiB after two 32-item pages. No production
+434 MB data, Windows deployment or multi-host performance result is implied. Measure
 peak RSS/PSS, WAL growth, database size and p95/p99 write latency in a staging
 replay on the actual registry before authorizing a broader rollout.
 
@@ -152,9 +232,15 @@ and parity using a valid managed runtime/control fixture with real validation.
 registry and archive reads, stale/partial-write rejection, checkpoint tip
 appends, strict streaming import and upgrade, immutable legacy files,
 cross-queue rollback, scheduled release/restart and indexed history operations.
+The paged runtime tests cover v1-to-v2 upgrade without replay, page limits and
+routing, zero aggregate reads at startup, durable PASS triggers, atomic
+queue/journal/registry rollback, forced process exit mid-transaction, and four
+independent processes racing for queue items, idempotent requests and due tasks.
+Group and project-actor integration tests exercise real SQLite group claims,
+cycle cancellation and the sequential whoami identity path.
 
 Run the new tests:
 
 ```sh
-python -m unittest tests.test_transactional_registry tests.test_managed_checkpoint_store tests.test_runtime_sqlite -v
+python -m unittest tests.test_transactional_registry tests.test_managed_checkpoint_store tests.test_runtime_sqlite tests.test_groups tests.test_project_actor_import -v
 ```
