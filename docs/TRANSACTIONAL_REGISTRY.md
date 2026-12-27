@@ -367,6 +367,7 @@ measure tail latency. Do not share a WAL database across hosts/network filesyste
 ### Reproduce the synthetic load and crash tests
 
 ```sh
+python -m pip install -r requirements-dev.txt
 python -m unittest tests.test_runtime_delivery tests.test_runtime_sqlite tests.test_groups
 python -m tools.benchmark_runtime_delivery --tasks 3000 --workers 1 4 8 --payload-bytes 4096
 ```
@@ -379,7 +380,8 @@ HTTP, network, Git, managed child process startup and actual agent execution.
 ### HTTP/API load on a synthetic 434 MB registry
 
 ```sh
-python -m unittest tests.test_runtime_delivery tests.test_managed_forwarding tests.test_agent_delivery
+python -m pip install -r requirements-dev.txt
+python -m unittest tests.test_benchmark_memory tests.test_runtime_delivery tests.test_managed_forwarding tests.test_agent_delivery tests.test_managed_import.ManagedAppLifespanTests
 python -m tools.benchmark_registry_ack --tasks 1000 --workers 1 4 8
 ```
 
@@ -397,5 +399,46 @@ not run actual agents or a production network.
 Every configuration ACKed all 1,000 IDs, with zero duplicate claims or
 remaining tasks. A process killed after lease acquisition was recovered
 by another process with the same task ID and attempt 2. Integrity check
-returned ok, and the source SHA-256 stayed unchanged. RSS is per-process,
-not total server RAM, and includes the interpreter and application.
+returned ok, and the source SHA-256 stayed unchanged. The historical table
+above reports the per-process peak, including the interpreter and application.
+
+#### Memory metrics on Linux and Windows
+
+Both benchmarks use the development-only `psutil` dependency for live RSS.
+Windows reads current and peak **working set**, not pagefile size, using
+`Process.memory_info().rss` and `peak_wset`; Linux/macOS retain the kernel
+`resource.getrusage` high-water mark. Missing measurements fail rather
+than silently printing zero. Values are in MiB (1,048,576 bytes).
+
+- `max_worker_peak_rss_mib`: highest individual worker's lifetime RSS peak.
+- `max_worker_baseline_rss_mib` (HTTP benchmark): highest individual
+  worker's current RSS immediately after importing the application.
+- `aggregate_ready_worker_rss_mib`: sum of current RSS of all workers at
+  the ready barrier, before starting the workload.
+- `peak_aggregate_worker_rss_mib`: highest sampled sum of live workers'
+  current RSS (sample interval 50 ms, plus start/end/barrier samples).
+- `sum_worker_peak_rss_mib`: sum of independent lifetime peaks, **not**
+  the observed simultaneous aggregate. Peaks can occur at different times.
+
+Aggregate RSS can count shared pages more than once and excludes the
+benchmark parent, OS, and non-worker processes. Sampling can miss peaks
+shorter than the interval. The benchmark records sample count and interval.
+
+On Windows, use a temporary directory outside every Git working tree.
+For example in PowerShell, after confirming the directory is not inside
+an existing Git repository:
+
+```powershell
+New-Item -ItemType Directory -Force D:\nginx-qa-temp | Out-Null
+$env:TEMP = "D:\nginx-qa-temp"
+$env:TMP = $env:TEMP
+$env:TMPDIR = $env:TEMP
+python -m pip install -r requirements-dev.txt
+python -m unittest tests.test_managed_import.ManagedAppLifespanTests tests.test_benchmark_memory
+python -m tools.benchmark_registry_ack --tasks 1000 --workers 1 4 8
+```
+
+Do not remove an ancestor `.git` directory merely to run tests; choose a
+different, isolated temp directory. The Windows qualification workflow
+runs on pushes to the development branch and does not deploy or merge
+anything.

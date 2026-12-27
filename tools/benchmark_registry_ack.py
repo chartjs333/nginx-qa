@@ -19,6 +19,10 @@ import traceback
 from nginx_qa.transactional_registry import RegistryStore, REGISTRY_ENV
 from nginx_qa.runtime_sqlite import RuntimeStore
 from tools.migrate_registry_sqlite import migrate
+from tools.benchmark_memory import (
+    SAMPLE_INTERVAL_SECONDS, WorkerRssSampler, collect_with_memory_sampling,
+    current_rss_bytes, mib, peak_rss_bytes,
+)
 
 SOURCE_BYTES=434_000_000
 PROJECTS=100
@@ -73,19 +77,11 @@ def setup_worker(root):
     return main
 
 
-def rss():
-    try:
-        import resource,sys
-        return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/(1024*1024 if sys.platform=="darwin" else 1024),2)
-    except ImportError:
-        return None
-
-
-def worker(root,index,n,count,payload_size,ready,go,out):
+def worker(root,index,n,count,payload_size,ready,go,out,release):
     try:
         import httpx
         main=setup_worker(root)
-        baseline=rss()
+        baseline=current_rss_bytes()
         registry=RegistryStore(Path(root)/"registry.sqlite")
         start=time.perf_counter()
         metadata=registry.read_view("config")
@@ -125,26 +121,34 @@ def worker(root,index,n,count,payload_size,ready,go,out):
             finally:
                 await main.shutdown_runtime_state()
         asyncio.run(run())
-        out.put({"latencies":latencies,"rss_mib":rss(),"baseline_rss_mib":baseline,
+        out.put({"latencies":latencies,"peak_rss_bytes":peak_rss_bytes(),"baseline_rss_bytes":baseline,
                  "projection_ms":round(projection_ms,3),"scoped_read_ms":round(scoped_ms,3),
                  "scoped_payload_bytes":scoped_bytes})
+        # Keep every service worker resident until the parent has collected
+        # all results and its final sample. Normal process teardown can
+        # otherwise race a cross-process RSS query (especially on Windows).
+        if not release.wait(300):
+            raise TimeoutError("benchmark finish barrier")
     except BaseException:
         out.put({"error":traceback.format_exc()});raise
 
 
 def run_phase(root,n,count,payload_size):
     ctx=mp.get_context("spawn")
-    ready,out,go=ctx.Queue(),ctx.Queue(),ctx.Event()
-    children=[ctx.Process(target=worker,args=(root,i,n,count,payload_size,ready,go,out)) for i in range(n)]
+    ready,out,go,release=ctx.Queue(),ctx.Queue(),ctx.Event(),ctx.Event()
+    children=[ctx.Process(target=worker,args=(root,i,n,count,payload_size,ready,go,out,release)) for i in range(n)]
     registry=RegistryStore(Path(root)/"registry.sqlite")
     with registry.transaction() as con:
         before=con.execute("SELECT count(*) FROM runtime_delivery_receipts WHERE status='acked'").fetchone()[0]
     try:
         for child in children: child.start()
-        for _ in children: ready.get(timeout=90)
+        sampler = WorkerRssSampler([child.pid for child in children])
+        collect_with_memory_sampling(ready,n,90,sampler)
+        aggregate_ready = sampler.sample()
         start=time.perf_counter();go.set()
-        results=[out.get(timeout=240) for _ in children]
+        results=collect_with_memory_sampling(out,n,240,sampler,result_queue=True)
         elapsed=time.perf_counter()-start
+        release.set()
         for child in children:
             child.join(20);assert child.exitcode==0,results
         numbers=sorted(x for result in results for x in result["latencies"])
@@ -156,13 +160,19 @@ def run_phase(root,n,count,payload_size):
         assert (total,unique,acked,remaining)==(before+count,before+count,before+count,0)
         return {"workers":n,"tasks":count,"elapsed_s":round(elapsed,3),"tasks_per_s":round(count/elapsed,1),
                 **{f"p{p}_ms":round(numbers[min(len(numbers)-1,int(p/100*len(numbers)))],3) for p in (50,95,99)},
-                "max_worker_peak_rss_mib":max(r["rss_mib"] or 0 for r in results),
-                "max_worker_baseline_rss_mib":max(r["baseline_rss_mib"] or 0 for r in results),
+                "max_worker_peak_rss_mib":mib(max(r["peak_rss_bytes"] for r in results)),
+                "max_worker_baseline_rss_mib":mib(max(r["baseline_rss_bytes"] for r in results)),
+                "sum_worker_peak_rss_mib":mib(sum(r["peak_rss_bytes"] for r in results)),
+                "peak_aggregate_worker_rss_mib":mib(sampler.peak_bytes),
+                "aggregate_ready_worker_rss_mib":mib(aggregate_ready),
+                "rss_sample_count":sampler.samples,
+                "rss_sample_interval_ms":SAMPLE_INTERVAL_SECONDS*1000,
                 "max_projection_ms":max(r["projection_ms"] for r in results),
                 "max_scoped_read_ms":max(r["scoped_read_ms"] for r in results),
                 "scoped_payload_bytes":results[0]["scoped_payload_bytes"],
                 "acked":count,"duplicates":total-unique,"remaining":remaining}
     finally:
+        release.set()
         for child in children:
             if child.is_alive(): child.kill();child.join()
 

@@ -15,6 +15,7 @@ import threading
 import unittest
 import urllib.parse
 from typing import Callable
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import main
@@ -4249,6 +4250,48 @@ class ManagedRequestParserTests(unittest.TestCase):
 
 
 class ManagedAppLifespanTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        temporary = tempfile.TemporaryDirectory(prefix="managed-lifespan-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.database_path = self.root / "leases" / "managed-import.sqlite3"
+        self.lock_path = self.database_path.with_suffix(".background.lock")
+        self.forward_path = self.lock_path.with_suffix(".forward.json")
+        # Use a real, isolated coordination directory on both Windows and
+        # POSIX. The failed-quiescence test deliberately retains ownership.
+        background = patch.multiple(
+            main,
+            managed_background_lock=None,
+            managed_background_ready=False,
+            managed_request_forwarder=None,
+            prompt_archive_runtime=main.prompt_archive_runtime,
+            prompt_archive_occurrence_receipt_path=main.prompt_archive_occurrence_receipt_path,
+        )
+        background.start()
+        self.addCleanup(background.stop)
+        self.addCleanup(self.release_background_lock)
+
+        prompts = patch.object(
+            main,
+            "read_sequential_prompt_settings_file",
+            return_value={
+                "directory_template": str(self.root / "prompts" / "{repository}"),
+                "agent_latest_file_template": str(
+                    self.root / "prompts" / "{repository}" / "{agent_phone}.json"
+                ),
+            },
+        )
+        prompts.start()
+        self.addCleanup(prompts.stop)
+
+    def release_background_lock(self) -> None:
+        # Test teardown only: production must retain the lock when the
+        # supervisor failed to quiesce. Close the FD before deleting the
+        # temporary directory (essential on Windows).
+        if main.managed_background_lock is not None:
+            main.managed_background_lock.release()
+
     def test_continuity_reconciler_retries_transient_failures_until_stopped(
         self,
     ) -> None:
@@ -4273,7 +4316,7 @@ class ManagedAppLifespanTests(unittest.IsolatedAsyncioTestCase):
         self,
     ) -> None:
         bootstrap = Mock(spec=TransactionalSprintImporter)
-        bootstrap.store = Mock()
+        bootstrap.store = Mock(database_path=self.database_path)
         supervisor = Mock()
         runtime = Mock()
         reconciled = threading.Event()
@@ -4292,7 +4335,7 @@ class ManagedAppLifespanTests(unittest.IsolatedAsyncioTestCase):
             with (
                 patch.dict(
                     os.environ,
-                    {"NGINX_QA_MANAGED_ROOT": "C:/managed-test-root"},
+                    {"NGINX_QA_MANAGED_ROOT": str(self.root)},
                 ),
                 patch.object(main, "restore_runtime_state", AsyncMock()),
                 patch.object(main, "shutdown_runtime_state", AsyncMock()),
@@ -4313,10 +4356,14 @@ class ManagedAppLifespanTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(reached)
                     self.assertIs(main.managed_continuity_runtime, runtime)
                     self.assertTrue(main.managed_continuity_thread.is_alive())
+                    self.assertTrue(main.managed_background_lock.owned)
+                    self.assertTrue(self.forward_path.is_file())
             self.assertIsNone(main.managed_continuity_runtime)
             self.assertIsNone(main.managed_continuity_stop_event)
             self.assertIsNone(main.managed_continuity_thread)
             supervisor.close.assert_called_once_with()
+            self.assertIsNone(main.managed_background_lock)
+            self.assertFalse(self.forward_path.exists())
         finally:
             (
                 main.managed_process_supervisor,
@@ -4330,7 +4377,7 @@ class ManagedAppLifespanTests(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         events: list[str] = []
         bootstrap = Mock(spec=TransactionalSprintImporter)
-        bootstrap.store = object()
+        bootstrap.store = SimpleNamespace(database_path=self.database_path)
         bootstrap.restore_committed_activations.side_effect = (
             lambda **_kwargs: events.append("restore-activations")
         )
@@ -4352,7 +4399,7 @@ class ManagedAppLifespanTests(unittest.IsolatedAsyncioTestCase):
             with (
                 patch.dict(
                     os.environ,
-                    {"NGINX_QA_MANAGED_ROOT": "C:/managed-test-root"},
+                    {"NGINX_QA_MANAGED_ROOT": str(self.root)},
                 ),
                 patch.object(
                     main,
@@ -4383,6 +4430,10 @@ class ManagedAppLifespanTests(unittest.IsolatedAsyncioTestCase):
             ):
                 async with main.app_lifespan(main.app):
                     events.append("serving")
+                    self.assertTrue(main.managed_background_lock.owned)
+                    self.assertTrue(self.forward_path.is_file())
+            self.assertIsNone(main.managed_background_lock)
+            self.assertFalse(self.forward_path.exists())
             self.assertEqual(
                 events,
                 [
@@ -4405,7 +4456,7 @@ class ManagedAppLifespanTests(unittest.IsolatedAsyncioTestCase):
     async def test_failed_supervisor_quiescence_preserves_port_holders(self) -> None:
         events: list[str] = []
         bootstrap = Mock(spec=TransactionalSprintImporter)
-        bootstrap.store = object()
+        bootstrap.store = SimpleNamespace(database_path=self.database_path)
         supervisor = Mock()
 
         def fail_close() -> None:
@@ -4423,7 +4474,7 @@ class ManagedAppLifespanTests(unittest.IsolatedAsyncioTestCase):
             with (
                 patch.dict(
                     os.environ,
-                    {"NGINX_QA_MANAGED_ROOT": "C:/managed-test-root"},
+                    {"NGINX_QA_MANAGED_ROOT": str(self.root)},
                 ),
                 patch.object(main, "restore_runtime_state", AsyncMock()),
                 patch.object(
@@ -4450,7 +4501,13 @@ class ManagedAppLifespanTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaisesRegex(RuntimeError, "injected close failure"):
                     async with main.app_lifespan(main.app):
                         events.append("serving")
+                        self.assertTrue(main.managed_background_lock.owned)
+                        self.assertTrue(self.forward_path.is_file())
                 close_ports.assert_not_called()
+                self.assertTrue(main.managed_background_lock.owned)
+                self.assertFalse(main.managed_background_ready)
+                self.assertIsNone(main.managed_request_forwarder)
+                self.assertFalse(self.forward_path.exists())
             self.assertEqual(
                 events,
                 ["serving", "close-supervisor", "shutdown-runtime"],

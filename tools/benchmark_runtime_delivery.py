@@ -15,6 +15,9 @@ import traceback
 from nginx_qa.runtime_sqlite import RuntimeStore
 from nginx_qa.transactional_registry import RegistryStore
 from tools.migrate_registry_sqlite import migrate
+from tools.benchmark_memory import (
+    SAMPLE_INTERVAL_SECONDS, WorkerRssSampler, collect_with_memory_sampling, mib, peak_rss_bytes,
+)
 import main
 
 
@@ -23,7 +26,7 @@ def make_event(queue, item, kind="get_event"):
                               {"queue_item_id":item["id"]}, {})
 
 
-def worker(db, index, workers, count, size, mode, ready, go, out):
+def worker(db, index, workers, count, size, mode, ready, go, out, release):
     try:
         store=RuntimeStore(RegistryStore(db))
         ready.put(index)
@@ -47,13 +50,9 @@ def worker(db, index, workers, count, size, mode, ready, go, out):
                 assert delivery["attempt"]==1
                 assert store.settle_delivery(item["id"],delivery["receipt"],"ack")["status"]=="acked"
                 latencies.append((time.perf_counter()-start)*1000)
-        try:
-            import resource
-            import sys
-            peak=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/(1024*1024 if sys.platform=="darwin" else 1024)
-        except ImportError:
-            peak=None
-        out.put({"n":len(latencies),"latencies":latencies,"peak_rss_mib":peak})
+        out.put({"n":len(latencies),"latencies":latencies,"peak_rss_bytes":peak_rss_bytes()})
+        if not release.wait(240):
+            raise TimeoutError("benchmark finish barrier")
     except BaseException:
         out.put({"error":traceback.format_exc()})
         raise
@@ -61,15 +60,18 @@ def worker(db, index, workers, count, size, mode, ready, go, out):
 
 def run_phase(db, workers, count, size, mode):
     ctx=mp.get_context("spawn")
-    ready,out,go=ctx.Queue(),ctx.Queue(),ctx.Event()
-    children=[ctx.Process(target=worker,args=(db,i,workers,count,size,mode,ready,go,out)) for i in range(workers)]
+    ready,out,go,release=ctx.Queue(),ctx.Queue(),ctx.Event(),ctx.Event()
+    children=[ctx.Process(target=worker,args=(db,i,workers,count,size,mode,ready,go,out,release)) for i in range(workers)]
     try:
         for child in children: child.start()
-        for _ in children: ready.get(timeout=60)
+        sampler = WorkerRssSampler([child.pid for child in children])
+        collect_with_memory_sampling(ready, workers, 60, sampler)
+        aggregate_ready = sampler.sample()
         start=time.perf_counter()
         go.set()
-        results=[out.get(timeout=180) for _ in children]
+        results=collect_with_memory_sampling(out, workers, 180, sampler, result_queue=True)
         elapsed=time.perf_counter()-start
+        release.set()
         for child in children:
             child.join(10)
             assert child.exitcode==0, results
@@ -79,8 +81,14 @@ def run_phase(db, workers, count, size, mode):
         assert len(numbers)==count, results
         return {"tasks":len(numbers),"elapsed_s":round(elapsed,3),"tasks_per_s":round(count/elapsed,1),
                 "p50_ms":percentile(.50),"p95_ms":percentile(.95),"p99_ms":percentile(.99),
-                "max_worker_peak_rss_mib":round(max(r["peak_rss_mib"] or 0 for r in results),2)}
+                "max_worker_peak_rss_mib":mib(max(r["peak_rss_bytes"] for r in results)),
+                "sum_worker_peak_rss_mib":mib(sum(r["peak_rss_bytes"] for r in results)),
+                "peak_aggregate_worker_rss_mib":mib(sampler.peak_bytes),
+                "aggregate_ready_worker_rss_mib":mib(aggregate_ready),
+                "rss_sample_count":sampler.samples,
+                "rss_sample_interval_ms":SAMPLE_INTERVAL_SECONDS*1000}
     finally:
+        release.set()
         for child in children:
             if child.is_alive(): child.kill();child.join()
 
