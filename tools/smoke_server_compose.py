@@ -24,7 +24,7 @@ def request(base, path, expected=200, payload=None, decode=True):
     return json.loads(raw) if decode else raw
 
 
-def claim(base, phone, receiver="8887"):
+def claim(base, phone, receiver="9995"):
     return request(base, f"/worker/all/{phone}?to_phone={receiver}&lease_seconds=120")
 
 
@@ -32,19 +32,19 @@ def ack(base, task):
     return request(base, ACK, payload={"id": task["id"], "receipt": task["delivery"]["receipt"]})
 
 
-def enqueue(base, phone, message, receiver="8887"):
+def enqueue(base, phone, message, receiver="9995"):
     return request(base, f"/worker/all/{phone}", 201,
-                   {"message": message, "from_phone": "8886", "to_phone": receiver})
+                   {"message": message, "from_phone": "9994", "to_phone": receiver})
 
 
 def check_import(base):
-    imported = claim(base, "8888")
+    imported = claim(base, "9996")
     assert imported["id"] == "imported-task" and imported["message"] == "legacy task"
     assert imported["delivery"]["attempt"] == 1
     ack(base, imported)
     tasks = request(base, "/scheduled-tasks?limit=10")
     assert any(item["id"] == "imported-scheduled" for item in tasks["tasks"])
-    history = request(base, "/history?limit=100")
+    history = request(base, "/history?limit=100&date_from=2025-01-01&date_to=2025-01-02")
     assert "imported-history" in json.dumps(history)
     request(base, "/internal/metrics", 404, decode=False)
     print("Imported legacy queue, scheduled task and history verified through HTTP")
@@ -55,11 +55,12 @@ def load(base, tasks, concurrency):
 
     def worker(index):
         # Separate unmapped conversations; no real external Git calls.
-        phone = str(7000 + index)
+        phone = str(9100 + index % 800)
+        receiver = str(1000 + index)
         message = f"server-load-{index}:" + "x" * 4096
         begin = time.perf_counter()
-        posted = enqueue(base, phone, message)
-        task = claim(base, phone)
+        posted = enqueue(base, phone, message, receiver)
+        task = claim(base, phone, receiver)
         assert task["id"] == posted["id"] and task["message"] == message
         assert task["delivery"]["attempt"] == 1
         settled = ack(base, task)
@@ -80,16 +81,16 @@ def load(base, tasks, concurrency):
 
 
 def backup_seed(base, state):
-    result = enqueue(base, "8765", "survives backup and restore")
+    result = enqueue(base, "9993", "survives backup and restore")
     state.write_text(json.dumps({"id": result["id"]}), encoding="utf-8")
 
 
 def backup_verify(base, state):
     expected = json.loads(state.read_text(encoding="utf-8"))
-    task = claim(base, "8765")
+    task = claim(base, "9993")
     assert task["id"] == expected["id"] and task["message"] == "survives backup and restore"
     ack(base, task)
-    request(base, "/worker/all/8765?to_phone=8887&lease_seconds=1", 404)
+    request(base, "/worker/all/9993?to_phone=9995&lease_seconds=1", 404)
     assert request(base, "/queues?queue=worker-all&limit=1")["queues"]["worker-all"] == 0
     tasks = request(base, "/scheduled-tasks?limit=10")
     assert any(item["id"] == "imported-scheduled" for item in tasks["tasks"])
@@ -105,7 +106,7 @@ def make_fixture(root):
     (runtime / "queues" / "worker-all.json").write_text(json.dumps({
         "schema_version": 1, "queue": "worker-all", "items": [{
             "id": "imported-task", "queued_at": "2025-01-01T00:00:00Z", "message": "legacy task",
-            "metadata": {"conversation_phone": "8888", "from_phone": "8886", "to_phone": "8887"},
+            "metadata": {"conversation_phone": "9996", "from_phone": "9994", "to_phone": "9995"},
         }],
     }))
     (runtime / "scheduled_tasks.json").write_text(json.dumps({
