@@ -34,15 +34,20 @@ PROJECT_ID = "9010"
 SPRINT_ID = "msv1-" + "b" * 64
 MANIFEST_PATH = "orchestration/staging.json"
 MANIFEST_SHA256 = "c" * 64
-SERVICE_ROOT = Path("C:/staging/source")
-STATE_BASE = Path("C:/staging-state")
+def _fixture_path(windows: str) -> Path:
+    """Use absolute, host-native paths for injected staging snapshots."""
+    return Path(windows if os.name == "nt" else "/" + windows.replace(":", "", 1))
+
+
+SERVICE_ROOT = _fixture_path("C:/staging/source")
+STATE_BASE = _fixture_path("C:/staging-state")
 CHILD_PYTHON = STATE_BASE / ".venv" / "Scripts" / "python.exe"
 RUNTIME_ROOT = STATE_BASE / "runtime_state"
 MANAGED_ROOT = STATE_BASE / "managed"
-PROTECTED_ROOTS = (Path("D:/live"), Path("D:/Prompt"))
+PROTECTED_ROOTS = (_fixture_path("D:/live"), _fixture_path("D:/Prompt"))
 
 
-def config_fixture(*, evidence_path: Path = Path("C:/staging-state/evidence/run.json")):
+def config_fixture(*, evidence_path: Path = STATE_BASE / "evidence" / "run.json"):
     return runner.PrepareConfig(
         repo_root=SERVICE_ROOT,
         expected_sha=SHA,
@@ -783,7 +788,7 @@ class StagingQualificationRunnerTests(unittest.TestCase):
 
     def test_runtime_snapshot_rejects_wrong_roots_or_protected_roots(self) -> None:
         bundle, response = runtime_fixture()
-        bundle["state"]["runtime_config"]["managed_root"] = "D:/live/managed"
+        bundle["state"]["runtime_config"]["managed_root"] = str(_fixture_path("D:/live/managed"))
         with self.assertRaisesRegex(runner.QualificationError, "exact staging boundary"):
             validate_runtime(bundle, response)
 
@@ -821,11 +826,11 @@ class StagingQualificationRunnerTests(unittest.TestCase):
             validate_runtime(
                 bundle,
                 response,
-                expected_child_python=Path("C:/other/.venv/Scripts/python.exe"),
+                expected_child_python=_fixture_path("C:/other/.venv/Scripts/python.exe"),
             )
         bundle, response = runtime_fixture()
         bundle["state"]["processes"][0]["executable_path"] = (
-            "C:/Windows/System32/notepad.exe"
+            str(_fixture_path("C:/Windows/System32/notepad.exe"))
         )
         sync_process_owner(bundle)
         with self.assertRaisesRegex(runner.QualificationError, "staging interpreter"):
@@ -837,7 +842,7 @@ class StagingQualificationRunnerTests(unittest.TestCase):
 
     def test_runtime_snapshot_rejects_process_runtime_escape(self) -> None:
         bundle, response = runtime_fixture()
-        escaped = "D:/nginx-qa"
+        escaped = str(_fixture_path("D:/nginx-qa"))
         process = bundle["state"]["processes"][0]
         process["process_id"] = escaped
         process["runtime_root"] = escaped
@@ -1067,7 +1072,7 @@ class StagingQualificationRunnerTests(unittest.TestCase):
 
     def test_host_listener_proof_binds_pid_command_ancestry_and_cwd(self) -> None:
         config = config_fixture()
-        base_python = "C:/Python312/python.exe"
+        base_python = str(_fixture_path("C:/Python312/python.exe"))
         marker = {"base_python": base_python}
         identity = SimpleNamespace(
             pid=9000,
@@ -1086,7 +1091,7 @@ class StagingQualificationRunnerTests(unittest.TestCase):
             {
                 "pid": 8000,
                 "parent_pid": 0,
-                "executable_path": "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe",
+                "executable_path": str(_fixture_path("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe")),
                 "command_line": "powershell.exe",
             },
         ]
@@ -1122,12 +1127,12 @@ class StagingQualificationRunnerTests(unittest.TestCase):
                 identity_fn=lambda _pid: identity,
                 chain_fn=lambda _pid: chain,
                 argv_fn=lambda _line: argv,
-                cwd_fn=lambda _pid: "C:/wrong",
+                cwd_fn=lambda _pid: str(_fixture_path("C:/wrong")),
             )
 
     def test_host_listener_ancestry_allows_only_proven_chain_termination(self) -> None:
         config = config_fixture()
-        base_python = "C:/Python312/python.exe"
+        base_python = str(_fixture_path("C:/Python312/python.exe"))
         marker = {"base_python": base_python}
         identity = SimpleNamespace(
             pid=9000,
@@ -1170,7 +1175,7 @@ class StagingQualificationRunnerTests(unittest.TestCase):
             {
                 "pid": 8000,
                 "parent_pid": 3924,
-                "executable_path": "C:/Program Files/PowerShell/7/pwsh.exe",
+                "executable_path": str(_fixture_path("C:/Program Files/PowerShell/7/pwsh.exe")),
                 "command_line": "launcher",
             },
         ]
@@ -1652,7 +1657,7 @@ class StagingQualificationRunnerTests(unittest.TestCase):
                 host_proof = {
                     "pid": 9000,
                     "birth_token_sha256": "f" * 64,
-                    "executable_path": "C:/Python312/python.exe",
+                    "executable_path": str(_fixture_path("C:/Python312/python.exe")),
                     "cwd": str(SERVICE_ROOT),
                     "venv_ancestry": True,
                     "command_sha256": "1" * 64,
@@ -1834,7 +1839,7 @@ class StagingQualificationRunnerTests(unittest.TestCase):
                 host_proof = {
                     "pid": 9000,
                     "birth_token_sha256": "f" * 64,
-                    "executable_path": "C:/Python312/python.exe",
+                    "executable_path": str(_fixture_path("C:/Python312/python.exe")),
                     "cwd": str(SERVICE_ROOT),
                     "venv_ancestry": True,
                     "command_sha256": "1" * 64,
@@ -1913,7 +1918,7 @@ class StagingQualificationRunnerTests(unittest.TestCase):
             host_proof = {
                 "pid": 9000,
                 "birth_token_sha256": "f" * 64,
-                "executable_path": "C:/Python312/python.exe",
+                "executable_path": str(_fixture_path("C:/Python312/python.exe")),
                 "cwd": str(SERVICE_ROOT),
                 "venv_ancestry": True,
                 "command_sha256": "1" * 64,

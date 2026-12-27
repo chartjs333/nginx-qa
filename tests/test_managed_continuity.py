@@ -26,6 +26,7 @@ from nginx_qa.managed_continuity import (
     _stable_id,
 )
 from nginx_qa.managed_import import ManagedImportStore, TransactionalSprintImporter
+from nginx_qa.git_provider import ManagedGitProvider
 from nginx_qa.sprint_types import (
     canonical_json_bytes,
     managed_activation_invariant_issues,
@@ -105,6 +106,10 @@ class ManagedContinuityTests(unittest.TestCase):
             {},
             store=self.store,
             branch_leases=self.branch_leases,
+            # The state-machine fixture intentionally models a frozen Windows
+            # deployment. Bind a real, isolated native provider on POSIX;
+            # operations touching the simulated repository are mocked per test.
+            git_provider=ManagedGitProvider(root / "managed", {}) if os.name != "nt" else None,
         )
         self.runtime = ManagedContinuityRuntime(
             self.importer,

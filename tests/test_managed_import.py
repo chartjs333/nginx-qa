@@ -1,7 +1,7 @@
 import asyncio
 import hashlib
 import json
-from contextlib import closing
+from contextlib import closing, nullcontext
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -287,6 +287,15 @@ class ManagedImportFixture(unittest.TestCase):
             allow_local_transport=True,
             **kwargs,
         )
+
+
+def _storage_only_process_fixture(test):
+    """Simulate aggregate-limit support only for non-launch tests on POSIX."""
+    if os.name == "nt":
+        return test
+    return patch(
+        "nginx_qa.managed_import._aggregate_process_limits_supported", new=lambda: True
+    )(test)
 
 
 class TransactionalSprintImporterTests(ManagedImportFixture):
@@ -1323,6 +1332,10 @@ class TransactionalSprintImporterTests(ManagedImportFixture):
         self.assertNotIn(project_id, workspace["expected_root"])
         self.assertEqual(managed_activation_invariant_issues(state), ())
 
+    # These transaction tests prepare state and reserve sockets, but never
+    # launch a managed worker. Simulate a capable aggregate-limit backend
+    # without weakening the production platform preflight.
+    @_storage_only_process_fixture
     def test_process_activation_atomically_reserves_port_and_owner(self) -> None:
         changed = json.loads(
             (self.source / self.manifest_path).read_text(encoding="utf-8")
@@ -1378,6 +1391,7 @@ class TransactionalSprintImporterTests(ManagedImportFixture):
         finally:
             restarted_reservations.close_all()
 
+    @_storage_only_process_fixture
     def test_startup_restore_skips_receipted_prepared_port_in_both_paths(self) -> None:
         changed = json.loads(
             (self.source / self.manifest_path).read_text(encoding="utf-8")
@@ -1467,6 +1481,7 @@ class TransactionalSprintImporterTests(ManagedImportFixture):
         finally:
             restarted_reservations.close_all()
 
+    @_storage_only_process_fixture
     def test_launch_receipt_matcher_requires_exact_json_types_and_fields(self) -> None:
         changed = json.loads(
             (self.source / self.manifest_path).read_text(encoding="utf-8")
@@ -1566,6 +1581,7 @@ class TransactionalSprintImporterTests(ManagedImportFixture):
                 importer._matching_launch_receipt(state, process, pid_root)
             )
 
+    @_storage_only_process_fixture
     def test_startup_restore_rebinds_port_when_launch_receipt_is_corrupt(self) -> None:
         changed = json.loads(
             (self.source / self.manifest_path).read_text(encoding="utf-8")
@@ -1618,6 +1634,7 @@ class TransactionalSprintImporterTests(ManagedImportFixture):
         finally:
             restarted_reservations.close_all()
 
+    @_storage_only_process_fixture
     def test_activation_holds_port_before_workspace_publication_boundary(self) -> None:
         changed = json.loads(
             (self.source / self.manifest_path).read_text(encoding="utf-8")
@@ -1648,6 +1665,7 @@ class TransactionalSprintImporterTests(ManagedImportFixture):
         self.assertEqual(result.http_status, 201)
         self.assertTrue(competitor_was_blocked)
 
+    @_storage_only_process_fixture
     def test_failed_activation_releases_os_port_reservation(self) -> None:
         changed = json.loads(
             (self.source / self.manifest_path).read_text(encoding="utf-8")
@@ -1669,6 +1687,7 @@ class TransactionalSprintImporterTests(ManagedImportFixture):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as candidate:
             candidate.bind(("127.0.0.1", self.runtime_config["child_port_start"]))
 
+    @_storage_only_process_fixture
     def test_process_plan_does_not_reresolve_path_after_restart(self) -> None:
         changed = json.loads(
             (self.source / self.manifest_path).read_text(encoding="utf-8")
@@ -1712,6 +1731,7 @@ class TransactionalSprintImporterTests(ManagedImportFixture):
         assert state is not None
         self.assertEqual(state["processes"][0]["executable_path"], frozen_executable)
 
+    @_storage_only_process_fixture
     def test_port_snapshot_change_at_activate_has_no_partial_ownership(self) -> None:
         changed = json.loads(
             (self.source / self.manifest_path).read_text(encoding="utf-8")
@@ -2948,6 +2968,7 @@ class TransactionalSprintImporterTests(ManagedImportFixture):
         self.assertEqual(len(state["workspaces"]), 2)
         self.assertEqual(managed_activation_invariant_issues(state), ())
 
+    @_storage_only_process_fixture
     def test_migrated_runtime_keeps_unmarked_process_semantics_strict(self) -> None:
         changed = json.loads(
             (self.source / self.manifest_path).read_text(encoding="utf-8")
@@ -3855,6 +3876,7 @@ class TransactionalSprintImporterTests(ManagedImportFixture):
         self.assertEqual(replay.http_status, 200)
         self.assertTrue(replay.response["deduplicated"])
 
+    @_storage_only_process_fixture
     def test_process_manifest_requires_an_available_child_port(self) -> None:
         changed = json.loads(
             (self.source / self.manifest_path).read_text(encoding="utf-8")
@@ -3942,10 +3964,10 @@ class TransactionalSprintImporterTests(ManagedImportFixture):
         self.push_manifest(changed, "unsupported aggregate process limits")
         importer = self.importer()
 
-        with patch(
+        with (patch(
             "nginx_qa.managed_import._aggregate_process_limits_supported",
             return_value=False,
-        ):
+        ) if os.name == "nt" else nullcontext()):
             with self.assertRaises(ManagedImportError) as raised:
                 importer.start(self.project_id, self.request)
 

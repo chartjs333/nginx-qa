@@ -1084,13 +1084,21 @@ def _assert_existing_chain_not_redirected(
         # allowed managed workspace even when service_state is its protected
         # parent; candidate calls continue through the guarded public API.
         lstat_function = _ORIGINAL_LSTAT
-    local = _strict_local_windows_path(path)
-    drive, tail = ntpath.splitdrive(local)
-    current = pathlib.Path(drive + "\\")
-    chain = [current]
-    for component in (item for item in tail.split("\\") if item):
-        current = current / component
-        chain.append(current)
+    if os.name != "nt" and not LOCAL_DRIVE_PATH_RE.match(str(path)):
+        # The artifact reader/writer and controller lock also have POSIX
+        # implementations. Inspect every ancestor, never resolve away links.
+        local_path = path.absolute()
+        if local_path.anchor != "/" or ".." in local_path.parts:
+            raise QualificationError("PSC_QUALIFICATION_PATH_ALIAS_UNSUPPORTED")
+        chain = [*reversed(local_path.parents), local_path]
+    else:
+        local = _strict_local_windows_path(path)
+        drive, tail = ntpath.splitdrive(local)
+        current = pathlib.Path(drive + "\\")
+        chain = [current]
+        for component in (item for item in tail.split("\\") if item):
+            current = current / component
+            chain.append(current)
     for index, item in enumerate(chain):
         try:
             metadata = lstat_function(item)
@@ -1184,9 +1192,19 @@ def _reject_forbidden_path(path: pathlib.Path, roots: Sequence[Any]) -> None:
 
 
 def _require_path_below(path: pathlib.Path, root: pathlib.Path) -> None:
-    candidate = _strict_local_windows_path(path.absolute())
-    boundary = _strict_local_windows_path(root.absolute())
-    if candidate == boundary or not _under(candidate, boundary):
+    if os.name == "nt":
+        candidate = _strict_local_windows_path(path.absolute())
+        boundary = _strict_local_windows_path(root.absolute())
+        within = candidate != boundary and _under(candidate, boundary)
+    else:
+        native_candidate = path.absolute()
+        native_boundary = root.absolute()
+        within = (
+            ".." not in native_candidate.parts
+            and ".." not in native_boundary.parts
+            and native_boundary in native_candidate.parents
+        )
+    if not within:
         raise QualificationError("PSC_QUALIFICATION_OUTPUT_OUTSIDE_RUN_ROOT")
     _assert_existing_chain_not_redirected(root)
     _assert_existing_chain_not_redirected(path.parent)

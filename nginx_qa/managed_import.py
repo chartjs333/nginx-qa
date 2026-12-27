@@ -70,8 +70,9 @@ from .sprint_types import (
     managed_runtime_config_invariant_issues,
     relative_git_path_valid,
     resolve_sprint_type,
-    windows_absolute_path_key,
-    windows_path_is_within,
+    managed_absolute_path_key,
+    managed_path_flavor,
+    managed_path_is_within,
 )
 from .workspace_manager import (
     ManagedWorkspace,
@@ -464,17 +465,21 @@ def _parse_bool(value: str) -> bool:
 
 
 def _normalized_path(value: str) -> str:
-    if windows_absolute_path_key(value) is None:
-        raise ValueError("managed path must be a canonical absolute DOS path")
-    if os.name == "nt":
+    flavor = managed_path_flavor(value)
+    if flavor is None:
+        raise ValueError("managed path must be canonical and absolute")
+    # Foreign paths can still be inspected by offline configuration tooling.
+    # Actual mutation roots are separately checked against native absolute
+    # paths and the filesystem by ManagedWorkspaceManager.
+    if flavor == ("windows" if os.name == "nt" else "posix"):
         path = Path(value)
         resolved = Path(os.path.realpath(path.resolve(strict=False)))
         if os.path.normcase(os.path.normpath(str(path.absolute()))) != os.path.normcase(
             os.path.normpath(str(resolved))
         ):
             raise ValueError("managed path contains a filesystem alias")
-        return str(resolved).replace("\\", "/")
-    return value.replace("\\", "/")
+        return resolved.as_posix()
+    return value.replace("\\", "/") if flavor == "windows" else value
 
 
 def normalize_managed_runtime_config(
@@ -5315,7 +5320,9 @@ class TransactionalSprintImporter:
                 found = shutil.which(raw_executable)
                 if found:
                     executable = str(Path(found).resolve(strict=False))
-        if executable is None or windows_absolute_path_key(executable) is None:
+        if executable is None or managed_absolute_path_key(
+            executable, flavor="windows" if os.name == "nt" else "posix"
+        ) is None:
             issues.append(
                 {
                     "code": "RESOURCE_LIMIT_UNSUPPORTED",
@@ -5325,7 +5332,7 @@ class TransactionalSprintImporter:
             )
             executable = str(Path(sys.executable).resolve(strict=False))
         if any(
-            isinstance(root, str) and windows_path_is_within(executable, root)
+            isinstance(root, str) and managed_path_is_within(executable, root)
             for root in self.runtime_config.get("protected_roots", [])
         ):
             issues.append(

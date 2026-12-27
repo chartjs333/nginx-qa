@@ -35,6 +35,7 @@ from .sprint_types import (
     managed_node_path_segment,
     managed_project_path_segment,
     managed_sprint_path_segment,
+    posix_absolute_path_key,
     windows_absolute_path_key,
     windows_path_segment_valid,
 )
@@ -168,6 +169,10 @@ class ManagedWorkspaceManager:
                 raise WorkspaceError(
                     "WORKSPACE_ROOT_FORBIDDEN", "managed root is not canonical"
                 )
+        elif posix_absolute_path_key(raw_text) is None:
+            raise WorkspaceError(
+                "WORKSPACE_ROOT_FORBIDDEN", "managed root is not canonical"
+            )
         resolved = Path(os.path.realpath(raw.resolve(strict=False)))
         if _path_key(raw.absolute()) != _path_key(resolved):
             raise WorkspaceError(

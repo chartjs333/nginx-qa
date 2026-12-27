@@ -1,6 +1,7 @@
 import copy
 import inspect
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -285,13 +286,19 @@ class PscQualificationRunnerTests(unittest.TestCase):
         self.assertFalse(
             runner._lexically_within(r"D:\Prompt-copy\item", r"D:\Prompt")
         )
-        self.assertQualificationCode(
-            "PSC_QUALIFICATION_PROTECTED_ROOT_ACCESS",
-            runner._reject_forbidden_path,
-            pathlib.Path(r"D:\Prompt\live.json"),
-            tuple(runner.BUILTIN_PROTECTED_ROOTS.values()),
-        )
+        if os.name == "nt":
+            self.assertQualificationCode(
+                "PSC_QUALIFICATION_PROTECTED_ROOT_ACCESS",
+                runner._reject_forbidden_path,
+                pathlib.Path(r"D:\Prompt\live.json"),
+                tuple(runner.BUILTIN_PROTECTED_ROOTS.values()),
+            )
+        else:
+            self.assertQualificationCode(
+                "PSC_QUALIFICATION_WINDOWS_REQUIRED", runner._query_dos_device, "D:"
+            )
 
+    @unittest.skipUnless(os.name == "nt", "Windows DOS-device isolation")
     def test_run_root_overlap_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             base = pathlib.Path(directory)
@@ -313,6 +320,7 @@ class PscQualificationRunnerTests(unittest.TestCase):
                 [str(forbidden)],
             )
 
+    @unittest.skipUnless(os.name == "nt", "Windows DOS-device isolation")
     def test_named_protected_roots_cover_subst_alias_and_allow_workspace(self) -> None:
         mappings = {
             "C:": r"\Device\HarddiskVolumeC",
