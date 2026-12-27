@@ -12962,7 +12962,11 @@ def _runtime_sqlite():
 
 
 async def durable_runtime_call(fn, *args, **kwargs):
-    """Cancellation must not release a barrier while its SQL write is running."""
+    """Wait for the worker to finish before propagating cancellation.
+
+    This preserves transaction barriers and ensures even read connections
+    are closed before shutdown releases the owning runtime.
+    """
     pending = asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs))
     cancelled = False
     while not pending.done():
@@ -12970,7 +12974,16 @@ async def durable_runtime_call(fn, *args, **kwargs):
             await asyncio.shield(pending)
         except asyncio.CancelledError:
             cancelled = True
-    result = pending.result()
+        except Exception:
+            # The shield forwards worker errors. Retrieve them below so a
+            # simultaneous cancellation cannot be lost to a retry loop.
+            break
+    try:
+        result = pending.result()
+    except Exception as error:
+        if cancelled:
+            raise asyncio.CancelledError() from error
+        raise
     if cancelled:
         raise asyncio.CancelledError()
     return result
@@ -13368,7 +13381,12 @@ async def release_sqlite_scheduled(store,task_id,reason,trigger_record=None,port
 async def poll_sqlite_scheduler_once(store,*,trigger_only=False):
     from nginx_qa.runtime_sqlite import time_key
     now=time_key(datetime.now(timezone.utc))
-    ids=await asyncio.to_thread(store.scheduled_ready_ids,now,limit=_RUNTIME_SCHEDULER_BATCH,trigger_only=trigger_only)
+    # A cancelled to_thread await would leave the SQLite read running in
+    # the executor. Drain it before shutdown so its connection is closed.
+    ids=await durable_runtime_call(
+        store.scheduled_ready_ids, now, limit=_RUNTIME_SCHEDULER_BATCH,
+        trigger_only=trigger_only,
+    )
     results=[]
     for task_id in ids:
         result=await release_sqlite_scheduled(store,task_id,"delay_elapsed",ready_at=now)
@@ -31050,7 +31068,9 @@ async def maybe_forward_history_record_to_telegram(
     destination = telegram_history_destination()
     if not destination["token"] or not destination["chat_id"]:
         return False
-    project = await asyncio.to_thread(telegram_history_project_for_record, record)
+    # The scheduler can reach this registry lookup after releasing a task.
+    # On shutdown its database/file-lock reader must also finish first.
+    project = await durable_runtime_call(telegram_history_project_for_record, record)
     if project is None:
         return False
     return await asyncio.to_thread(

@@ -102,25 +102,26 @@ class ForwardingTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/"owner.forward.json"
             seen=[]
+            disconnected=asyncio.Event()
             async def fake(reader,writer):
                 try:
                     writer.write(b"c"*32);await writer.drain()
                     seen.append(await reader.readexactly(64))
-                    writer.write(b"f"*32);await writer.drain()
                     try:
+                        writer.write(b"f"*32);await writer.drain()
                         seen.append(await reader.read())
-                    except ConnectionResetError:
-                        # Refused handshake closes the socket without sending
-                        # the authenticated request. A reset is also EOF.
+                    except (ConnectionResetError, BrokenPipeError):
+                        # Rejection can reset the socket while the forged proof
+                        # is being written, or while waiting for request bytes.
                         pass
                 finally:
                     writer.close()
-                    # A forged handshake is deliberately disconnected.
-                    # Windows Proactor reports that reset on wait_closed().
                     try:
                         await writer.wait_closed()
-                    except ConnectionResetError:
+                    except (ConnectionResetError, BrokenPipeError):
                         pass
+                    finally:
+                        disconnected.set()
             server=await asyncio.start_server(fake,"127.0.0.1",0)
             try:
                 _publish(path,server.sockets[0].getsockname()[1],b"k"*32)
@@ -132,6 +133,7 @@ class ForwardingTests(unittest.IsolatedAsyncioTestCase):
                 async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://test") as c:
                     result=await c.post(ROUTE,headers={"authorization":"SECRET"},content=b"PRIVATE")
                     self.assertEqual(result.status_code,503)
+                await asyncio.wait_for(disconnected.wait(), timeout=5)
                 self.assertTrue(seen)
                 self.assertNotIn(b"SECRET",b"".join(seen))
                 self.assertNotIn(b"PRIVATE",b"".join(seen))

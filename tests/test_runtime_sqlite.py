@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import threading
 import subprocess
 import sys
 from datetime import datetime,timezone,timedelta
@@ -307,6 +308,93 @@ class RuntimeTests(SQLiteFixture,unittest.IsolatedAsyncioTestCase):
             self.assertEqual(delivered["id"],ids[-1])
             self.runtime.settle_delivery(delivered["id"],delivered["delivery"]["receipt"],"ack")
         self.assertEqual(self.runtime.queue_count(("worker-all",),{"context_key":OTHER}),1)
+
+    async def test_scheduler_shutdown_waits_for_inflight_sqlite_read(self):
+        for fail_after_release in (False, True):
+            with self.subTest(fail_after_release=fail_after_release):
+                await self._assert_scheduler_shutdown_drains_read(fail_after_release)
+
+    async def _assert_scheduler_shutdown_drains_read(self, fail_after_release):
+        # Cancelling an asyncio.to_thread await does not stop the underlying
+        # thread. Hold a real SQLite read transaction open until we explicitly
+        # unblock it, reproducing the Windows database-file cleanup race.
+        entered = threading.Event()
+        release = threading.Event()
+        closed = threading.Event()
+        calls = 0
+
+        def blocked_ready_ids(now, **kwargs):
+            nonlocal calls
+            calls += 1
+            try:
+                with self.registry.transaction() as con:
+                    con.execute("SELECT count(*) FROM runtime_scheduled_tasks").fetchone()
+                    entered.set()
+                    if not release.wait(10):
+                        raise TimeoutError("test did not release the scheduler read")
+                    if fail_after_release:
+                        raise RuntimeError("injected read error during shutdown")
+                return []
+            finally:
+                closed.set()
+
+        with patch.object(self.runtime, "scheduled_ready_ids", blocked_ready_ids):
+            main.runtime_scheduler_task = asyncio.create_task(
+                main.sqlite_scheduler_loop(self.runtime)
+            )
+            shutdown = None
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                shutdown = asyncio.create_task(main.shutdown_runtime_state())
+                done, _ = await asyncio.wait({shutdown}, timeout=0.1)
+                self.assertIsNone(main.runtime_scheduler_task)
+                self.assertFalse(done, "shutdown returned while SQLite remained open")
+                self.assertFalse(closed.is_set())
+            finally:
+                release.set()
+                self.assertTrue(await asyncio.to_thread(closed.wait, 5))
+                if shutdown is not None:
+                    await asyncio.wait_for(shutdown, timeout=5)
+                else:
+                    await main.shutdown_runtime_state()
+        self.assertIsNone(main.runtime_scheduler_task)
+        self.assertEqual(calls, 1, "cancelled scheduler polled again")
+
+    async def test_cancelled_telegram_lookup_drains_registry_read_before_exit(self):
+        entered = threading.Event()
+        release = threading.Event()
+        closed = threading.Event()
+
+        def blocked_lookup(_record):
+            try:
+                with self.registry.transaction() as con:
+                    con.execute("SELECT count(*) FROM registry_documents").fetchone()
+                    entered.set()
+                    if not release.wait(10):
+                        raise TimeoutError("test did not release the registry read")
+                return {"project_phone": "9002"}
+            finally:
+                closed.set()
+
+        with patch.object(main, "telegram_history_destination",
+                          return_value={"token": "synthetic", "chat_id": "synthetic"}), \
+             patch.object(main, "telegram_history_project_for_record", blocked_lookup), \
+             patch.object(main, "forward_history_record_to_telegram") as send:
+            notification = asyncio.create_task(
+                main.maybe_forward_history_record_to_telegram(record("notification"))
+            )
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                notification.cancel()
+                done, _ = await asyncio.wait({notification}, timeout=0.1)
+                self.assertFalse(done, "cancelled lookup left its registry read open")
+                self.assertFalse(closed.is_set())
+            finally:
+                release.set()
+                self.assertTrue(await asyncio.to_thread(closed.wait, 5))
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(notification, timeout=5)
+            send.assert_not_called()
 
     async def test_pass_trigger_persisted_and_late_schedule_not_released(self):
         ctx={"git_context_key":KEY}
