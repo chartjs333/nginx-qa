@@ -310,10 +310,9 @@ def _legacy_result_artifacts(state, projected, artifacts):
         if w["artifact"] and w["head"] == head:
             artifact = w["artifact"]
         else:
-            from .managed_git_safety import git
+            from .managed_git_safety import git, git_tempdir
             mirror = _verified_legacy_mirror(state)
-            with tempfile.TemporaryDirectory(prefix="v3-legacy-result-",dir=artifacts.parent) as temp:
-                repo = Path(temp)
+            with git_tempdir(prefix="v3-legacy-result-",scratch=artifacts.parent) as repo:
                 git(repo, "init", "--bare", "--template=", "--object-format=" + ("sha256" if len(head)==64 else "sha1"))
                 git(repo, "fetch", "--no-tags", str(mirror), head + ":refs/heads/result")
                 git(repo, "symbolic-ref", "HEAD", "refs/heads/result")

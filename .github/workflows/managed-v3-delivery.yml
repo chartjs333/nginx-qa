@@ -1,0 +1,36 @@
+name: Managed v3 delivery qualification
+
+on:
+  push:
+    paths:
+      - "nginx_qa/managed_*"
+      - nginx_qa/native_managed_pool.py
+      - "native/**"
+      - "tests/test_managed_v3*.py"
+      - tests/native_v3_workspace_probe.cpp
+      - "schemas/managed-runtime-state-v3.schema.json"
+      - .github/workflows/managed-v3-delivery.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  delivery:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install runtime test dependencies
+        run: python -m pip install psutil httpx -r requirements.txt
+      - name: Review, publication, backup, process and history checks
+        run: python -m unittest tests.test_managed_v3_delivery tests.test_managed_runtime_v3 tests.test_native_managed_pool -v

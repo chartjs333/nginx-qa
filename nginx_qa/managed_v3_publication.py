@@ -11,7 +11,7 @@ import tempfile
 import time
 
 from .git_provider import ManagedFileLock, canonical_remote_from_address
-from .managed_git_safety import git, git_env, OID, scan_history, HistoryBlocked
+from .managed_git_safety import git, git_env, OID, scan_history, HistoryBlocked, git_tempdir
 from .managed_runtime_v3 import _require, canonical, digest, file_digest, MAX_BUNDLE
 
 
@@ -34,8 +34,7 @@ def bundle_repo(bundle, *, head=None, scratch=None):
     bundle = Path(bundle).absolute()
     _require(not bundle.is_symlink() and bundle.is_file() and 0 < bundle.stat().st_size <= MAX_BUNDLE,
              "invalid result bundle")
-    with tempfile.TemporaryDirectory(prefix="v3-result-",dir=scratch) as name:
-        repo = Path(name)
+    with git_tempdir(prefix="v3-result-",scratch=scratch) as repo:
         heads = git(repo, "bundle", "list-heads", str(bundle)).stdout.decode("ascii").splitlines()
         found = [line.split()[0] for line in heads if line.split()[1:] == ["HEAD"]]
         _require(len(found) == 1 and OID.fullmatch(found[0]) and (head is None or head == found[0]),

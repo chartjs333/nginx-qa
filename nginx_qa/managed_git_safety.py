@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import json
+import errno
+from contextlib import contextmanager
+import time
 import os
 from pathlib import Path
 import re
@@ -39,13 +42,32 @@ def git_env():
 def git(root, *args, env=None, allowed=(0,), timeout=600):
     proc = subprocess.run(["git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false",
                            "-c", "pack.windowMemory=32m", "-c", "pack.threads=1",
-                           "-c", "core.deltaBaseCacheLimit=16m",
+                           "-c", "core.deltaBaseCacheLimit=16m", "-c", "gc.auto=0",
+                           "-c", "maintenance.auto=false", "-c", "gc.autoDetach=false",
                            "-C", str(root), *args], env=env or git_env(), stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
     if proc.returncode not in allowed:
         # stderr may contain a credential or untrusted repository content.
         raise ValueError("Git operation failed: " + args[0])
     return proc
+
+
+@contextmanager
+def git_tempdir(*, prefix, scratch=None):
+    """Bounded retry for transient pack-index sharing and cleanup races."""
+    temporary=tempfile.TemporaryDirectory(prefix=prefix,dir=scratch)
+    try:
+        yield Path(temporary.name)
+    finally:
+        for attempt in range(11):
+            try:
+                temporary.cleanup()
+                break
+            except OSError as exc:
+                transient=exc.errno in (errno.ENOTEMPTY,errno.EBUSY,errno.EACCES,errno.EPERM)
+                if not transient or attempt==10:
+                    raise
+                time.sleep(.2*(attempt+1))
 
 
 def scan_history(repo, *revisions):
@@ -91,8 +113,19 @@ def scan_history(repo, *revisions):
                     if len(findings) >= MAX_FINDINGS:
                         break
             finally:
-                reader.kill()
-                reader.wait()
+                # Close the protocol normally: on Windows Git's launcher may
+                # have a child holding a memory-mapped pack index. Killing the
+                # launcher immediately leaves that child and its handles alive.
+                reader.stdin.close()
+                reader.stdout.close()
+                try:
+                    code=reader.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    reader.kill()
+                    reader.wait()
+                    raise ValueError("Git object reader did not exit")
+                if code and not findings:
+                    raise ValueError("Git object reader exited unsuccessfully")
     return {"version": 1, "objects_scanned": count, "findings": findings[:MAX_FINDINGS],
             "clean": not findings, "truncated": len(findings) >= MAX_FINDINGS}
 
@@ -110,8 +143,7 @@ def write_report(path, report):
 
 def scan_bundle(bundle, *, expected_head=None, scratch=None):
     """Never inspect worker Git config; import a self-contained object bundle."""
-    with tempfile.TemporaryDirectory(prefix="v3-history-",dir=scratch) as name:
-        repo = Path(name)
+    with git_tempdir(prefix="v3-history-",scratch=scratch) as repo:
         heads = git(repo, "bundle", "list-heads", str(Path(bundle).absolute())).stdout.decode("ascii").splitlines()
         head = [line.split()[0] for line in heads if line.split()[1:] == ["HEAD"]]
         if len(head) != 1 or not OID.fullmatch(head[0]) or (expected_head and expected_head != head[0]):

@@ -317,6 +317,7 @@ class PreflightTests(unittest.TestCase):
         with patch("nginx_qa.managed_cutover_preflight._processes",return_value=[(567891,1,"worker","")]):
             with self.assertRaisesRegex(ValueError,"recorded-pid"):
                 verify_quiescent("db.sqlite3",[{"processes":[{"pid":567891}]}])
-        with patch("nginx_qa.managed_cutover_preflight._processes",return_value=[(567891,1,"legacy /source/db.sqlite3","")]):
+        database=Path(tempfile.gettempdir())/"source"/"db.sqlite3"
+        with patch("nginx_qa.managed_cutover_preflight._processes",return_value=[(567891,1,"legacy "+str(database),"")]):
             with self.assertRaisesRegex(ValueError,"source-path"):
-                verify_quiescent("/source/db.sqlite3",[])
+                verify_quiescent(database,[])
