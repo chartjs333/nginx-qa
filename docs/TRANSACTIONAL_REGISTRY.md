@@ -468,8 +468,23 @@ check returned `ok`; the original source SHA-256 was unchanged.
 Windows qualification for implementation commit `d67c9a0`:
 [GitHub Actions run 52062745591](https://github.com/chartjs333/nginx-qa/actions/runs/52062745591).
 The Windows-focused lifecycle, memory and queue regression step and the
-434 MB benchmark step both completed successfully. The run also performs
-full unittest discovery and publishes its logs as an artifact.
+434 MB benchmark step both completed successfully. Windows runner
+migration took 17.905 seconds. The actual
+[benchmark step logs](https://github.com/chartjs333/nginx-qa/actions/runs/52062745591/job/160979329258#step:7:15)
+reported:
+
+| Workers | Tasks/s | p95 ms | Max worker peak working set MiB | Sampled aggregate working set peak MiB |
+|---:|---:|---:|---:|---:|
+| 1 | 10.7 | 100.782 | 81.11 | 81.11 |
+| 4 | 12.5 | 893.565 | 81.38 | 297.45 |
+| 8 | 13.1 | 1821.062 | 79.60 | 576.18 |
+
+Each phase ACKed all 1,000 tasks, without duplicate claims or remaining
+work. Crash recovery redelivered the same task with attempt 2, integrity
+was `ok` and the source SHA-256 was unchanged. These are hosted
+Windows runner results, not a measurement of a production Windows host.
+The run also performs full unittest discovery and publishes its logs
+as an artifact.
 
 Linux full discovery ran 1,538 tests in 329.199 seconds:
 92 failures, 568 errors and 99 skips (including subtest errors).
