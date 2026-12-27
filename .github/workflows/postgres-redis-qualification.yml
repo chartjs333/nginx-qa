@@ -80,6 +80,13 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U qa_test -d qa_test"
           --health-interval 5s --health-timeout 5s --health-retries 12
+      redis:
+        image: redis:7.4
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 12
     steps:
       - uses: actions/checkout@v4
         with:
@@ -94,10 +101,29 @@ jobs:
           NGINX_QA_REGISTRY_POSTGRES_SCHEMA: benchmark_${{ github.run_id }}
         run: |
           set -o pipefail
+          docker stats --format '{{json .}}' "${{ job.services.postgres.id }}" > postgres-memory-samples.jsonl &
+          stats_pid=$!
+          trap 'kill "$stats_pid" 2>/dev/null || true' EXIT
           python -m tools.benchmark_registry_ack --postgres --workers 1 4 8 16 32 --tasks 1000 2>&1 | tee postgres-benchmark.jsonl
       - name: PostgreSQL service memory snapshot
         if: ${{ !cancelled() }}
         run: docker stats --no-stream "${{ job.services.postgres.id }}" | tee postgres-container-memory.txt
+      - name: 434 MB PostgreSQL and Redis HTTP ACK benchmark
+        if: ${{ !cancelled() }}
+        env:
+          NGINX_QA_REGISTRY_POSTGRES_DSN: postgresql://qa_test:qa_test_only@127.0.0.1:5432/qa_test
+          NGINX_QA_REGISTRY_POSTGRES_SCHEMA: hybrid_${{ github.run_id }}
+          NGINX_QA_REDIS_URL: redis://127.0.0.1:6379/0
+          NGINX_QA_REDIS_WAIT_SECONDS: "1"
+        run: |
+          set -o pipefail
+          docker stats --format '{{json .}}' "${{ job.services.postgres.id }}" "${{ job.services.redis.id }}" > hybrid-memory-samples.jsonl &
+          stats_pid=$!
+          trap 'kill "$stats_pid" 2>/dev/null || true' EXIT
+          python -m tools.benchmark_registry_ack --postgres --redis-wakeup --workers 1 4 8 --tasks 1000 2>&1 | tee hybrid-benchmark.jsonl
+      - name: Peak database container working sets
+        if: ${{ !cancelled() }}
+        run: python -m tools.summarize_container_memory postgres-memory-samples.jsonl hybrid-memory-samples.jsonl
       - name: 434 MB SQLite comparison
         if: ${{ !cancelled() }}
         run: |
@@ -111,3 +137,6 @@ jobs:
             postgres-benchmark.jsonl
             sqlite-benchmark.jsonl
             postgres-container-memory.txt
+            postgres-memory-samples.jsonl
+            hybrid-benchmark.jsonl
+            hybrid-memory-samples.jsonl

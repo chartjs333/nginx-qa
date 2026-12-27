@@ -37,6 +37,7 @@ class DialectTests(unittest.TestCase):
 class PgFixture(SQLiteFixture):
     def setUp(self):
         super().setUp()
+        self.before_cutover()
         self.schema = "test_" + uuid.uuid4().hex
         self.addCleanup(self.drop_schema)
         self.migration = migrate(self.root, self.db, DSN, self.schema)
@@ -45,6 +46,9 @@ class PgFixture(SQLiteFixture):
         self.addCleanup(env.stop)
         self.registry = configured_registry(self.cfg, self.hist, self.pending)
         self.runtime = RuntimeStore(self.registry)
+
+    def before_cutover(self):
+        pass
 
     def drop_schema(self):
         import psycopg
@@ -98,6 +102,44 @@ class PostgresTests(PgFixture, unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 configured_registry(self.cfg, self.hist, self.pending)
 
+    def test_skip_locked_independent_claim_and_ordered_counter(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=8) as workers:
+            def enqueue(i):
+                item = queue_item(f"parallel-{i}")
+                self.runtime.enqueue_event("work", item, event_factory("work", item))
+            list(workers.map(enqueue, range(24)))
+            self.assertEqual(self.runtime.queue_count(("work",)), 25)
+            with self.registry.transaction(write=True, independent_delivery=True) as con:
+                con.execute("SELECT position FROM runtime_queue_items WHERE queue='work' AND position=0 FOR UPDATE")
+                # A different task can be claimed without waiting for position 0.
+                claimed = workers.submit(self.claim).result(timeout=5)
+                self.assertNotEqual(claimed[1]["id"], "initial")
+            self.runtime.settle_delivery(claimed[1]["id"], claimed[4]["receipt"], "ack")
+            def drain(_):
+                ids = []
+                while True:
+                    value = self.claim()
+                    if value is None:
+                        return ids
+                    item, receipt = value[1], value[4]["receipt"]
+                    self.runtime.settle_delivery(item["id"], receipt, "ack")
+                    ids.append(item["id"])
+            ids = [claimed[1]["id"]] + [i for batch in workers.map(drain, range(8)) for i in batch]
+        self.assertEqual(len(ids), 25)
+        self.assertEqual(len(set(ids)), 25)
+        self.assertEqual(self.runtime.queue_count(("work",)), 0)
+
+    def test_pass_claim_retries_exclusively_and_releases_trigger(self):
+        def pass_event(queue, item):
+            event, indexes, _ = event_factory(queue, item)
+            return event, indexes, True
+        value = self.runtime.take_event(("work",), {}, pass_event, lease_seconds=60)
+        self.assertEqual(value[1]["id"], "initial")
+        with self.registry.transaction() as con:
+            self.assertIsNotNone(con.execute("SELECT trigger_sequence FROM runtime_scheduled_tasks WHERE task_id='scheduled'").fetchone()[0])
+            self.assertEqual(con.execute("SELECT count(*) FROM runtime_delivery_receipts").fetchone()[0], 1)
+
     def test_schedule_and_journal_after_cutover(self):
         import main
         new = task("new")
@@ -106,6 +148,51 @@ class PostgresTests(PgFixture, unittest.TestCase):
         self.assertEqual(self.runtime.scheduled_listing()[0], 2)
         self.assertGreater(list(self.runtime.history())[-1][0], 4)
         self.assert_sources_unchanged()
+
+    @unittest.skipUnless(REDIS, "real Redis service not configured")
+    def test_redis_wakeup_waits_and_sql_fallback_recovers(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        from nginx_qa import redis_wakeup
+        r = client(REDIS)
+        self.addCleanup(r.close)
+        key = stream_key(self.registry, "work")
+        self.addCleanup(r.delete, key)
+        initial = self.claim()
+        self.runtime.settle_delivery(initial[1]["id"], initial[4]["receipt"], "ack")
+        entered = threading.Event()
+        original = redis_wakeup.wait_hint_sync
+
+        def observed_wait(*args):
+            entered.set()
+            return original(*args)
+
+        with patch.dict(os.environ, {URL_ENV: REDIS, "NGINX_QA_REDIS_WAIT_SECONDS": "3"}), \
+                patch.object(redis_wakeup, "wait_hint_sync", side_effect=observed_wait):
+            with ThreadPoolExecutor(max_workers=1) as workers:
+                pending = workers.submit(self.claim)
+                self.assertTrue(entered.wait(3))
+                with self.registry.transaction(write=True) as con:
+                    RuntimeStore.enqueue_in(con, "work", queue_item("wake"))
+                self.assertEqual(relay_once(self.registry, r), 1)
+                received = pending.result(timeout=6)
+                self.assertEqual(received[1]["id"], "wake")
+                self.runtime.settle_delivery("wake", received[4]["receipt"], "ack")
+
+        # If the stream is lost or unreachable the periodic SQL retry is
+        # sufficient even while the consumer is already waiting.
+        entered.clear()
+        with patch.dict(os.environ, {URL_ENV: "redis://127.0.0.1:1/0", "NGINX_QA_REDIS_WAIT_SECONDS": "3"}), \
+                patch.object(redis_wakeup, "wait_hint_sync", side_effect=observed_wait):
+            with ThreadPoolExecutor(max_workers=1) as workers:
+                pending = workers.submit(self.claim)
+                self.assertTrue(entered.wait(3))
+                with self.registry.transaction(write=True) as con:
+                    RuntimeStore.enqueue_in(con, "work", queue_item("fallback"))
+                received = pending.result(timeout=6)
+                self.assertEqual(received[1]["id"], "fallback")
+                self.runtime.settle_delivery("fallback", received[4]["receipt"], "ack")
+        self.assertEqual(self.runtime.queue_count(("work",)), 0)
 
     @unittest.skipUnless(REDIS, "real Redis service not configured")
     def test_redis_outbox_retries_without_affecting_ack(self):
@@ -135,3 +222,22 @@ class PostgresTests(PgFixture, unittest.TestCase):
 @unittest.skipUnless(DSN, "real PostgreSQL service not configured")
 class PgApiTests(PgFixture, unittest.IsolatedAsyncioTestCase):
     test_ack_http_and_required_mode = delivery_tests.ApiDeliveryTests.test_ack_http_and_required_mode
+
+
+@unittest.skipUnless(DSN, "real PostgreSQL service not configured")
+class PgLiveCutoverTests(PgFixture, unittest.TestCase):
+    def before_cutover(self):
+        claimed = self.runtime.take_event(("work",), {}, event_factory, lease_seconds=120)
+        self.receipt = claimed[4]["receipt"]
+        with self.registry.transaction(write=True) as con:
+            RuntimeStore.enqueue_in(con, "work", queue_item("written-after-legacy-import"))
+
+    def test_active_receipt_and_post_import_rows_preserved(self):
+        self.assertEqual(self.runtime.settle_delivery("initial", self.receipt, "ack")["status"], "acked")
+        self.assertEqual(self.runtime.settle_delivery("initial", self.receipt, "ack")["status"], "acked")
+        claimed = self.runtime.take_event(("work",), {}, event_factory, lease_seconds=120)
+        self.assertEqual(claimed[1]["id"], "written-after-legacy-import")
+        self.assertEqual(claimed[4]["attempt"], 1)
+        self.runtime.settle_delivery(claimed[1]["id"], claimed[4]["receipt"], "ack")
+        self.assertEqual(self.runtime.queue_count(("work",)), 0)
+        self.assert_sources_unchanged()

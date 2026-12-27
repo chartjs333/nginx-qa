@@ -13,7 +13,7 @@ import re
 import threading
 import uuid
 
-from .transactional_registry import RegistryStore, _registry_atomic
+from .transactional_registry import RegistryStore, _registry_atomic, source_identity
 
 SCHEMA_ENV = "NGINX_QA_REGISTRY_POSTGRES_SCHEMA"
 FORMAT = "registry-postgres-v1"
@@ -142,10 +142,13 @@ class PostgresRegistry(RegistryStore):
 
     def check_authority(self, config_path, history_path, pending_path=None):
         with self.transaction() as con:
-            row = con.execute("SELECT value FROM authority WHERE key='postgres_authority_id'").fetchone()
-            if row != (self.authority_id,):
-                raise RuntimeError("PostgreSQL registry authority mismatch")
-        super().check_authority(config_path, history_path, pending_path)
+            values = dict(con.execute("SELECT key,value FROM authority"))
+        if values.get("postgres_authority_id") != self.authority_id:
+            raise RuntimeError("PostgreSQL registry authority mismatch")
+        if values.get("format") != "registry-v1" or values.get("ready") != "1":
+            raise RuntimeError("registry database is not qualified")
+        if json.loads(values["sources"]) != source_identity(config_path, history_path, pending_path):
+            raise RuntimeError("legacy registry sources changed since offline migration")
 
     def install(self, con):
         # CREATE SCHEMA never adopts or overwrites an existing target.

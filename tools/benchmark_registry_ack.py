@@ -13,6 +13,7 @@ import multiprocessing as mp
 import os
 from pathlib import Path
 import tempfile
+import threading
 import time
 import traceback
 
@@ -235,7 +236,10 @@ def main():
     parser.add_argument("--payload-bytes",type=int,default=4096)
     parser.add_argument("--source-bytes",type=int,default=SOURCE_BYTES)
     parser.add_argument("--postgres", action="store_true", help="migrate to a fresh test PostgreSQL schema")
+    parser.add_argument("--redis-wakeup", action="store_true", help="run a real Redis Streams relay during PostgreSQL load")
     args=parser.parse_args()
+    if args.redis_wakeup and not args.postgres:
+        parser.error("Redis wakeup requires --postgres")
     if args.postgres:
         from nginx_qa.postgres_registry import SCHEMA_ENV
         if not os.environ.get(POSTGRES_ENV) or not os.environ.get(SCHEMA_ENV):
@@ -251,18 +255,50 @@ def main():
             from tools.migrate_registry_postgres import migrate as migrate_pg
             copied=migrate_pg(root, db, os.environ[POSTGRES_ENV], os.environ[SCHEMA_ENV])
             assert copied["activated"]
-        print(json.dumps({"backend":"postgres" if args.postgres else "sqlite","source_bytes":source.stat().st_size,"projects":PROJECTS,
-            "migration_s":round(time.perf_counter()-start,3),"sqlite_bytes":db.stat().st_size}),flush=True)
-        for n in args.workers:
-            print(json.dumps(run_phase(root,n,args.tasks,args.payload_bytes)),flush=True)
-        print(json.dumps(crash_test(root)),flush=True)
+        info = {"backend":"postgres+redis" if args.redis_wakeup else "postgres" if args.postgres else "sqlite",
+                "source_bytes":source.stat().st_size,"projects":PROJECTS,
+                "migration_s":round(time.perf_counter()-start,3),"sqlite_bytes":db.stat().st_size}
+        registry = benchmark_store(root)
+        if args.postgres:
+            with registry.transaction() as con:
+                info["postgres_relation_bytes"] = int(con.execute("""SELECT COALESCE(SUM(pg_total_relation_size(c.oid)),0)
+                    FROM pg_class c JOIN pg_namespace n ON c.relnamespace=n.oid
+                    WHERE n.nspname=? AND c.relkind='r'""", (registry.schema,)).fetchone()[0])
+        print(json.dumps(info),flush=True)
+        stop, errors, sent = threading.Event(), [], [0]
+        relay = None
+        if args.redis_wakeup:
+            from nginx_qa.redis_wakeup import URL_ENV, client, relay_once, stream_key
+            redis = client(os.environ[URL_ENV])
+            def publish():
+                try:
+                    while not stop.is_set():
+                        sent[0] += relay_once(registry, redis)
+                        stop.wait(0.1)
+                except Exception as exc:
+                    errors.append(type(exc).__name__)
+            relay = threading.Thread(target=publish, daemon=True)
+            relay.start()
+        try:
+            for n in args.workers:
+                print(json.dumps(run_phase(root,n,args.tasks,args.payload_bytes)),flush=True)
+            print(json.dumps(crash_test(root)),flush=True)
+        finally:
+            if relay:
+                stop.set()
+                relay.join(10)
+                assert not relay.is_alive() and not errors, errors
+                sent[0] += relay_once(registry, redis)
+                assert sent[0]>0 and redis.xlen(stream_key(registry,"work"))>0
+                print(json.dumps({"redis_wake_signals":sent[0],"redis_stream_entries":redis.xlen(stream_key(registry,"work"))}),flush=True)
+                redis.close()
         with source.open("rb") as f:
             digest=hashlib.file_digest(f,"sha256").hexdigest()
         assert digest==migration["source_sha256"][0]
         with benchmark_store(root).transaction() as con:
-            integrity="ok" if args.postgres else con.execute("PRAGMA integrity_check").fetchone()[0]
+            integrity="verified_row_copy_and_queue_invariants" if args.postgres else con.execute("PRAGMA integrity_check").fetchone()[0]
             queue_count=RuntimeStore.queue_count_in(con,("work",))
-        assert integrity=="ok" and queue_count==0
+        assert integrity in {"ok","verified_row_copy_and_queue_invariants"} and queue_count==0
         print(json.dumps({"integrity":integrity,"source_unchanged":True,"remaining":queue_count}),flush=True)
 
 

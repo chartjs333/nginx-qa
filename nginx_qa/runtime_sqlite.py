@@ -49,6 +49,10 @@ class DeliveryConflict(RuntimeError):
     """The receipt is unknown, expired, cancelled, or already closed differently."""
 
 
+class _ExclusiveDeliveryRequired(Exception):
+    """Retry a compound task claim with the exclusive registry writer lock."""
+
+
 class RuntimeStore:
     def __init__(self, registry):
         self.registry = registry
@@ -345,10 +349,16 @@ class RuntimeStore:
             self._lease_seconds(seconds,allow_zero=action=="nack")
         digest = self._receipt_hash(receipt)
         with self.registry.transaction(write=True, independent_delivery=True) as con:
-            now = self.now_us()
-            row = con.execute("""SELECT queue,position,item_id,attempt,status,expires_us
-                FROM runtime_delivery_receipts WHERE receipt_hash=?""" +
-                (" FOR UPDATE" if getattr(con, "postgres", False) else ""), (digest,)).fetchone()
+            postgres = getattr(con, "postgres", False)
+            receipt_sql = """SELECT queue,position,item_id,attempt,status,expires_us
+                FROM runtime_delivery_receipts WHERE receipt_hash=?"""
+            row = con.execute(receipt_sql, (digest,)).fetchone()
+            if postgres and row and (item_id is None or row[2] == item_id):
+                # Claims also lock the queue row before changing the receipt.
+                # Lock order prevents expiry/ACK deadlocks, then re-read status.
+                con.execute("SELECT position FROM runtime_queue_items WHERE queue=? AND position=? FOR UPDATE",
+                            row[:2]).fetchone()
+                row = con.execute(receipt_sql + " FOR UPDATE", (digest,)).fetchone()
             now = self.now_us()
             if not row or (item_id is not None and row[2] != item_id):
                 raise DeliveryConflict("invalid or stale delivery receipt")
@@ -415,11 +425,13 @@ class RuntimeStore:
         return queue,pos,item
 
     @classmethod
-    def queue_page_in(cls,con,queues,filters=None,*,limit=100,offset=0,order="fifo",extra="",extra_params=()):
+    def queue_page_in(cls,con,queues,filters=None,*,limit=100,offset=0,order="fifo",extra="",extra_params=(),lock_rows=False):
         where,params = cls._queue_where(queues,filters,extra=extra,extra_params=extra_params)
         if not isinstance(offset,int) or offset<0:
             raise ValueError("negative queue offset")
         sql="SELECT queue,position FROM runtime_queue_items WHERE "+where+" ORDER BY "+cls.QUEUE_ORDER[order]+" LIMIT ? OFFSET ?"
+        if lock_rows and getattr(con, "postgres", False):
+            sql += " FOR UPDATE SKIP LOCKED"
         keys=con.execute(sql,(*params,cls._bounded(limit),offset)).fetchall()
         row_sql="SELECT queue,position,body_json,body_sha256,"+",".join(cls.QUEUE_COLUMNS)+" FROM runtime_queue_items WHERE queue=? AND position=?"
         return [cls._queue_row(con.execute(row_sql,key).fetchone()) for key in keys]
@@ -446,7 +458,8 @@ class RuntimeStore:
     @classmethod
     def enqueue_in(cls,con,name,item,*,front=False):
         cls._queue_name(name)
-        pos = con.execute("SELECT next_position FROM runtime_queue_counters WHERE queue=?",(name,)).fetchone()[0]
+        pos = con.execute("SELECT next_position FROM runtime_queue_counters WHERE queue=?" +
+                          (" FOR UPDATE" if getattr(con, "postgres", False) else ""), (name,)).fetchone()[0]
         con.execute("UPDATE runtime_queue_counters SET next_position=next_position+1,item_count=item_count+1 WHERE queue=?",(name,))
         rank = con.execute("SELECT "+("COALESCE(MIN(rank),1)-1" if front else "COALESCE(MAX(rank),-1)+1")+
                            " FROM runtime_queue_items WHERE queue=?",(name,)).fetchone()[0]
@@ -485,8 +498,23 @@ class RuntimeStore:
         with self.registry.transaction(write=True) as con:
             return self.live_history_in(con,record,indexes,trigger_pass)
 
+    @staticmethod
+    def _plain_queue_event(queue,item,event):
+        # Only unscoped ordinary work may bypass the exclusive registry lock.
+        # PASS, scheduling, managed/group/sequential transitions, request
+        # idempotency and cycle events keep the compound transaction boundary.
+        if queue not in {"work", "test", "work-design", "test-design"} or event[2]:
+            return False
+        metadata = item.get("metadata", {})
+        if any(metadata.get(k) for k in ("scope_controlled", "sequential_identity_queue",
+                "identity_kind", "assignment_id", "group_id", "to_agent_id", "cycle_id",
+                "task_request_scope", "request_id", "scheduled_task_id", "scheduled_release")):
+            return False
+        return not any(event[1][2:6])
+
     def enqueue_event(self,queue,item,event,*,front=False):
-        with self.registry.transaction(write=True) as con:
+        parallel = hasattr(self.registry, "authority_id") and self._plain_queue_event(queue,item,event)
+        with self.registry.transaction(write=True, independent_delivery=parallel) as con:
             self.enqueue_in(con,queue,item,front=front)
             self.live_history_in(con,*event)
             return self.queue_count_in(con,(queue,))
@@ -513,16 +541,31 @@ class RuntimeStore:
         return None
 
     def _take_event_once(self,queues,filters,event_factory,*,protect=None,order="fifo",extra="",extra_params=(),lease_seconds=None,route="queue"):
-        with self.registry.transaction(write=True) as con:
+        options = dict(protect=protect,order=order,extra=extra,extra_params=extra_params,
+                       lease_seconds=lease_seconds,route=route)
+        parallel = (hasattr(self.registry, "authority_id") and protect is None and
+                    route == "queue" and order == "fifo" and not extra and len(queues) == 1 and
+                    queues[0] in {"work", "test", "work-design", "test-design"})
+        if parallel:
+            try:
+                return self._claim_event(queues,filters,event_factory,parallel=True,**options)
+            except _ExclusiveDeliveryRequired:
+                pass
+        return self._claim_event(queues,filters,event_factory,parallel=False,**options)
+
+    def _claim_event(self,queues,filters,event_factory,*,parallel,protect,order,extra,extra_params,lease_seconds,route):
+        with self.registry.transaction(write=True, independent_delivery=parallel) as con:
             if protect is not None:
                 guarded=self.queue_page_in(con,queues,{**filters,"scope_controlled":1},limit=1,extra=extra,extra_params=extra_params)
                 if guarded:
                     protect(guarded[0][2])
-            rows=self.delivery_page_in(con,queues,filters,limit=1,order=order,extra=extra,extra_params=extra_params,lease_seconds=lease_seconds,route=route)
+            rows=self.delivery_page_in(con,queues,filters,limit=1,order=order,extra=extra,extra_params=extra_params,lease_seconds=lease_seconds,route=route,lock_rows=parallel)
             if not rows:
                 return None
             queue,pos,item=rows[0]
             event=event_factory(queue,item)
+            if parallel and not self._plain_queue_event(queue,item,event):
+                raise _ExclusiveDeliveryRequired()
             delivery=self.deliver_selected_in(con,queue,pos,item,event,lease_seconds,route)
             result=(queue,item,event[0],self.queue_count_in(con,(queue,)))
             return (*result,delivery) if delivery is not None else result

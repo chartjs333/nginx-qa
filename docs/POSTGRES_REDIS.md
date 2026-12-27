@@ -59,8 +59,12 @@ tasks. It is a wakeup transport, **not** Redis-based task ownership.
 
 PostgreSQL reads use repeatable-read snapshots; compound registry writes
 retain a conservative transaction advisory lock because existing logic
-depends on SQLite's single-writer semantics. Independent receipt settlement
-uses the shared advisory lock plus receipt row locks. A bounded pool is
+depends on SQLite's single-writer semantics. Independent receipt settlement uses the shared advisory lock and locks the
+queue row before the receipt. Plain non-PASS queue enqueues lock their queue
+counter; plain claims select available rows using FOR UPDATE SKIP LOCKED.
+Protected, sequential, group, scheduled and PASS transactions keep the
+exclusive lock. Concurrent plain claims may skip an already locked row;
+strict global FIFO is not promised across concurrent workers. A bounded pool is
 created per process (max 8 connections); size total connections accordingly.
 Do not claim horizontal write scaling before profiling, narrowing locks,
 and moving the remaining managed stores. No statement uses an external
@@ -72,7 +76,7 @@ The branch workflow uses real PostgreSQL 16 and Redis 7.4 containers,
 compares migrated row manifests, tests immutable checkpoints, scoped reads
 and writes, ACK retry/conflict/rollback and Redis outage fallback. The
 synthetic benchmark reuses the same 434,000,000-byte/100-project source
-and HTTP POST/GET/ACK path, and checks process crash/re-delivery. Worker RSS
-is distinct from PostgreSQL container memory; the latter is only a snapshot.
-Benchmark is synthetic, not the user's actual production registry. It
-measures PostgreSQL without Redis wakeups on the hot-path.
+and HTTP POST/GET/ACK path, and checks process crash/re-delivery. Worker RSS is distinct from PostgreSQL/Redis container memory (cgroup working
+set, sampled independently by Docker, not equivalent to worker RSS).
+Benchmark is synthetic, not the user's actual production registry. It compares three configurations: SQLite, PostgreSQL, and PostgreSQL with
+the real Redis wakeup relay running.
