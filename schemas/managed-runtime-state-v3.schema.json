@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://nginx-qa.local/schemas/managed-runtime-state-v3.schema.json",
+  "$id": "https://github.com/chartjs333/nginx-qa/schemas/managed-runtime-state-v3.schema.json",
   "title": "Managed Runtime v3 (native isolated pool cutover)",
   "type": "object",
   "properties": {

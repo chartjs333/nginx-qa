@@ -89,6 +89,11 @@ def main():
                                         "-v", str(package)+":/import:ro", "managed-v3", "import", "--source", "/import"))
             assert replay["replay"] is True, replay
             entries.append((state, spec))
+            # Reserve the small class first, deterministically. The large
+            # ceiling may also fit A when it is idle by design.
+            if small:
+                first = wait(spec["generation"], lambda d: d["phase"] == "healthy", timeout=120)
+                assert first["slot"] == "slot-a", first
         for state, spec in entries:
             snap = wait(spec["generation"], lambda d: d["phase"] == "healthy", timeout=120)
             assert snap["artifact"] == spec["artifact"] and snap["git_head"] == spec["git_head"], snap
