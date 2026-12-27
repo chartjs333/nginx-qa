@@ -51,12 +51,8 @@ jobs:
         run: |
           python -m tools.benchmark_registry_ack --tasks 1000 --workers 1 4 8 2>&1 | Tee-Object -FilePath windows-benchmark.jsonl
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Full unittest discovery
-        if: ${{ !cancelled() }}
-        shell: pwsh
-        run: |
-          python -m unittest discover -s tests 2>&1 | Tee-Object -FilePath windows-full-regression.log
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # Full discovery is covered by full-regression.yml, using the
+      # archive's frozen zlib 1.2.13 codec on Windows and Linux.
       - name: Save qualification logs
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
@@ -65,4 +61,3 @@ jobs:
           path: |
             windows-regression.log
             windows-benchmark.jsonl
-            windows-full-regression.log

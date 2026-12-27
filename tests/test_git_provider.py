@@ -1,4 +1,5 @@
 import os
+import hashlib
 from pathlib import Path
 import sys
 import tempfile
@@ -36,6 +37,20 @@ class GitCommandRunnerTests(unittest.TestCase):
         self.assertIn("[REDACTED]", result.stdout)
         self.assertNotIn("abcdefghijklmnop", result.stderr)
         self.assertIn("[REDACTED]", result.stderr)
+
+    def test_stdin_preserves_exact_utf8_lf_bytes(self) -> None:
+        runner = GitCommandRunner(executable=sys.executable, timeout=5)
+        value = "line one\nстрока два\n"
+        result = runner.run(
+            ("-c", "import sys,hashlib; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())"),
+            stdin_text=value,
+        )
+        self.assertEqual(result.stdout.strip(), hashlib.sha256(value.encode("utf-8")).hexdigest())
+
+    @unittest.skipUnless(os.name == "nt", "Git for Windows long-path setting")
+    def test_windows_git_invocations_enable_long_paths(self) -> None:
+        runner = GitCommandRunner(timeout=5)
+        self.assertEqual(runner.run(("config", "--get", "core.longpaths")).stdout.strip(), "true")
 
     def test_large_stdout_and_stderr_are_drained_with_bounded_retention(self) -> None:
         runner = GitCommandRunner(executable=sys.executable, timeout=10)

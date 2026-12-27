@@ -48,10 +48,15 @@ async def request_http(target, *, method="GET", payload=None, headers=None):
     parsed = urlsplit(target)
     received = False
     messages = []
+    response_complete = asyncio.Event()
 
     async def receive():
         nonlocal received
         if received:
+            # The synthetic client must stay connected until the response
+            # completes; Starlette can cancel an in-flight FileResponse
+            # on an early disconnect (especially on Windows).
+            await response_complete.wait()
             return {"type": "http.disconnect"}
         received = True
         return {"type": "http.request", "more_body": False,
@@ -59,6 +64,8 @@ async def request_http(target, *, method="GET", payload=None, headers=None):
 
     async def send(message):
         messages.append(message)
+        if message["type"] == "http.response.body" and not message.get("more_body", False):
+            response_complete.set()
 
     request_headers = [(b"host", b"testserver:19087")]
     request_headers += [(str(key).lower().encode(), str(value).encode())

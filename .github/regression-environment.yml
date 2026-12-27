@@ -1,0 +1,11 @@
+# PAS1's canonical stored-byte format requires precisely zlib 1.2.13.
+# Never fake the Python version constants or relax the writer's version guard.
+name: nginx-qa-regression
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python=3.12
+  - zlib=1.2.13
+  - libzlib=1.2.13
+  - pip

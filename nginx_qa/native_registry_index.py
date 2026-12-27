@@ -30,6 +30,43 @@ class _GenerationChanged(NativeRegistryIndexError):
     pass
 
 
+def _open_source(path: Path) -> BinaryIO:
+    """Pin the source generation without blocking atomic replacement on Windows."""
+    if os.name != "nt":
+        return path.open("rb")
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = (
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    )
+    create_file.restype = wintypes.HANDLE
+    handle = create_file(
+        str(path.absolute()), 0x80000000,  # GENERIC_READ
+        0x7,  # FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+        None, 3, 0x80, None,  # OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL
+    )
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = (wintypes.HANDLE,)
+    close_handle.restype = wintypes.BOOL
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY | os.O_NOINHERIT)
+    except BaseException:
+        close_handle(handle)
+        raise
+    try:
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _fingerprint(st):
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
@@ -130,7 +167,7 @@ class NativeRegistryIndex:
         for _ in range(3):
             try:
                 try:
-                    source = path.open("rb")
+                    source = _open_source(path)
                 except FileNotFoundError:
                     if path.exists():
                         continue
@@ -268,7 +305,7 @@ class NativeRegistryIndex:
                     return None
                 expected = self._generations[kind][1]
                 try:
-                    with path.open("rb") as source:
+                    with _open_source(path) as source:
                         _assert_current(source, path, expected)
                         value = _read_span(source, *row, expected[2], max_bytes)
                         _assert_current(source, path, expected)

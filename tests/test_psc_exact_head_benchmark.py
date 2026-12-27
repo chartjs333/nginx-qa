@@ -4,6 +4,7 @@ import copy
 import hashlib
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -82,6 +83,14 @@ class PscExactHeadBenchmarkTests(unittest.TestCase):
             benchmark.delta_gap_workload_manifest()["middle_insert_delete_included"]
         )
 
+    def test_predecessor_carrier_bytes_are_exact_on_all_platforms(self) -> None:
+        carrier = (REPOSITORY_ROOT / PREDECESSOR_EVIDENCE_PATH).read_bytes()
+        decoded = base64.b64decode(b"".join(carrier.split()), validate=True)
+        self.assertEqual(len(decoded), PREDECESSOR_DECODED_BYTES)
+        self.assertEqual(hashlib.sha256(decoded).hexdigest(), PREDECESSOR_DECODED_SHA256)
+        self.assertEqual(json.loads(decoded)["kind"], "psc_a05_a16_a17_isolated_qualification_evidence")
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows PSC benchmark isolation APIs")
     def test_committed_predecessor_carrier_is_exact_and_has_same_workload(self) -> None:
         self.assertEqual(
             benchmark.READ_ONLY_GIT_COMMAND_DISCLOSURE,
@@ -185,6 +194,7 @@ class PscExactHeadBenchmarkTests(unittest.TestCase):
             ):
                 benchmark._validate_repository_git_layout()
 
+    @unittest.skipUnless(os.name == "nt", "requires Windows PSC benchmark isolation APIs")
     def test_git_integrity_fail_closed_reproductions(self) -> None:
         benign_config = textwrap.dedent(
             """\
@@ -441,6 +451,7 @@ class PscExactHeadBenchmarkTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(BenchmarkFailure):
                 _strict_local_windows_path(value)
 
+    @unittest.skipUnless(os.name == "nt", "requires Windows PSC benchmark isolation APIs")
     def test_device_mapping_collapses_subst_and_guard_denies_equivalent_root(self) -> None:
         mappings = {
             "C:": r"\Device\HarddiskVolume1",
@@ -488,6 +499,7 @@ class PscExactHeadBenchmarkTests(unittest.TestCase):
             [{"event": "os.stat", "root_label": "live_prompt"}],
         )
 
+    @unittest.skipUnless(os.name == "nt", "requires Windows PSC benchmark isolation APIs")
     def test_managed_repository_subtree_exemption_denies_sibling_and_subst(self) -> None:
         mappings = {
             "C:": r"\Device\HarddiskVolume1",
@@ -820,6 +832,7 @@ class PscExactHeadBenchmarkTests(unittest.TestCase):
         ):
             self.assertTrue(callable(getattr(benchmark, name)), name)
 
+    @unittest.skipUnless(os.name == "nt", "requires Windows PSC benchmark isolation APIs")
     def test_candidate_native_root_open_is_denied_before_createfilew(self) -> None:
         source = textwrap.dedent(
             r"""
@@ -926,6 +939,7 @@ class PscExactHeadBenchmarkTests(unittest.TestCase):
         self.assertEqual(encoded, _canonical_json(json.loads(encoded)))
         self.assertEqual(verify_sealed_evidence_bytes(encoded + b"\n"), first)
 
+    @unittest.skipUnless(os.name == "nt", "requires Windows PSC benchmark isolation APIs")
     def test_forbidden_root_inventory_requires_named_absolute_service_roots(self) -> None:
         values = [
             r"service_runtime=C:\service\runtime",
@@ -949,6 +963,7 @@ class PscExactHeadBenchmarkTests(unittest.TestCase):
         with self.assertRaises(BenchmarkFailure):
             parse_forbidden_roots([*values[:-1], "service_root=relative"])
 
+    @unittest.skipUnless(os.name == "nt", "requires Windows PSC benchmark isolation APIs")
     def test_irreversible_access_guards_deny_stat_open_enumeration_and_remove(self) -> None:
         source = textwrap.dedent(
             r"""

@@ -178,7 +178,7 @@ class NativeIndexTests(unittest.TestCase):
             scope_api.register_scope_api(host)
         try:
             status, body, _ = asyncio.run(request(host.app, "/api/v1/execution-catalog"))
-            self.assertEqual(status, 200)
+            self.assertEqual(status, 200, body)
             self.assertEqual(body["projects"], self.index.catalog(self.config, self.history))
             self.config.write_bytes(b'broken')
             status, body, _ = asyncio.run(request(host.app, "/api/v1/execution-catalog"))
@@ -207,7 +207,7 @@ class NativeIndexTests(unittest.TestCase):
         with patch.dict(os.environ, {SCANNER_ENV: ""}):
             scope_api.register_scope_api(host)
         status, body, _ = asyncio.run(request(host.app, "/api/v1/execution-catalog"))
-        self.assertEqual(status, 200)
+        self.assertEqual(status, 200, body)
         self.assertEqual(body["projects"], self.index.catalog(self.config, self.history))
 
     def test_exact_managed_get_skips_project_wide_lookup(self):
@@ -222,8 +222,8 @@ class NativeIndexTests(unittest.TestCase):
             scope_snapshot=bad))
         with patch.dict(os.environ, {SCANNER_ENV: ""}):
             scope_api.register_scope_api(host)
-        status, _, _ = asyncio.run(request(host.app))
-        self.assertEqual(status, 200)
+        status, body, _ = asyncio.run(request(host.app))
+        self.assertEqual(status, 200, body)
         self.assertEqual(len(calls), 1)
 
 

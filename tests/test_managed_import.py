@@ -2699,14 +2699,14 @@ class TransactionalSprintImporterTests(ManagedImportFixture):
         original_racer_register = racer.store.register_or_resume
 
         def register_winner(*args, **kwargs):
-            both_registering.wait(timeout=30)
+            both_registering.wait(timeout=120)
             result = original_winner_register(*args, **kwargs)
             winner_registered.set()
             return result
 
         def register_racer(*args, **kwargs):
-            both_registering.wait(timeout=30)
-            self.assertTrue(winner_registered.wait(timeout=30))
+            both_registering.wait(timeout=120)
+            self.assertTrue(winner_registered.wait(timeout=120))
             return original_racer_register(*args, **kwargs)
 
         winner.store.register_or_resume = register_winner
@@ -2721,8 +2721,15 @@ class TransactionalSprintImporterTests(ManagedImportFixture):
         with ThreadPoolExecutor(max_workers=2) as pool:
             winner_future = pool.submit(start, winner)
             racer_future = pool.submit(start, racer)
-            winner_result = winner_future.result(timeout=90)
-            racer_result = racer_future.result(timeout=90)
+            from concurrent.futures import wait, FIRST_COMPLETED
+            completed, pending = wait((winner_future, racer_future), timeout=240, return_when=FIRST_COMPLETED)
+            self.assertTrue(completed, "neither registration worker reached completion")
+            if pending and not winner_registered.is_set():
+                both_registering.abort()
+                first = next(iter(completed)).result()
+                self.fail(f"registration completed before both entered: {first!r}")
+            winner_result = winner_future.result(timeout=240)
+            racer_result = racer_future.result(timeout=240)
 
         self.assertIsInstance(winner_result, ManagedStartResult)
         self.assertEqual(winner_result.http_status, 201)

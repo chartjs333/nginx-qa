@@ -193,17 +193,22 @@ class QueuePersistenceTests(unittest.IsolatedAsyncioTestCase):
             await main.persist_scheduled_tasks_locked()
 
         await self.simulate_restart()
-        for _ in range(100):
-            if task_id not in main.scheduled_tasks:
-                break
-            await asyncio.sleep(0.01)
-
+        # The legacy timer removes its in-memory schedule before asynchronously
+        # persisting the queue item and schedule cleanup. Wait for BOTH durable
+        # operations, not merely disappearance from the in-memory mapping.
+        async def wait_for_release():
+            while True:
+                matching = [
+                    item for item in await asyncio.to_thread(
+                        main.read_queue_runtime_state, "worker-all")
+                    if main.queue_item_metadata(item).get("scheduled_task_id") == task_id
+                ]
+                remaining = await asyncio.to_thread(main.read_scheduled_runtime_state)
+                if matching and task_id not in remaining:
+                    return matching
+                await asyncio.sleep(0.01)
+        matching = await asyncio.wait_for(wait_for_release(), timeout=10)
         self.assertNotIn(task_id, main.scheduled_tasks)
-        matching = [
-            item
-            for item in main.queues["worker-all"]
-            if main.queue_item_metadata(item).get("scheduled_task_id") == task_id
-        ]
         self.assertEqual(len(matching), 1)
 
         queued_id = main.queue_item_id(matching[0])

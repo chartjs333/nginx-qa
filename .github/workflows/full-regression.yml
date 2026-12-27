@@ -1,0 +1,88 @@
+name: Full Windows and Linux regression
+
+on:
+  push:
+    branches:
+      - codex/native-registry-read-index
+    paths:
+      - "main.py"
+      - "nginx_qa/**"
+      - "native/**"
+      - "tests/**"
+      - "tools/**"
+      - "requirements*.txt"
+      - ".github/workflows/full-regression.yml"
+      - ".github/regression-environment.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  full-regression:
+    name: ${{ matrix.os }} shard ${{ matrix.shard }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-latest]
+        shard: [0, 1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # PSC predecessor tests require the exact Git ancestry.
+          persist-credentials: false
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-file: .github/regression-environment.yml
+          init-shell: none
+          cache-environment: true
+      - name: Set isolated temp and Git configuration
+        shell: pwsh
+        run: |
+          $scratch = Join-Path $env:RUNNER_TEMP "qa"
+          New-Item -ItemType Directory -Force $scratch | Out-Null
+          git -C $scratch rev-parse --show-toplevel 2>$null
+          if ($LASTEXITCODE -eq 0) { throw "Test temp directory is inside another Git repository" }
+          $global:LASTEXITCODE = 0
+          "TEMP=$scratch" >> $env:GITHUB_ENV
+          "TMP=$scratch" >> $env:GITHUB_ENV
+          "TMPDIR=$scratch" >> $env:GITHUB_ENV
+          git config --global core.autocrlf false
+          if ($IsWindows) {
+            # The PSC exact-head benchmark explicitly rejects arbitrary Git
+            # config (including checkout's gc.auto and branch sections).
+            # This is an ephemeral CI checkout, not the user's Git config.
+            $config = @'
+          [core]
+            repositoryformatversion = 0
+            filemode = false
+            bare = false
+            logallrefupdates = true
+            symlinks = false
+            ignorecase = true
+            longpaths = true
+          [remote "origin"]
+            url = https://github.com/chartjs333/nginx-qa.git
+            fetch = +refs/heads/*:refs/remotes/origin/*
+          '@
+            [IO.File]::WriteAllText((Join-Path (Get-Location) ".git/config"), $config + "`n", [Text.UTF8Encoding]::new($false))
+          }
+      - name: Verify frozen archive codec and install dependencies
+        shell: pwsh
+        run: |
+          micromamba run -n nginx-qa-regression python -c "import zlib; print(zlib.ZLIB_VERSION, zlib.ZLIB_RUNTIME_VERSION); assert zlib.ZLIB_VERSION == zlib.ZLIB_RUNTIME_VERSION == '1.2.13'"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          micromamba run -n nginx-qa-regression python -m pip install -r requirements-dev.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Full discovery shard
+        shell: pwsh
+        run: |
+          micromamba run -n nginx-qa-regression python -u -m tools.run_regression_shard --shards 6 --index ${{ matrix.shard }} 2>&1 | Tee-Object -FilePath regression.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: full-regression-${{ matrix.os }}-${{ matrix.shard }}
+          path: regression.log

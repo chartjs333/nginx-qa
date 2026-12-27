@@ -4,6 +4,7 @@ All store/history inputs are in-memory fixtures; no server lifespan, registry,
 Git repository, credential, or live runtime is accessed.
 """
 import asyncio
+import json
 from collections import deque
 from copy import deepcopy
 from types import SimpleNamespace
@@ -169,7 +170,8 @@ class ObservabilityPatchRouteTests(unittest.IsolatedAsyncioTestCase):
         route = next(route for route in app.routes if route.path ==
                      "/api/v1/projects/{project_id}/sprints/{sprint_id}/observability")
         response = await route.endpoint(project_id, sprint_id)
-        self.assertEqual(response, project_execution(source, scope_requests=[], checkpoints=[]))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(json.loads(response.body), project_execution(source, scope_requests=[], checkpoints=[]))
         host.project_state_json.assert_awaited_once_with(
             project_id, include_patch_content=False, include_patch_history=False,
         )

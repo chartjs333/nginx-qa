@@ -109,7 +109,13 @@ class ForwardingTests(unittest.IsolatedAsyncioTestCase):
                     writer.write(b"f"*32);await writer.drain()
                     seen.append(await reader.read())
                 finally:
-                    writer.close();await writer.wait_closed()
+                    writer.close()
+                    # A forged handshake is deliberately disconnected.
+                    # Windows Proactor reports that reset on wait_closed().
+                    try:
+                        await writer.wait_closed()
+                    except ConnectionResetError:
+                        pass
             server=await asyncio.start_server(fake,"127.0.0.1",0)
             try:
                 _publish(path,server.sockets[0].getsockname()[1],b"k"*32)

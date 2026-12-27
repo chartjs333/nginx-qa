@@ -260,6 +260,14 @@ def _minimal_environment(overrides: Mapping[str, str] | None = None) -> dict[str
     )
     if overrides:
         environment.update(overrides)
+    if os.name == "nt":
+        # Git-managed mirrors also contain long hash-based refs, not just
+        # worktrees. Supply the setting to each sanitized Git invocation
+        # without changing the user's global Git configuration.
+        count = int(environment.get("GIT_CONFIG_COUNT", "0"))
+        environment[f"GIT_CONFIG_KEY_{count}"] = "core.longpaths"
+        environment[f"GIT_CONFIG_VALUE_{count}"] = "true"
+        environment["GIT_CONFIG_COUNT"] = str(count + 1)
     return environment
 
 
@@ -605,7 +613,10 @@ class GitCommandRunner:
         if stdin_text is not None:
             assert process.stdin is not None
             try:
-                process.stdin.write(stdin_text)
+                # Text-mode stdin otherwise rewrites LF to CRLF on Windows,
+                # changing the bytes (and object IDs) of canonical Git blobs.
+                process.stdin.buffer.write(stdin_text.encode("utf-8"))
+                process.stdin.buffer.flush()
             except (BrokenPipeError, OSError):
                 pass
             finally:
