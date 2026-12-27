@@ -184,22 +184,17 @@ implementation. The Docker CI qualification adds two genuine legacy
 prepared-then-terminal host attempts, migrates them to independently
 limited slots, verifies health, and kills/restarts an executor.
 
-The v3 packages and local runtime volumes are **not** covered by the
-portable PostgreSQL registry backup. Back up the v3 control state, input
-artifacts and all paired native placement/executor state/work volumes
-offline together; never restore one of those volumes independently and
-resume a possibly live generation. Preserve the original archived source
-until migration is verified.
+The portable Server Edition backup now includes the authoritative v3 control
+database and verified Git artifact bundles (see the backup/restore procedure
+below). Native live process trees, mutable executor work directories and
+placement state are not portable; drain and reconcile native attempts first.
+Preserve the original archived source until migration is verified.
 
-This cutover migrates **execution** and the domain lineage. It does not
-retrofit the old Python v2 review/rework/integration HTTP state machine to
-v3. Its historical domain records/integration workspace references remain
-in the private archive; automatically accepting Git results, publishing
-branches to external remotes, running new review/rework transitions, and
-migrating live host processes remain outside this release. In particular,
-a healthy or completed native process is not proof that a sprint's
+The delivery controller below adds new review, rework and integration
+transitions and optional remote publication. It does not make the retired v2
+HTTP API or historical Coordinator recovery/repair state machine transparent
+to v3. A healthy or completed native process is not proof that a sprint's
 business result is accepted. Multi-host failover is not qualified.
-
 
 ## v3 delivery, safe publication and portable backup
 
