@@ -488,7 +488,10 @@ with an explicit project and `lease_seconds`. The server selects the current
 available assignment (prefer recovery, resolver and pending reviews over
 new work). It does not accept a proposed phone or a requested role in the
 reply. Repeating whoami before settlement recovers the same role and
-unacknowledged receipt; it never consumes an additional assignment.
+unacknowledged receipt; it never consumes an additional assignment. A
+durable Coordinator blocker suspends a worker/reviewer binding that is no
+longer actionable, allowing the recovery phone to take over and revoking
+the suspended grant; the worker can resume only after native recovery.
 The controller commits the assignment grant and receipt together. It
 returns a `sequence.capability` (a `v3cap.` credential), limited to the
 exact project/sprint/phone/assignment and valid for at most one hour, with

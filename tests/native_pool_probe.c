@@ -55,7 +55,11 @@ int main(int argc,char** argv) {
            strcmp(branch,"ref: refs/heads/agent/managed-build\n"))return 79;
     }
     if(complete && system("printf 'completed native output\n' > result.txt && git add result.txt && git -c user.name=CI -c user.email=ci@example.invalid commit -m result >/dev/null")!=0) return 80;
-    int ai_verifier=verifier && !strcmp(getenv("NGINX_QA_MANAGED_PROJECT_ID"),"9105");
+    /* Both isolated synthetic Python projects use the same independent
+       semantic checks: the API fixture (9105) and the phone worker (9106). */
+    const char *project=getenv("NGINX_QA_MANAGED_PROJECT_ID");
+    int ai_verifier=verifier && project &&
+        (!strcmp(project,"9105") || !strcmp(project,"9106"));
     if(ai_verifier && system("python3 -IB -c 'exec(open(\"calculation.py\").read()); assert calculate(2)==6 and calculate(0)==2 and calculate(-2)==-2' && git diff --exit-code")!=0)return 83;
     if(verifier && !ai_verifier && system("python3 -c 'import json; assert json.load(open(\"settings.json\")) == {\"left\": 1, \"right\": 2}' && git show HEAD^:settings.json | grep -q '^<<<<<<< ' && git diff --exit-code")!=0)return 82;
     int launches=0;

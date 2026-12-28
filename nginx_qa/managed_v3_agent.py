@@ -357,14 +357,17 @@ class AgentProtocol:
                 old_grant=c.execute("SELECT * FROM v3_sequence_grants WHERE session=?",(session,)).fetchone()
                 # Never change identity merely because a new task appeared.
                 # A role remains selected until that exact binding settles.
+                # A durable Coordinator blocker suspends a formerly valid
+                # worker/reviewer identity. Its grant must not pin the session
+                # to a task which the native authority forbids from advancing.
+                candidates=[e for e in candidates if e[3] in ("coordinator","resolver") or
+                            not unresolved_for_assignment(e[1],e[2],e[4].get("source_assignment_id",e[4]["assignment_id"]))]
                 pinned=[e for e in candidates if old_grant and
                         (e[0]["project_id"],e[0]["sprint_id"],e[4]["assignment_id"],e[5])==
                         (old_grant["project"],old_grant["sprint"],old_grant["assignment"],old_grant["phone"])]
                 if pinned:
                     candidates=pinned
                 else:
-                    candidates=[e for e in candidates if e[3] in ("coordinator","resolver") or
-                                not unresolved_for_assignment(e[1],e[2],e[4].get("source_assignment_id",e[4]["assignment_id"]))]
                     # Prefer available recovery and then review handoffs over new work.
                     candidates.sort(key=lambda e: {"coordinator":0,"resolver":1,"review":2,"assignment":3}[e[3]])
             else:

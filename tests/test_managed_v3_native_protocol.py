@@ -463,7 +463,7 @@ class NativeProtocolTests(unittest.TestCase):
             self.assertEqual(applied.json()["status"],"applied")
             self.assertTrue(api.post(base+"/decision",json=request,headers=operator).json()["deduplicated"])
 
-    def test_new_handoff_recovery_is_idempotent_and_unlocks_real_discovery(self):
+    def prepare_handoff_fixture(self):
         from nginx_qa.sprint_types import managed_result_key
         key=managed_result_key(self.aid,"DONE",self.head)
         graph=self.archive["graph_revisions"][0]["definition"]
@@ -488,6 +488,10 @@ class NativeProtocolTests(unittest.TestCase):
                       self.state["workspaces"][0]["artifact"],self.head))
         body={"assignment_id":"handoff","idempotency_key":"handoff-recovery","action":"RETRY_HANDOFF",
               "parameters":{"result_key":key}}
+        return key,body
+
+    def test_new_handoff_recovery_is_idempotent_and_unlocks_real_discovery(self):
+        key,body=self.prepare_handoff_fixture()
         with self.client() as api:
             self.assertEqual(api.post(self.url,json=self.discovery,headers=self.headers("2891")).status_code,409)
             answer=api.post(self.whoami("2860"),json=body,headers=self.headers("2860"))
@@ -506,3 +510,27 @@ class NativeProtocolTests(unittest.TestCase):
                          [{"assignment_id":"review-a","event_id":"event-review","status":"available"}])
         with self.store.connect() as c:
             self.assertEqual(c.execute("SELECT archive_json FROM sprints").fetchone()[0],canonical(self.archive))
+
+
+    def test_sequence_coordinator_then_reviewer_handoff(self):
+        key,body=self.prepare_handoff_fixture()
+        credential,sessions=self.sequence_config()
+        launcher={ROLE_TOKEN_HEADER:credential}
+        with self.client(sessions=sessions) as api:
+            claim=api.post(self.url,json=self.discovery,headers=launcher)
+            self.assertEqual(claim.status_code,200,claim.text)
+            first=claim.json()
+            self.assertEqual(first["agent"]["phone"],"2860")
+            worker={ROLE_TOKEN_HEADER:first["sequence"]["capability"]}
+            receipt={"id":"handoff","receipt":first["delivery"]["receipt"]}
+            self.assertEqual(api.post(self.whoami("2860"),json=body,headers=worker).status_code,428)
+            self.assertEqual(api.post("/api/v1/queue-deliveries/ack",json=receipt,headers=worker).status_code,200)
+            answer=api.post(self.whoami("2860"),json=body,headers=worker)
+            self.assertEqual(answer.status_code,200,answer.text)
+            self.assertEqual(answer.json()["produced_record_ids"],[key,"event-review"])
+            second=api.post(self.url,json=self.discovery,headers=launcher)
+            self.assertEqual(second.status_code,200,second.text)
+            second=second.json()
+            self.assertEqual(second["agent"]["phone"],"2891")
+            self.assertEqual(second["active_task"]["id"],"review-a")
+            self.assertEqual(api.post(self.whoami("2891"),headers=worker).status_code,403)
