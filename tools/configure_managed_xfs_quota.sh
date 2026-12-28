@@ -25,7 +25,7 @@ probe="$(mktemp -d "$mount_dir/.quota-probe.XXXXXX")"
 trap 'rm -rf -- "$probe"' EXIT
 chown 59999:59999 "$probe"
 chmod 0700 "$probe"
-setpriv --reuid=59999 --regid=59999 --clear-groups python3 - "$probe" "$limit" <<'PY'
+(cd "$probe" && setpriv --reuid=59999 --regid=59999 --clear-groups python3 - . "$limit") <<'PY'
 import errno,os,sys
 from pathlib import Path
 root=Path(sys.argv[1]); size=int(sys.argv[2])*1024**2*3//5
@@ -48,7 +48,7 @@ rm -rf -- "$probe"
 mkdir "$probe"
 chown 59998:59998 "$probe"
 chmod 0700 "$probe"
-setpriv --reuid=59998 --regid=59998 --clear-groups python3 - "$probe" "$inodes" <<'PYINODE'
+(cd "$probe" && setpriv --reuid=59998 --regid=59998 --clear-groups python3 - . "$inodes") <<'PYINODE'
 import errno,os,sys
 from pathlib import Path
 root=Path(sys.argv[1]); limit=int(sys.argv[2])

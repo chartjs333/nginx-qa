@@ -69,7 +69,8 @@ def mentioned_artifacts(c):
 
 
 def collect_orphans(store, *, now=None, grace=None, limit=16):
-    """Only unreferenced exact bundle files, under SQLite writer + artifact lock.
+    """Only unreferenced exact bundles and stale reserved installer temp files,
+    under SQLite writer + artifact lock.
 
     A grace period covers in-flight non-authoritative scratch copies and
     forensic inspection. Never touch arbitrary files, symlinks or references.
@@ -86,13 +87,14 @@ def collect_orphans(store, *, now=None, grace=None, limit=16):
                 if deleted>=limit:
                     break
                 sha=path.name.removesuffix(".bundle")
-                if not path.name.endswith(".bundle") or not SHA.fullmatch(sha) or sha in refs:
+                partial=bool(re.fullmatch(r"\.bundle-[a-z0-9_]{8}",path.name))
+                if not partial and (not path.name.endswith(".bundle") or not SHA.fullmatch(sha) or sha in refs):
                     continue
                 info=path.lstat()
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or now-info.st_mtime<grace:
                     continue
                 # A corrupt orphan may be evidence, never silently delete it.
-                if file_digest(path)!=sha:
+                if not partial and file_digest(path)!=sha:
                     continue
                 path.unlink()
                 deleted+=1

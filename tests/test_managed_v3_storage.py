@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from nginx_qa.managed_runtime_v3 import RuntimeStore
-from nginx_qa.managed_v3_storage import (admission_allowed, artifact_budget, collect_orphans, usage,
+from nginx_qa.managed_v3_storage import (admission_allowed, artifact_budget, collect_orphans, collect_one, usage,
                                          quota_snapshot, database, MIB)
 
 
@@ -33,7 +33,15 @@ class StorageTests(unittest.TestCase):
         recent=put(b"recent",False)
         corrupt=put(b"evidence",corrupt=True)
         unknown=self.store.artifacts/"unrecognized";unknown.write_text("keep")
-        self.assertEqual(collect_orphans(self.store,now=time.time(),grace=3600),1)
+        partial=self.store.artifacts/".bundle-abc123_4";partial.write_text("interrupted installer")
+        os.utime(partial,(100,100))
+        retained=put(b"persisted receipt")
+        with self.store.connect() as c:
+            c.execute("INSERT INTO packages VALUES('fixture')")
+            c.execute("INSERT INTO sprints VALUES(?,?,?,?,?)",("p","s",json.dumps({"artifact":retained.stem}),"{}","fixture"))
+        self.assertEqual(collect_orphans(self.store,now=time.time(),grace=3600),2)
+        self.assertFalse(partial.exists())
+        self.assertTrue(retained.exists())
         self.assertFalse(old.exists())
         self.assertTrue(all(p.exists() for p in (recent,corrupt,unknown)))
 
@@ -54,6 +62,25 @@ class StorageTests(unittest.TestCase):
                     self.assertIn("readonly",str(exc.exception))
             finally:
                 self.store.root.chmod(0o700)
+
+    def test_gc_never_removes_active_or_corrupt_result(self):
+        slot="slot-a";gen="gen";sha="a"*64;aid="a"
+        work={slot:self.root/"work"};results={slot:self.root/"results"}
+        for p in (*work.values(),*results.values()):
+            p.mkdir()
+        folder=work[slot]/gen;folder.mkdir()
+        source=results[slot]/(gen+".bundle");source.write_bytes(b"kept")
+        (self.store.artifacts/(sha+".bundle")).write_bytes(b"wrong digest")
+        row={"generation":gen,"artifact":sha,"project":"p","sprint":"s","assignment":aid,
+             "snapshot_json":json.dumps({"generation":gen,"phase":"completed","slot":slot,
+                                          "project":"p","sprint":"s","assignment":aid}),
+             "state_json":json.dumps({"assignments":[{"assignment_id":aid,"status":"active"}],"active_assignment_ids":[aid]})}
+        self.assertFalse(collect_one(row,self.store.artifacts,work,results))
+        row["state_json"]=json.dumps({"assignments":[{"assignment_id":aid,"status":"completed"}],"active_assignment_ids":[]})
+        with self.assertRaisesRegex(ValueError,"archive digest mismatch"):
+            collect_one(row,self.store.artifacts,work,results)
+        self.assertTrue(folder.is_dir() and source.is_file())
+        self.assertFalse((results[slot]/(gen+".collected")).exists())
 
     def test_artifact_admission_limit(self):
         with patch.dict(os.environ,{"NGINX_QA_ARTIFACT_QUOTA_BYTES":str(16*MIB),"NGINX_QA_STORAGE_RESERVE_BYTES":"0"}):
@@ -93,7 +120,14 @@ class StorageTests(unittest.TestCase):
             f.truncate(17*MIB)
         with patch.dict(os.environ,{"NGINX_QA_WORKSPACE_QUOTA_BYTES":str(16*MIB),
                                    "NGINX_QA_STORAGE_RESERVE_BYTES":"0"}):
-            result=quota_snapshot(self.store.root,roots,results)
+            with self.store.connect() as c:
+                c.execute("INSERT INTO packages VALUES('fixture')")
+                c.execute("INSERT INTO sprints VALUES(?,?,?,?,?)",("p","s","{}","{}","fixture"))
+                c.execute("INSERT INTO attempts(generation,project,sprint,assignment,spec_json,phase) VALUES(?,?,?,?,?,?)",
+                          ("gen","p","s","a","{}","running"))
+            stopped=[]
+            result=quota_snapshot(self.store.root,roots,results,stop=stopped.append)
+            self.assertEqual(stopped,["gen"])
             self.assertFalse(result["ready"])
             self.assertFalse(result["slots"]["slot-a"]["ready"])
             self.assertTrue(result["slots"]["slot-b"]["ready"])
