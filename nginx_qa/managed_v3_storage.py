@@ -46,6 +46,11 @@ def artifact_budget(store, incoming):
         st=p.lstat()
         if stat.S_ISREG(st.st_mode):
             total+=st.st_size
+        elif p.name=="cluster-results" and stat.S_ISDIR(st.st_mode):
+            for result in p.iterdir():
+                entry=result.lstat()
+                _require(stat.S_ISREG(entry.st_mode),"unsafe cluster result exchange entry")
+                total+=entry.st_size
     _require(total+incoming<=budget,"MANAGED_ARTIFACT_QUOTA_EXCEEDED")
     _require(shutil.disk_usage(store.artifacts).free>=incoming+reserve,"MANAGED_STORAGE_RESERVE_EXCEEDED")
 
@@ -81,7 +86,7 @@ def collect_orphans(store, *, now=None, grace=None, limit=16):
     deleted=0
     with store.connect() as c:
         c.execute("BEGIN IMMEDIATE")
-        with ManagedFileLock(store.root/".artifacts.lock",timeout=30):
+        with store.lock("artifacts"):
             refs=mentioned_artifacts(c)
             for path in store.artifacts.iterdir():
                 if deleted>=limit:
@@ -98,6 +103,33 @@ def collect_orphans(store, *, now=None, grace=None, limit=16):
                     continue
                 path.unlink()
                 deleted+=1
+            if store.cluster and deleted<limit:
+                exchange=store.artifacts/"cluster-results"
+                if exchange.is_dir() and not exchange.is_symlink():
+                    for path in exchange.iterdir():
+                        if deleted>=limit:
+                            break
+                        if not re.fullmatch(r"cluster-[0-9a-f]{64}\.bundle",path.name):
+                            continue
+                        st=path.lstat()
+                        if not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or now-st.st_mtime<grace:
+                            continue
+                        receipt=c.execute("""SELECT p.disposition,p.reaped_at,r.artifact
+                            FROM v3_cluster_placements p
+                            JOIN v3_cluster_runs x ON p.generation=x.generation
+                            LEFT JOIN v3_results r ON r.generation=p.generation AND x.physical=p.physical
+                            WHERE p.physical=?""",(path.stem,)).fetchone()
+                        if not receipt:
+                            continue
+                        if receipt["artifact"]:
+                            sha=receipt["artifact"]
+                            archive=store.artifacts/(sha+".bundle")
+                            if not archive.is_file() or archive.is_symlink() or file_digest(archive)!=sha or file_digest(path)!=sha:
+                                continue
+                        elif receipt["disposition"]!="lost" or receipt["reaped_at"] is None:
+                            continue
+                        path.unlink()
+                        deleted+=1
     return deleted
 
 
@@ -276,13 +308,26 @@ def collect_failed_ai(row, artifacts, work, results, *, delay=0):
     return True
 
 
+from contextlib import contextmanager
+
 def database(root):
     return sqlite3.connect((Path(root)/DB_NAME).absolute().as_uri()+"?mode=ro",uri=True,timeout=10)
 
-
-def collect_batch(root,artifacts,work,results,cursor,*,delay=0,limit=32):
+@contextmanager
+def database_context(root):
+    from .managed_v3_cluster_db import Authority
+    authority=Authority.configured()
+    if authority:
+        with authority.connect() as c:
+            yield c
+        return
     with closing(database(root)) as c:
         c.row_factory=sqlite3.Row
+        yield c
+
+
+def collect_batch(root,artifacts,work,results,cursor,*,delay=0,limit=32):
+    with database_context(root) as c:
         rows=c.execute("""SELECT * FROM (
             SELECT a.generation,a.project,a.sprint,a.assignment,a.snapshot_json,r.artifact,s.state_json,0 failed_ai
             FROM attempts a JOIN v3_results r ON r.generation=a.generation AND r.project=a.project
@@ -298,8 +343,25 @@ def collect_batch(root,artifacts,work,results,cursor,*,delay=0,limit=32):
               AND json_extract(h.value,'$.failed_assignment')=a.assignment
               AND json_extract(h.value,'$.reason')='INTEGRATION_VERIFIER_FAILED'
             ) WHERE generation>? ORDER BY generation LIMIT ?""",(cursor,limit)).fetchall()
+        if getattr(c,"postgres",False):
+            node=os.environ["NGINX_QA_CLUSTER_NODE"]
+            native_rows=[]
+            for row in rows:
+                gen=row["generation"]
+                placement=c.execute("""SELECT physical FROM v3_cluster_placements
+                    WHERE generation=? AND node=? AND disposition IN ('completed','failed')
+                      AND physical=(SELECT physical FROM v3_cluster_runs WHERE generation=?)""",(gen,node,gen)).fetchone()
+                if placement:
+                    data=dict(row)
+                    snap=json.loads(data["snapshot_json"])
+                    snap["generation"]=data["generation"]=placement[0]
+                    data["snapshot_json"]=json.dumps(snap)
+                    native_rows.append(data)
+            work_rows=native_rows
+        else:
+            work_rows=rows
     count=0
-    for row in rows:
+    for row in work_rows:
         try:
             count+=int((collect_failed_ai if row["failed_ai"] else collect_one)(row,artifacts,work,results,delay=delay))
         except (OSError,ValueError,RuntimeError):
@@ -313,8 +375,13 @@ def quota_snapshot(root,work,results, *, stop=None):
     per_slot=setting("NGINX_QA_EXECUTOR_QUOTA_BYTES",8*GIB,per_job)
     reserve=setting("NGINX_QA_STORAGE_RESERVE_BYTES",256*MIB,0)
     entry_cap=setting("NGINX_QA_WORKSPACE_ENTRY_LIMIT",100000,1000,1000000)
-    with closing(database(root)) as c:
-        active={g for (g,) in c.execute("SELECT generation FROM attempts WHERE phase NOT IN ('completed','failed','stopped')")}
+    with database_context(root) as c:
+        if getattr(c,"postgres",False):
+            active={g for (g,) in c.execute("""SELECT physical FROM v3_cluster_placements
+                WHERE node=? AND disposition IN ('active','lost') AND reaped_at IS NULL""",
+                (os.environ["NGINX_QA_CLUSTER_NODE"],))}
+        else:
+            active={g for (g,) in c.execute("SELECT generation FROM attempts WHERE phase NOT IN ('completed','failed','stopped')")}
     info={}
     stop_ids=set()
     strict=setting("NGINX_QA_REQUIRE_BOUNDED_FILESYSTEM",0,0,1)
@@ -400,7 +467,7 @@ def main():
             cursor,count=collect_batch(root,artifacts,work,results,cursor,delay=delay)
             snapshot=quota_snapshot(root,work,results,stop=adapter.stop)
             snapshot["collected"]=count
-        except (OSError,sqlite3.Error,ValueError,RuntimeError) as exc:
+        except (OSError,sqlite3.Error,ValueError,RuntimeError,KeyError) as exc:
             # Log only the exception class / SQLite error name, never paths,
             # repository data or potential credentials.
             name=getattr(exc,"sqlite_errorname",type(exc).__name__)

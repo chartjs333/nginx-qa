@@ -10,7 +10,7 @@ import shlex
 import tempfile
 import time
 
-from .git_provider import ManagedFileLock, canonical_remote_from_address
+from .git_provider import canonical_remote_from_address
 from .managed_git_safety import git, git_env, OID, scan_history, HistoryBlocked, git_tempdir, GitOperationFailed
 from .managed_runtime_v3 import _require, canonical, digest, file_digest, MAX_BUNDLE
 
@@ -87,7 +87,11 @@ def capture_result(store, c, state, archive, assignment, *, bundle=None, result_
         slot=snapshot.get("slot")
         _require(slot in ("slot-a","slot-b") and snapshot.get("generation")==attempt[0],
                  "terminal supervisor receipt has no valid slot identity")
-        bundle = Path(result_root) / slot / (attempt[0] + ".bundle")
+        if store.cluster:
+            from .managed_v3_cluster import result_bundle
+            bundle=result_bundle(store,snapshot)
+        else:
+            bundle = Path(result_root) / slot / (attempt[0] + ".bundle")
     else:
         _require(bundle is not None, "agent-only assignment requires an explicit result bundle")
     artifact, head = install_bundle(store, bundle, source_commit=workspace["head"],
@@ -196,7 +200,7 @@ def publish(row, bundle, config, *, allow_local=False, scratch=None):
 
 def publish_once(store, configs, *, limit=8, allow_local=False):
     _require(type(limit) is int and 1 <= limit <= 64, "invalid publication batch")
-    with ManagedFileLock(store.root / ".publication.lock", timeout=30):
+    with store.lock("publication"):
         with store.connect() as c:
             rows = c.execute("""SELECT * FROM v3_publications WHERE status IN ('pending','retry') AND next_at<=?
                 AND repository IN (SELECT value FROM json_each(?))
@@ -232,7 +236,7 @@ def publish_once(store, configs, *, limit=8, allow_local=False):
 
 
 def retry_publication(store, publication_id):
-    with ManagedFileLock(store.root / ".publication.lock", timeout=30), store.connect() as c:
+    with store.lock("publication"), store.connect() as c:
         c.execute("BEGIN IMMEDIATE")
         row=c.execute("SELECT status FROM v3_publications WHERE id=?",(publication_id,)).fetchone()
         _require(row and row[0] in ("conflict","retry","blocked"),"publication is not retryable")

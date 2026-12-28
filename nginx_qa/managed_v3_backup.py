@@ -80,6 +80,8 @@ def snapshot(paths, target):
         return
     root, artifacts = paths
     store = RuntimeStore(root, artifacts)
+    if store.cluster:
+        raise ValueError("cluster backup requires coordinated PostgreSQL and shared artifact snapshot")
     with ManagedFileLock(root / ".dispatch.lock", timeout=30), ManagedFileLock(root / ".publication.lock", timeout=30), closing(sqlite3.connect(store.path, timeout=30)) as barrier:
         barrier.execute("BEGIN IMMEDIATE")
         try:

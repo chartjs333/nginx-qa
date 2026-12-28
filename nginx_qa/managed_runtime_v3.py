@@ -597,7 +597,7 @@ def export_legacy(database, output, policy, *, writers_stopped=False, git_histor
 
 
 class RuntimeStore:
-    def __init__(self, root, artifacts):
+    def __init__(self, root, artifacts, *, cluster=None, initialize_cluster=False):
         self.root, self.artifacts = Path(root), Path(artifacts)
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.artifacts.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -605,43 +605,77 @@ class RuntimeStore:
         self.scratch.mkdir(mode=0o700,exist_ok=True)
         _require(not self.scratch.is_symlink() and self.scratch.is_dir(),"invalid private Git scratch directory")
         self.path = self.root / DB_NAME
+        from .managed_v3_cluster_db import Authority
+        self.cluster = cluster if cluster is not None else Authority.configured()
+        if self.cluster:
+            _require(not self.path.exists(), "local v3 database present; offline cluster migration required")
+            marker = self.artifacts / ".cluster-authority"
+            if initialize_cluster:
+                _require(not marker.exists() and not marker.is_symlink(), "artifact authority already configured")
+                # Provision before opening the schema. An interrupted install
+                # requires operator inspection; no automatic adoption/reset.
+                with marker.open("x", encoding="ascii") as f:
+                    f.write(self.cluster.identity+"\n")
+                    f.flush()
+                    os.fsync(f.fileno())
+                with self.cluster.install() as c:
+                    self._initialize(c)
+                    from .managed_v3_cluster import init_tables
+                    init_tables(c)
+            else:
+                _require(marker.is_file() and not marker.is_symlink() and
+                         marker.read_text(encoding="ascii").strip()==self.cluster.identity,
+                         "MANAGED_CLUSTER_ARTIFACT_AUTHORITY_MISMATCH")
+                # Verify authority and schema; never recreate missing data.
+                with self.connect() as c:
+                    c.execute("SELECT generation FROM v3_cluster_runs LIMIT 0")
+            return
+        _require(not (self.artifacts/".cluster-authority").exists(), "cluster artifacts cannot be used by a local authority")
         with self.connect() as c:
-            c.executescript("""
-                CREATE TABLE IF NOT EXISTS packages (digest TEXT PRIMARY KEY);
-                CREATE TABLE IF NOT EXISTS sprints (
-                    project TEXT NOT NULL, sprint TEXT NOT NULL, state_json TEXT NOT NULL,
-                    archive_json TEXT NOT NULL, package_digest TEXT NOT NULL REFERENCES packages(digest),
-                    PRIMARY KEY(project,sprint));
-                CREATE UNIQUE INDEX IF NOT EXISTS v3_one_active_sprint ON sprints(project)
-                    WHERE json_extract(state_json,'$.legacy_status')='active';
-                CREATE TABLE IF NOT EXISTS branch_leases (
-                    lease_id TEXT PRIMARY KEY, mirror_key TEXT NOT NULL, branch_key TEXT NOT NULL,
-                    project TEXT NOT NULL, sprint TEXT NOT NULL, assignment TEXT NOT NULL, status TEXT NOT NULL,
-                    FOREIGN KEY(project,sprint) REFERENCES sprints(project,sprint));
-                CREATE UNIQUE INDEX IF NOT EXISTS branch_active_writer ON branch_leases(mirror_key,branch_key)
-                    WHERE status='active';
-                CREATE TABLE IF NOT EXISTS checkpoints (
-                    project TEXT NOT NULL, sprint TEXT NOT NULL, sequence INTEGER NOT NULL, record_json TEXT NOT NULL,
-                    PRIMARY KEY(project,sprint,sequence), FOREIGN KEY(project,sprint) REFERENCES sprints(project,sprint));
-                CREATE TABLE IF NOT EXISTS attempts (
-                    generation TEXT PRIMARY KEY, project TEXT NOT NULL, sprint TEXT NOT NULL, assignment TEXT NOT NULL,
-                    spec_json TEXT NOT NULL, phase TEXT NOT NULL, snapshot_json TEXT, next_at REAL NOT NULL DEFAULT 0,
-                    UNIQUE(project,sprint,assignment), FOREIGN KEY(project,sprint) REFERENCES sprints(project,sprint));
-                CREATE TABLE IF NOT EXISTS native_checkpoints (
-                    generation TEXT NOT NULL REFERENCES attempts(generation), sequence INTEGER NOT NULL,
-                    record_json TEXT NOT NULL, PRIMARY KEY(generation,sequence));
-                CREATE INDEX IF NOT EXISTS attempts_due ON attempts(next_at,generation)
-                    WHERE phase NOT IN ('completed','failed','stopped');
-            """)
-            from .managed_v3_publication import init_tables as init_publication
-            from .managed_v3_workflow import init_tables as init_workflow
-            init_publication(c)
-            init_workflow(c)
-            from .managed_v3_agent import init_tables as init_agent
-            init_agent(c)
+            self._initialize(c)
+
+    @staticmethod
+    def _initialize(c):
+        c.executescript("""
+            CREATE TABLE IF NOT EXISTS packages (digest TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS sprints (
+                project TEXT NOT NULL, sprint TEXT NOT NULL, state_json TEXT NOT NULL,
+                archive_json TEXT NOT NULL, package_digest TEXT NOT NULL REFERENCES packages(digest),
+                PRIMARY KEY(project,sprint));
+            CREATE UNIQUE INDEX IF NOT EXISTS v3_one_active_sprint ON sprints(project)
+                WHERE json_extract(state_json,'$.legacy_status')='active';
+            CREATE TABLE IF NOT EXISTS branch_leases (
+                lease_id TEXT PRIMARY KEY, mirror_key TEXT NOT NULL, branch_key TEXT NOT NULL,
+                project TEXT NOT NULL, sprint TEXT NOT NULL, assignment TEXT NOT NULL, status TEXT NOT NULL,
+                FOREIGN KEY(project,sprint) REFERENCES sprints(project,sprint));
+            CREATE UNIQUE INDEX IF NOT EXISTS branch_active_writer ON branch_leases(mirror_key,branch_key)
+                WHERE status='active';
+            CREATE TABLE IF NOT EXISTS checkpoints (
+                project TEXT NOT NULL, sprint TEXT NOT NULL, sequence INTEGER NOT NULL, record_json TEXT NOT NULL,
+                PRIMARY KEY(project,sprint,sequence), FOREIGN KEY(project,sprint) REFERENCES sprints(project,sprint));
+            CREATE TABLE IF NOT EXISTS attempts (
+                generation TEXT PRIMARY KEY, project TEXT NOT NULL, sprint TEXT NOT NULL, assignment TEXT NOT NULL,
+                spec_json TEXT NOT NULL, phase TEXT NOT NULL, snapshot_json TEXT, next_at REAL NOT NULL DEFAULT 0,
+                UNIQUE(project,sprint,assignment), FOREIGN KEY(project,sprint) REFERENCES sprints(project,sprint));
+            CREATE TABLE IF NOT EXISTS native_checkpoints (
+                generation TEXT NOT NULL REFERENCES attempts(generation), sequence INTEGER NOT NULL,
+                record_json TEXT NOT NULL, PRIMARY KEY(generation,sequence));
+            CREATE INDEX IF NOT EXISTS attempts_due ON attempts(next_at,generation)
+                WHERE phase NOT IN ('completed','failed','stopped');
+        """)
+        from .managed_v3_publication import init_tables as init_publication
+        from .managed_v3_workflow import init_tables as init_workflow
+        init_publication(c)
+        init_workflow(c)
+        from .managed_v3_agent import init_tables as init_agent
+        init_agent(c)
 
     @contextmanager
     def connect(self):
+        if self.cluster:
+            with self.cluster.connect() as c:
+                yield c
+            return
         with closing(sqlite3.connect(self.path, timeout=30)) as c:
             c.row_factory = sqlite3.Row
             c.execute("PRAGMA foreign_keys=ON")
@@ -654,9 +688,14 @@ class RuntimeStore:
                 c.rollback()
                 raise
 
-    def _install_artifact(self, source, sha):
+    def lock(self, purpose):
+        if self.cluster:
+            return self.cluster.lock(purpose)
         from .git_provider import ManagedFileLock
-        with ManagedFileLock(self.root/".artifacts.lock",timeout=30):
+        return ManagedFileLock(self.root/("."+purpose+".lock"),timeout=30)
+
+    def _install_artifact(self, source, sha):
+        with self.lock("artifacts"):
             return self._install_artifact_locked(source,sha)
 
     def _install_artifact_locked(self, source, sha):
@@ -819,8 +858,10 @@ class RuntimeStore:
 
     def dispatch_once(self, adapter=None, *, limit=16):
         """Bounded reconciler. C++ generation CAS makes uncertain replies replay-safe."""
-        from .git_provider import ManagedFileLock
-        with ManagedFileLock(self.root / ".dispatch.lock", timeout=30):
+        if adapter is None and self.cluster:
+            from .managed_v3_cluster import ClusterAdapter
+            adapter=ClusterAdapter(self.cluster)
+        with self.lock("dispatch"):
             return self._dispatch_locked(adapter or NativeManagedProcessAdapter(), limit=limit)
 
     def _dispatch_locked(self, adapter, *, limit):
@@ -840,7 +881,7 @@ class RuntimeStore:
                 # mark a blocked ready intent as uncertain or consume it.
                 if phase in ("ready","prepared"):
                     from .managed_v3_storage import admission_allowed
-                    if not admission_allowed():
+                    if not self.cluster and not admission_allowed():
                         with self.connect() as c:
                             c.execute("UPDATE attempts SET next_at=? WHERE generation=?",(next_at,gen))
                         continue
@@ -870,7 +911,7 @@ class RuntimeStore:
                     with self.connect() as c:
                         c.execute("UPDATE attempts SET phase='prepared' WHERE generation=? AND phase='ready'", (gen,))
                     from .managed_v3_storage import admission_allowed
-                    if not admission_allowed():
+                    if not self.cluster and not admission_allowed():
                         continue
                     snapshot = adapter.launch_prepared(gen)
                     _require(snapshot["generation"] == gen and snapshot["project"] == spec.project and
@@ -892,6 +933,16 @@ class RuntimeStore:
             with self.connect() as c:
                 # Never overwrite a terminal snapshot with stale nonterminal
                 # observations if two reconcilers happen to overlap.
+                if self.cluster:
+                    # A controller that lost its session lock may have fetched
+                    # an obsolete epoch. Read the current placement under the
+                    # same transaction that commits workflow observations.
+                    from .managed_v3_cluster import run as cluster_run, snapshot as cluster_snapshot
+                    c.raw.execute("SELECT pg_advisory_xact_lock(%s)",(self.cluster.key("placement"),))
+                    exists=c.execute("SELECT generation FROM v3_cluster_runs WHERE generation=?",(gen,)).fetchone()
+                    if exists:
+                        snapshot=cluster_snapshot(c,cluster_run(c,gen))
+                        phase=snapshot["phase"]
                 if snapshot:
                     for record in snapshot.get("checkpoints", []):
                         seq = record["seq"]
@@ -943,11 +994,16 @@ def main():
     preflight = stages.add_parser("preflight")
     preflight.add_argument("--database", type=Path, required=True)
     preflight.add_argument("--stop-service", action="append", default=[])
-    for name in ("import", "dispatch", "status", "enqueue", "checkpoints", "workflow-status", "submit-result", "submit-review", "publish", "retry-publication", "resolve-integration", "retry-integration", "stage-agent-result", "stage-source", "stage-import-plan"):
+    for name in ("cluster-init", "cluster-import-snapshot", "cluster-export-snapshot", "import", "dispatch", "status", "enqueue", "checkpoints", "workflow-status", "submit-result", "submit-review", "publish", "retry-publication", "resolve-integration", "retry-integration", "stage-agent-result", "stage-source", "stage-import-plan"):
         cmd = stages.add_parser(name)
         cmd.add_argument("--root", type=Path, default=Path("/managed-v3"))
         cmd.add_argument("--artifacts", type=Path, default=Path("/managed-artifacts"))
-        if name == "import":
+        if name == "cluster-init":
+            pass
+        elif name in ("cluster-import-snapshot","cluster-export-snapshot"):
+            cmd.add_argument("--snapshot",type=Path,required=True)
+            cmd.add_argument("--writers-stopped",action="store_true",required=True)
+        elif name == "import":
             cmd.add_argument("--source", type=Path, required=True)
         elif name == "retry-publication":
             cmd.add_argument("publication_id")
@@ -998,10 +1054,21 @@ def main():
         print(json.dumps(export_legacy(args.database, args.output, read_json(args.job_map),
                                        writers_stopped=args.writers_stopped, git_history_reviewed=args.git_history_reviewed, scan_report=args.scan_report)))
         return
+    if args.command=="cluster-init":
+        from .managed_v3_cluster_db import Authority
+        authority=Authority.configured()
+        _require(authority is not None,"explicit PostgreSQL cluster configuration required")
+        RuntimeStore(args.root,args.artifacts,cluster=authority,initialize_cluster=True)
+        print(json.dumps({"authority":authority.identity,"initialized":True}))
+        return
     store = RuntimeStore(args.root, args.artifacts)
     from . import managed_v3_workflow as workflow
     from .managed_v3_publication import publish_once, retry_publication
-    if args.command == "import":
+    if args.command in ("cluster-import-snapshot","cluster-export-snapshot"):
+        from .managed_v3_cluster_transfer import import_snapshot, export_snapshot
+        operation=import_snapshot if args.command=="cluster-import-snapshot" else export_snapshot
+        result=operation(store,args.snapshot,writers_stopped=args.writers_stopped)
+    elif args.command == "import":
         result = store.import_package(args.source)
     elif args.command == "status":
         result = store.state(args.project, args.sprint)
@@ -1044,7 +1111,7 @@ def main():
         # Keep an idle connection (no open read/write transaction) while the
         # controller is live; GC still reads committed snapshots only.
         from contextlib import nullcontext
-        with store.connect() if args.command=="dispatch" and args.loop else nullcontext() as anchor:
+        with store.connect() if args.command=="dispatch" and args.loop and not store.cluster else nullcontext() as anchor:
             if anchor is not None:
                 anchor.execute("SELECT 1 FROM attempts LIMIT 1").fetchall()
             while True:

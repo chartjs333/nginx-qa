@@ -151,7 +151,7 @@ jobs:
           python-version: "3.12"
       - run: python -m pip install -r requirements-dev.txt -r requirements-postgres.txt
       - name: Run real service cases omitted from OS shards
-        run: python -m tools.run_regression_shard --shards 1 --index 0 --pattern test_postgres_registry.py --environment postgres-redis --report regression-report.json
+        run: python -m tools.run_regression_shard --shards 1 --index 0 --pattern 'test_postgres*.py' --environment postgres-redis --report regression-report.json
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
