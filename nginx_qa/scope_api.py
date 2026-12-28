@@ -336,6 +336,9 @@ def register_scope_api(host):
                 native=await asyncio.to_thread(native_mutation,project_id,sprint_id,action,payload,request_id,token,actor,notification)
                 if native is not None:
                     return JSONResponse(native[1],status_code=native[0])
+                from .managed_v3_session import reserved_token
+                if reserved_token(token):
+                    raise HTTPException(403,{"error":"SEQUENTIAL_PROJECT_MISMATCH"})
                 runtime = await asyncio.to_thread(managed, project_id, sprint_id)
                 if runtime:
                     entry, _ = await asyncio.to_thread(project_entry, project_id)

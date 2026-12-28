@@ -17,12 +17,14 @@ from .managed_continuity import ManagedContinuityError, ManagedContinuityRuntime
 from .managed_runtime_v3 import RuntimeStore, read_json
 from .managed_v3_agent import AgentProtocol, ROLE_TOKEN_HEADER
 from .legacy_scope_control import LegacyScopeControlError
+from . import managed_v3_session as seq
 
 ROUTE = "/api/v1/projects/{project}/agents/{phone}/whoami"
 MATCH = re.compile(r"/api/v1/projects/[^/]+/agents/[^/]+/whoami\Z")
 PROJECT_GUARD = re.compile(r"/api/v1/projects/([^/]+)/(?:pending-sprints/[^/]+/start|agents/import|assignments/[^/]+/(?:effective-scope(?:/ack)?|scope-request-context)|sprints/(?:start-from-git|[^/]+/(?:scope-amendments(?:/[^/]+)?|scope-requests(?:/[^/]+)*)))\Z")
 SPRINT_GUARD = re.compile(r"/api/v1/sprints/([^/]+)/repair\Z")
 REPOSITORY_ROUTE = "/api/v1/agents/whoami/repository"
+IDENTITY_ROUTE = "/api/v1/agents/whoami"
 DELIVERY_ROUTE = "/api/v1/queue-deliveries/{action}"
 DELIVERY_MATCH = re.compile(r"/api/v1/queue-deliveries/(?:ack|nack|renew)\Z")
 BODY_LIMIT = 4*1024*1024
@@ -33,6 +35,13 @@ OPERATOR_HEADER = "x-nginx-qa-private-operator"
 
 def create_app(protocol):
     app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None)
+    @app.api_route(IDENTITY_ROUTE,methods=["GET","POST"])
+    async def sequential_identity(request: Request):
+        try:
+            return JSONResponse(protocol.start_identity(request.headers.get(ROLE_TOKEN_HEADER,"")),
+                                headers={"Cache-Control":"private, no-store"})
+        except ManagedContinuityError as exc:
+            return JSONResponse(exc.envelope,exc.http_status)
     @app.post(ROUTE)
     async def whoami(project: str, phone: str, request: Request):
         raw=bytearray()
@@ -63,7 +72,7 @@ def create_app(protocol):
             if action is None:
                 result=await asyncio.to_thread(protocol.discover,bytes(raw),request.headers.get(ROLE_TOKEN_HEADER,""))
             else:
-                result=await asyncio.to_thread(protocol.settle_delivery,action,bytes(raw))
+                result=await asyncio.to_thread(protocol.settle_delivery,action,bytes(raw),request.headers.get(ROLE_TOKEN_HEADER,""))
             if result is None:
                 return JSONResponse({},404,headers={NOT_MANAGED:"1"})
             return JSONResponse(result,headers={"Cache-Control":"private, no-store"})
@@ -126,6 +135,8 @@ def create_app(protocol):
             raw.extend(chunk)
         action=("list" if request.method=="GET" else "create" if not request_id
                 else "validate" if request.url.path.endswith("/validate") else "decide")
+        if seq.reserved_token(request.headers.get(ROLE_TOKEN_HEADER,"")) and action!="create":
+            return JSONResponse({"detail":{"error":"SEQUENTIAL_PROTOCOL_ROUTE_FORBIDDEN"}},403)
         actor=request.headers.get(OPERATOR_HEADER,"")
         if not re.fullmatch(r"credentialed_operator|operator-[0-9a-f]{16}",actor):
             actor=""
@@ -296,13 +307,33 @@ class AgentProxy:
         if scope["type"]!="http":
             return await self.app(scope,receive,send)
         path,method=scope["path"],scope["method"]
+        tokens=[v for k,v in scope["headers"] if k.lower()==ROLE_TOKEN_HEADER.lower().encode()]
+        reserved=any(seq.reserved_token(v.decode("latin1")) for v in tokens)
+        if reserved and len(tokens)!=1:
+            return await JSONResponse({"detail":{"error":"INVALID_MANAGED_SPRINT_REQUEST"}},400)(scope,receive,send)
         # The host owns notification metadata and canonical checkout routing.
         # It uses the private native bridge, never the legacy writer.
         if self.scope_bridge and re.fullmatch(r"/api/v1/projects/[^/]+/sprints/[^/]+/scope-requests(?:/[^/]+/(?:validate|decisions))?",path):
+            if reserved and not (method=="POST" and path.endswith("/scope-requests")
+                                 and tokens[0].decode("latin1").startswith(seq.CAP_PREFIX)):
+                return await JSONResponse({"detail":{"error":"SEQUENTIAL_PROTOCOL_ROUTE_FORBIDDEN"}},403)(scope,receive,send)
             return await self.app(scope,receive,send)
-        routed=(method=="POST" and (MATCH.fullmatch(path) or path==REPOSITORY_ROUTE or DELIVERY_MATCH.fullmatch(path))) or (
+        if reserved:
+            is_launcher=tokens[0].decode("latin1").startswith(seq.SESSION_PREFIX)
+            allowed=(path==IDENTITY_ROUTE and method in ("GET","POST")) or (path==REPOSITORY_ROUTE and method=="POST")
+            if not is_launcher:
+                allowed=(method=="POST" and (MATCH.fullmatch(path) or DELIVERY_MATCH.fullmatch(path))) or bool(
+                    method in ("GET","POST") and re.fullmatch(
+                        r"/api/v1/projects/[^/]+/assignments/[^/]+/(?:effective-scope(?:/ack)?|scope-request-context)",path))
+                if not self.scope_bridge and method=="POST" and re.fullmatch(r"/api/v1/projects/[^/]+/sprints/[^/]+/scope-requests",path):
+                    allowed=True
+            if not allowed:
+                return await JSONResponse({"detail":{"error":"SEQUENTIAL_PROTOCOL_ROUTE_FORBIDDEN"}},403)(scope,receive,send)
+        routed=(reserved and path==IDENTITY_ROUTE and method in ("GET","POST")) or (method=="POST" and (MATCH.fullmatch(path) or path==REPOSITORY_ROUTE or DELIVERY_MATCH.fullmatch(path))) or (
             method in ("GET","POST","PUT","PATCH","DELETE") and (PROJECT_GUARD.fullmatch(path) or SPRINT_GUARD.fullmatch(path)))
         if not routed:
+            if reserved:
+                return await JSONResponse({"detail":{"error":"SEQUENTIAL_PROTOCOL_ROUTE_FORBIDDEN"}},403)(scope,receive,send)
             return await self.app(scope,receive,send)
         raw=bytearray()
         limit=4096 if DELIVERY_MATCH.fullmatch(path) else BODY_LIMIT
@@ -327,6 +358,8 @@ class AgentProxy:
             except ManagedContinuityError as exc:
                 return await JSONResponse(exc.envelope,exc.http_status)(scope,receive,send)
             if not isinstance(receipt,str) or not receipt.startswith(DELIVERY_PREFIX):
+                if reserved:
+                    return await JSONResponse({"detail":{"error":"SEQUENTIAL_PROTOCOL_ROUTE_FORBIDDEN"}},403)(scope,receive,send)
                 delivered=False
                 async def legacy_receive():
                     nonlocal delivered
@@ -356,6 +389,8 @@ class AgentProxy:
         except (OSError,ValueError,http.client.HTTPException,AttributeError):
             return await JSONResponse({"detail":{"error":"MANAGED_RUNTIME_UNAVAILABLE","correlation_id":"v3-agent-proxy"}},
                                       503)(scope,receive,send)
+        if unmanaged and status==404 and reserved:
+            return await JSONResponse({"detail":{"error":"SEQUENTIAL_PROJECT_MISMATCH"}},403)(scope,receive,send)
         if unmanaged and status==404 and not DELIVERY_MATCH.fullmatch(path):
             delivered=False
             async def replay():
@@ -374,7 +409,10 @@ def main():
     path=Path(os.environ.get("NGINX_QA_V3_AGENT_SOCKET","/agent-control/agent.sock"))
     config=read_json(Path("/workflow/workflow.json"))
     credentials=read_json(Path("/agent-auth/roles.json"))
-    protocol=AgentProtocol(RuntimeStore("/managed-v3","/managed-artifacts"),credentials,"/managed-results",config.get("nodes",{}))
+    sessions_file=Path("/agent-auth/sessions.json")
+    sessions=read_json(sessions_file) if sessions_file.exists() else {}
+    protocol=AgentProtocol(RuntimeStore("/managed-v3","/managed-artifacts"),credentials,"/managed-results",config.get("nodes",{}),
+                           sessions=sessions,integration=config.get("integration",{}))
     uvicorn.run(create_app(protocol),uds=str(path),access_log=False,log_level="warning")
 
 

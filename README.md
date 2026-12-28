@@ -140,6 +140,14 @@ complete card with:
 GET /api/v1/projects/{project_phone}/agents/{agent_phone}
 ```
 
+Migrated Managed Runtime v3 sprints can use the P0 trusted sequential
+launcher to preserve the common whoami conversation with assignment-bound
+role capabilities, including a phone-addressed conflict resolver that does
+not require a model API key on the server. See
+[Managed Runtime v3](docs/MANAGED_RUNTIME_V3.md#p0--one-sequential-executor-rotating-phone-identity).
+The fixed-phone and legacy v2 protocols below remain supported in their
+respective authority; the v3 launcher cannot borrow a long-lived role key.
+
 ### Dynamic identity and presence
 
 At startup an agent can ask who it is and mark itself alive:

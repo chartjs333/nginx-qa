@@ -12,6 +12,8 @@ on:
       - tools/smoke_managed_runtime_v3.py
       - tools/smoke_managed_merge_p0.py
       - tools/smoke_managed_ai_merge.py
+      - tools/smoke_managed_phone_sequence.py
+      - tools/managed_sequence_client.py
       - tools/managed_ai_model_fixture.py
       - compose.server.ai-test.yaml
       - tests/test_managed_runtime_v3.py
@@ -134,6 +136,8 @@ jobs:
           docker compose --profile managed-ai up -d --no-deps model-fixture managed-v3-ai
           python -m tools.smoke_managed_ai_merge
           docker compose --profile managed-ai stop managed-v3-ai model-fixture
+      - name: Qualify sequential phone handoffs and external AI resolver without API key
+        run: python -m tools.smoke_managed_phone_sequence
       - name: NGINX HTTP load test (1000 POST/GET/ACK cycles)
         run: |
           set -o pipefail

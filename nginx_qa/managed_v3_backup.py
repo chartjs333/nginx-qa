@@ -56,6 +56,9 @@ def validate_snapshot(database, artifacts):
                     artifacts_needed.update(r["artifact"] for key in ("ai_proposals","repair_history")
                                             for r in gate.get(key,[]) if r.get("artifact"))
                 artifacts_needed.update(i["artifact"] for i in domain.get("integrations",[]) if i.get("artifact"))
+        if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v3_phone_ai_responses'").fetchone():
+            if c.execute("SELECT 1 FROM v3_phone_ai_responses WHERE body IS NOT NULL").fetchone():
+                raise ValueError("managed backup requires phone resolver proposals settled")
         for sha in artifacts_needed:
             if not BUNDLE.fullmatch(sha + ".bundle"):
                 raise ValueError("invalid managed artifact identity")
@@ -131,6 +134,13 @@ def restore_snapshot(source, paths):
         shutil.copyfileobj(inp, out)
         out.flush()
         os.fsync(out.fileno())
+    # A portable restore is a new authority incarnation. Never resurrect
+    # a worker capability or an unacknowledged delivery receipt from backup.
+    with closing(sqlite3.connect(root / ".restore.sqlite3")) as restored:
+        if restored.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v3_sequence_grants'").fetchone():
+            restored.execute("UPDATE v3_agent_deliveries SET status='expired' WHERE status='leased' AND receipt_hash IN (SELECT receipt_hash FROM v3_sequence_deliveries)")
+            restored.execute("DELETE FROM v3_sequence_grants")
+            restored.commit()
     os.replace(root / ".restore.sqlite3", root / DB_NAME)
     for directory in (root, artifacts):
         if os.name == "posix":

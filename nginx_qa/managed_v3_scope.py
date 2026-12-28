@@ -2,6 +2,7 @@
 from copy import deepcopy
 import hashlib
 import hmac
+import json
 
 from . import scope_workflow as flow, scope_runtime_adapters as adapters
 from .legacy_scope_control import LegacyScopeControlError
@@ -76,10 +77,9 @@ def control(protocol,project,sprint,action,request_id,body,token,operator,notifi
         if action in ("create","decide"):
             ManagedContinuityRuntime._validate_schema(payload, "scope-change-request-v1.schema.json" if action=="create" else "scope-human-decision-v1.schema.json","v3-scope-request")
         def verify_role(phone,provided):
-            if protocol._owner(provided)!=str(phone):
-                raise LegacyScopeControlError("SCOPE_CONTROL_FORBIDDEN","Wrong role",status_code=403)
+            protocol.authorize(c,provided,project,sprint,payload.get("assignment_id"),str(phone))
         def configured(phones):
-            if any(phone not in protocol.credentials for phone in phones):
+            if any(not protocol.role_configured(project,sprint,phone) for phone in phones):
                 raise LegacyScopeControlError("SCOPE_ROLE_TOKEN_REQUIRED","Configure every targeted role",status_code=409)
         def verify_source(entry,raw):
             source=deepcopy(raw)
@@ -99,7 +99,10 @@ def control(protocol,project,sprint,action,request_id,body,token,operator,notifi
             source["sha256"]=actual
             return source
         # Never persist role tokens or probable secrets in the human ledger.
-        if (token and token.encode() in body) or list(detect(body,"blob",SecretPolicy.configured())):
+        decoded=json.dumps(payload,ensure_ascii=False).encode()
+        if (token and (token.encode() in body or token.encode() in decoded)):
+            raise flow.ScopeDecisionError("SCOPE_REQUEST_SECRET_REVIEW_REQUIRED",status_code=400)
+        if list(detect(body,"blob",SecretPolicy.configured())) or list(detect(decoded,"blob",SecretPolicy.configured())):
             raise flow.ScopeDecisionError("SCOPE_REQUEST_SECRET_REVIEW_REQUIRED",status_code=400)
         changed,response=operation(projection,[],{},action,payload,request_id,now(),token,operator or "executor",
             notification=notification,identity_for=identity_for,verify_source=verify_source,verify_role_token=verify_role,
@@ -118,13 +121,11 @@ def request_context(protocol,project,assignment,token):
         c.execute("BEGIN")
         if not c.execute("SELECT 1 FROM sprints WHERE project=?",(project,)).fetchone():
             return None
-        owner=protocol._owner(token)
         matches=[entry for entry in protocol._bindings(c,project) if entry[4]["assignment_id"]==assignment]
         if len(matches)!=1:
             raise flow.ScopeDecisionError("SCOPE_ASSIGNMENT_NOT_FOUND",status_code=404)
         state,_,domain,_,_,phone=matches[0]
-        if owner!=phone:
-            raise flow.ScopeDecisionError("SCOPE_CONTROL_FORBIDDEN",status_code=403)
+        protocol.authorize(c,token,project,state["sprint_id"],assignment,phone)
         candidate=scope_projection(state,domain)
         sprint=state["sprint_id"]
         return {"project_id":project,"sprint_id":sprint,"identity":identity_for(candidate,assignment),
@@ -201,8 +202,7 @@ def stage_canonical_source(protocol,project,sprint,assignment,commit,bundle,toke
         c.execute("BEGIN IMMEDIATE")
         state,_,domain=load(c,project,sprint)
         identity=identity_for(scope_projection(state,domain),assignment)
-        if protocol._owner(token)!=str(identity["agent_phone"]):
-            raise LegacyScopeControlError("SCOPE_CONTROL_FORBIDDEN","Wrong role",status_code=403)
+        protocol.authorize(c,token,project,sprint,assignment,str(identity["agent_phone"]))
         with bundle_repo(bundle,head=commit,scratch=store.scratch):
             pass
         artifact,head=install_bundle(store,bundle)

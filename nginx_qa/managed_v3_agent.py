@@ -2,8 +2,8 @@
 
 Uses legacy JSON schemas and response envelopes, but never exposes archived
 host paths, old ports, process receipts or secret references. The caller
-must provision fresh per-role credentials. Scope amendments and Coordinator
-decisions are deliberately rejected rather than silently bypassing them.
+must provision fresh per-role credentials or an authorized sequential session.
+Scope and Coordinator handling remain bound to the native durable authority.
 """
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ from .legacy_scope_control import (active_amendment, acknowledgement_for_binding
     LegacyScopeControlError)
 from .managed_git_safety import SecretPolicy, detect
 from .sprint_types import recovery_request_fingerprint
+from . import managed_v3_session as seq
 
 ROLE_TOKEN_HEADER = "X-Nginx-QA-Scope-Token"
 DELIVERY_PREFIX = "v3."
@@ -44,6 +45,9 @@ def init_tables(c):
         UNIQUE(project,sprint,assignment,attempt))""")
     c.execute("""CREATE INDEX IF NOT EXISTS v3_agent_delivery_task
         ON v3_agent_deliveries(project,sprint,assignment,attempt DESC)""")
+    seq.init_tables(c)
+    from .managed_v3_ai import init_phone_responses
+    init_phone_responses(c)
 
 
 
@@ -65,7 +69,7 @@ def stage_agent_result(store, project, sprint, assignment, bundle):
 
 
 class AgentProtocol:
-    def __init__(self,store,credentials, result_root, policies=None):
+    def __init__(self,store,credentials, result_root, policies=None, *, sessions=None, integration=None):
         self.store, self.credentials, self.result_root = store,credentials,Path(result_root)
         self.policies=policies or {}
         if (not isinstance(credentials,dict) or any(
@@ -73,6 +77,8 @@ class AgentProtocol:
                 or not isinstance(sha,str) or not re.fullmatch(r"[0-9a-f]{64}",sha)
                 for phone,sha in credentials.items()) or len(set(credentials.values()))!=len(credentials)):
             raise ValueError("invalid v3 agent credential file")
+        self.sessions=seq.validate({} if sessions is None else sessions,credentials)
+        self.integration=integration or {}
 
     def _bindings(self,c,project):
         for row in c.execute("SELECT sprint FROM sprints WHERE project=? ORDER BY sprint",(project,)):
@@ -85,6 +91,13 @@ class AgentProtocol:
                 yield state,archive,domain,"assignment",a,str(actor.get("phone",""))
             for r in domain["review_assignments"]:
                 yield state,archive,domain,"review",r,str(r["reviewer_phone"])
+            for gate in domain.get("merge_gates",[]):
+                req=gate.get("ai_request") or {}
+                if gate["phase"]=="awaiting_ai" and req.get("phone") and req["deadline"]>time.time():
+                    yield state,archive,domain,"resolver",{
+                        "assignment_id":req["id"],"status":"active","gate":gate["id"],
+                        "head":req["head"],"parents":req["parents"],"round":req["round"],
+                        "deadline":req["deadline"]},req["phone"]
             for ctx in domain.get("coordinator_contexts",[]):
                 definition=_graph_revision(domain,ctx["graph_revision"])["definition"]
                 node=_node(domain,ctx["graph_revision"],definition["coordinator"]["node_id"])
@@ -117,6 +130,18 @@ class AgentProtocol:
             self._error("SCOPE_CONTROL_FORBIDDEN",403)
         return owners[0]
 
+    def authorize(self,c,token,project,sprint,assignment,phone):
+        return seq.authorize(self,c,token,project,sprint,assignment,phone)
+
+    def role_configured(self,project,sprint,phone):
+        return phone in self.credentials or seq.configured(self,project,sprint,phone)
+
+    def start_identity(self,token):
+        _,cfg=seq.launcher(self,token)
+        return {"answer":"С каким Git-репозиторием ты работаешь?",
+                "reply_url":"/api/v1/agents/whoami/repository",
+                "project_id":cfg["project"],"lease_seconds":300}
+
     @staticmethod
     def _latest_delivery(c,project,sprint,assignment):
         return c.execute("""SELECT * FROM v3_agent_deliveries
@@ -130,7 +155,7 @@ class AgentProtocol:
     def _identity(self,state,archive,domain,kind,a,owner):
         project,sprint=state["project_id"],state["sprint_id"]
         response={"managed":True,"project_id":project,"sprint_id":sprint,
-                  "assignment_kind":kind,"assignment":dict(a) if kind in ("assignment","coordinator") else
+                  "assignment_kind":kind,"assignment":dict(a) if kind in ("assignment","coordinator","resolver") else
                   {k:a.get(k) for k in ("assignment_id","source_assignment_id","result_key","result_commit","reviewer_id","reviewer_phone","reviewer_index","status","decision")}}
         if kind=="assignment":
             meta=domain["assignment_meta"][a["assignment_id"]]
@@ -142,6 +167,70 @@ class AgentProtocol:
             response["workspace"].update(assigned_branch=w["legacy_branch"],
                     artifact=w["artifact"],native_branch=w["native_branch"],runtime_kind="native-isolated-pool")
         return response
+
+    def _resolver_context(self,c,state,archive,domain,a,phone):
+        from . import managed_v3_ai as ai
+        from .managed_v3_integration import require_scope_authorization, exact_inputs
+        gate=record(domain["merge_gates"],"id",a["gate"])
+        try:
+            require_scope_authorization(domain,gate)
+            exact_inputs(self.store,c,state,domain,gate)
+            if ai.policy_for(self.integration,archive)!=gate.get("ai_policy") or gate["ai_request"]["phone"]!=phone:
+                self._error("AI_POLICY_CHANGED",409)
+            return ai.phone_context(self.store,gate)
+        except ai.ContextBlocked as exc:
+            self._error(exc.code,409)
+        except ValueError:
+            self._error("AI_RESOLUTION_NOT_AVAILABLE",409)
+
+    def _submit_resolver(self,project,sprint,assignment,phone,payload,token):
+        from . import managed_v3_ai as ai
+        from .managed_v3_integration import exact_inputs, require_scope_authorization
+        if set(payload)!={"assignment_id","proposal"}:
+            self._error("INVALID_AI_PROPOSAL",422)
+        with self.store.connect() as c:
+            c.execute("BEGIN IMMEDIATE")
+            self.authorize(c,token,project,sprint,assignment,phone)
+            state,archive,domain=load(c,project,sprint)
+            try:
+                require_delivery(c,project,sprint,assignment)
+            except LegacyScopeControlError as exc:
+                self._error(exc.code,exc.status_code)
+            delivery=self._latest_delivery(c,project,sprint,assignment)
+            if not delivery or delivery["status"]!="acked":
+                self._error("DELIVERY_ACK_REQUIRED",428)
+            gate=next((g for g in domain.get("merge_gates",[]) if g["phase"]=="awaiting_ai"
+                       and (g.get("ai_request") or {}).get("id")==assignment),None)
+            if not gate or state["legacy_status"]!="active":
+                self._error("AI_RESOLUTION_NOT_AVAILABLE",409)
+            req=gate["ai_request"]
+            if req.get("phone")!=phone or req["deadline"]<=time.time():
+                self._error("AI_RESOLUTION_NOT_AVAILABLE",409)
+            try:
+                exact_inputs(self.store,c,state,domain,gate)
+                require_scope_authorization(domain,gate)
+                if ai.policy_for(self.integration,archive)!=gate.get("ai_policy"):
+                    self._error("AI_POLICY_CHANGED",409)
+                data=ai.phone_context(self.store,gate)
+                ai.validate_edits(data,payload["proposal"])
+                response={"request":assignment,"model":req["model"],"proposal":payload["proposal"]}
+                raw=json.dumps(response,ensure_ascii=False,separators=(",",":"))
+                if len(raw.encode("utf-8"))>ai.MAX_RESPONSE or token in raw:
+                    self._error("INVALID_AI_PROPOSAL",422)
+            except ai.ContextBlocked as exc:
+                self._error(exc.code,409)
+            except (ValueError,TypeError,KeyError):
+                self._error("INVALID_AI_PROPOSAL",422)
+            sha=digest(response)
+            old=c.execute("SELECT proposal_hash FROM v3_phone_ai_responses WHERE request=?",(assignment,)).fetchone()
+            if old and old[0]!=sha:
+                self._error("AI_PROPOSAL_CONFLICT",409)
+            if not old:
+                c.execute("INSERT INTO v3_phone_ai_responses VALUES(?,?,?,?,?,?)",
+                          (assignment,project,sprint,phone,sha,raw))
+                c.execute("UPDATE v3_workflow_due SET next_at=0 WHERE project=? AND sprint=?",(project,sprint))
+            return {"assignment_id":assignment,"status":"PROPOSAL_RECEIVED","deduplicated":old is not None,
+                    "verification_required":True}
 
     def _scope_snapshot(self,state,domain,a,token):
         aid=a["assignment_id"]
@@ -171,16 +260,16 @@ class AgentProtocol:
         with self.store.connect() as c:
             c.execute("BEGIN IMMEDIATE" if acknowledge else "BEGIN")
             if not c.execute("SELECT 1 FROM sprints WHERE project=?",(project,)).fetchone():
+                if seq.reserved_token(token):
+                    self._error("SEQUENTIAL_PROJECT_MISMATCH",403)
                 return None
-            owner=self._owner(token)
             matches=[entry for entry in self._bindings(c,project) if entry[4]["assignment_id"]==assignment]
             if not matches:
                 self._error("SCOPE_ASSIGNMENT_NOT_FOUND",404)
             if len(matches)!=1:
                 self._error("CONTINUITY_RUNTIME_FAILED",500)
             state,archive,domain,kind,a,phone=matches[0]
-            if owner!=phone:
-                self._error("MANAGED_IDENTITY_MISMATCH",403)
+            self.authorize(c,token,project,state["sprint_id"],assignment,phone)
             snapshot=self._scope_snapshot(state,domain,a,token)
             if snapshot is None:
                 self._error("SCOPE_BINDING_NOT_FOUND",404)
@@ -218,14 +307,25 @@ class AgentProtocol:
         repository=canonical_remote_from_address(payload.get("git_address"))
         explicit=payload.get("project_id") or payload.get("project_phone")
         requested_context=payload.get("git_context_key")
+        session=cfg=None
+        if token.startswith(seq.SESSION_PREFIX):
+            session,cfg=seq.launcher(self,token)
+            if explicit is not None and explicit!=cfg["project"]:
+                self._error("SEQUENTIAL_PROJECT_MISMATCH",403)
+            explicit=cfg["project"]
+        elif token.startswith(seq.CAP_PREFIX):
+            self._error("SEQUENTIAL_LAUNCHER_REQUIRED",403)
         with self.store.connect() as c:
             c.execute("BEGIN IMMEDIATE")
             rows=c.execute("""SELECT project,sprint,archive_json FROM sprints
                 WHERE json_extract(archive_json,'$.repository.canonical_remote')=? OR project=?
                 ORDER BY project,sprint""",(repository,explicit if isinstance(explicit,str) else None)).fetchall()
             if not rows:
+                if session:
+                    self._error("SEQUENTIAL_PROJECT_MISMATCH",403)
                 return None
-            phone=self._owner(token)
+            if not session:
+                phone=self._owner(token)
             if not repository or set(payload)-{"git_address","git_context_key","project_id","project_phone","lease_seconds"}:
                 self._error("INVALID_MANAGED_SPRINT_REQUEST",400)
             if any(key in payload and (not isinstance(payload[key],str) or not payload[key])
@@ -250,15 +350,46 @@ class AgentProtocol:
             if type(lease) is not int or not 1<=lease<=3600:
                 self._error("INVALID_DELIVERY_LEASE",422)
             candidates=[entry for entry in self._bindings(c,project)
-                        if self._live(entry[0],entry[3],entry[4]) and entry[5]==phone]
+                        if self._live(entry[0],entry[3],entry[4])]
+            old_grant=None
+            if session:
+                candidates=[e for e in candidates if e[0]["sprint_id"]==cfg["sprint"] and e[5] in cfg["phones"]]
+                old_grant=c.execute("SELECT * FROM v3_sequence_grants WHERE session=?",(session,)).fetchone()
+                # Never change identity merely because a new task appeared.
+                # A role remains selected until that exact binding settles.
+                pinned=[e for e in candidates if old_grant and
+                        (e[0]["project_id"],e[0]["sprint_id"],e[4]["assignment_id"],e[5])==
+                        (old_grant["project"],old_grant["sprint"],old_grant["assignment"],old_grant["phone"])]
+                if pinned:
+                    candidates=pinned
+                else:
+                    candidates=[e for e in candidates if e[3] in ("coordinator","resolver") or
+                                not unresolved_for_assignment(e[1],e[2],e[4].get("source_assignment_id",e[4]["assignment_id"]))]
+                    # Prefer available recovery and then review handoffs over new work.
+                    candidates.sort(key=lambda e: {"coordinator":0,"resolver":1,"review":2,"assignment":3}[e[3]])
+            else:
+                candidates=[e for e in candidates if e[5]==phone and
+                            not seq.configured(self,project,e[0]["sprint_id"],phone)]
             if not candidates:
                 self._error("MANAGED_ASSIGNMENT_NOT_FOUND",404)
-            state,archive,domain,kind,a,owner=candidates[0]
+            entry=candidates[0]
+            state,archive,domain,kind,a,owner=entry
+            phone=owner
             aid,sprint=a["assignment_id"],state["sprint_id"]
+            previous=self._latest_delivery(c,project,sprint,aid)
+            cap=nonce=expires=None
+            if session:
+                if previous:
+                    origin=c.execute("SELECT session FROM v3_sequence_deliveries WHERE receipt_hash=?",
+                                     (previous["receipt_hash"],)).fetchone()
+                    live_delivery=previous["status"]=="acked" or (previous["status"]=="leased" and previous["expires"]>time.time())
+                    if live_delivery and (not origin or origin[0]!=session):
+                        self._error("SEQUENTIAL_DELIVERY_OWNERSHIP_CONFLICT",409)
+                cap,nonce,expires=seq.grant(self,c,session,cfg,token,entry)
             scope=self._scope_snapshot(state,domain,a,token)
             if kind=="coordinator" and active_amendment(domain.get("scope_control") or {}) is not None and scope is None:
                 self._error("V3_SCOPE_RECOVERY_REQUIRED",409)
-            if kind!="coordinator" and unresolved_for_assignment(archive,domain,a.get("source_assignment_id",aid)):
+            if kind not in ("coordinator","resolver") and unresolved_for_assignment(archive,domain,a.get("source_assignment_id",aid)):
                 self._error("V3_COORDINATOR_RECOVERY_REQUIRED",409)
             response=self._identity(state,archive,domain,kind,a,owner)
             if kind=="assignment":
@@ -270,6 +401,11 @@ class AgentProtocol:
                 graph=_graph_revision(domain,domain["assignment_meta"][source["assignment_id"]]["graph_revision"])["definition"]
                 actor=record(graph["execution"]["reviewers"],"id",a["reviewer_id"])
                 instructions=actor.get("tasks",[])
+            elif kind=="resolver":
+                actor={"id":"managed-ai-resolver","name":"AI conflict resolver","phone":phone,
+                       "profile":"Propose bounded tracked-file replacements. Do not approve, execute or publish the merge."}
+                instructions=[{"message":"Resolve the provided conflict or repair the rejected candidate. Submit only the proposal edits."}]
+                response["resolver_context"]=self._resolver_context(c,state,archive,domain,a,phone)
             else:
                 graph=_graph_revision(domain,a["graph_revision"])["definition"]
                 node=_node(domain,a["graph_revision"],graph["coordinator"]["node_id"])
@@ -296,23 +432,42 @@ class AgentProtocol:
                                          "review_endpoint":endpoint,"sprint_id":sprint}},
                 next_identity_request={"method":"POST","url":"/api/v1/agents/whoami/repository",
                                        "json":payload})
-            previous=self._latest_delivery(c,project,sprint,aid)
+            if session:
+                response["sequence"]={"session":session,"capability":cap,"expires_at":self._expires(expires),
+                                      "header":ROLE_TOKEN_HEADER,"assignment_id":aid,"phone":phone}
             if previous and previous["status"]=="acked":
                 response.update(execution_authorized=not scope or scope["acknowledged"],delivery_acknowledged=True,identity_reused=True)
                 return response
             current=time.time()
+            if session and previous and previous["status"]=="leased" and previous["expires"]>current:
+                receipt=seq.derive(token,digest([project,sprint,aid,previous["attempt"]]),"delivery",DELIVERY_PREFIX)
+                if not hmac.compare_digest(seq.fingerprint(receipt),previous["receipt_hash"]):
+                    self._error("SEQUENTIAL_DELIVERY_OWNERSHIP_CONFLICT",409)
+                response.update(execution_authorized=False,delivery_ack_required=True,identity_reused=True,
+                    delivery={"receipt":receipt,"attempt":previous["attempt"],"expires_at":self._expires(previous["expires"]),
+                              "lease_seconds":lease,"ack_endpoint":"/api/v1/queue-deliveries/ack",
+                              "nack_endpoint":"/api/v1/queue-deliveries/nack","renew_endpoint":"/api/v1/queue-deliveries/renew",
+                              "ack_strategy":"durable_identity_before_execution"})
+                return response
             if previous and ((previous["status"]=="leased" and previous["expires"]>current) or
                              previous["available_after"]>current):
                 self._error("V3_DELIVERY_ALREADY_LEASED",409)
             if previous and previous["status"]=="leased":
                 c.execute("UPDATE v3_agent_deliveries SET status='expired' WHERE receipt_hash=?",(previous["receipt_hash"],))
-            receipt=DELIVERY_PREFIX+secrets.token_urlsafe(32)
             attempt=previous["attempt"]+1 if previous else 1
+            receipt=(seq.derive(token,digest([project,sprint,aid,attempt]),"delivery",DELIVERY_PREFIX)
+                     if session else DELIVERY_PREFIX+secrets.token_urlsafe(32))
+            if session and previous:
+                # A fresh delivery attempt also invalidates the former worker grant.
+                cap,nonce,cap_expiry=seq.grant(self,c,session,cfg,token,entry,rotate=True)
+                response["sequence"].update(capability=cap,expires_at=self._expires(cap_expiry))
             expires=current+lease
             c.execute("""INSERT INTO v3_agent_deliveries
                 (receipt_hash,project,sprint,assignment,phone,attempt,status,expires)
                 VALUES(?,?,?,?,?,?,'leased',?)""",
                 (hashlib.sha256(receipt.encode()).hexdigest(),project,sprint,aid,phone,attempt,expires))
+            if session:
+                c.execute("INSERT INTO v3_sequence_deliveries VALUES(?,?)",(seq.fingerprint(receipt),session))
             response.update(execution_authorized=False,delivery_ack_required=True,identity_reused=False,
                 delivery={"receipt":receipt,"attempt":attempt,"expires_at":self._expires(expires),
                           "lease_seconds":lease,"ack_endpoint":"/api/v1/queue-deliveries/ack",
@@ -321,7 +476,7 @@ class AgentProtocol:
                           "ack_strategy":"durable_identity_before_execution"})
             return response
 
-    def settle_delivery(self,action,body):
+    def settle_delivery(self,action,body,token=""):
         payload=ManagedContinuityRuntime.parse_body(body,"v3-delivery")
         receipt=payload.get("receipt")
         if not isinstance(receipt,str) or not receipt.startswith(DELIVERY_PREFIX):
@@ -348,6 +503,14 @@ class AgentProtocol:
             row=c.execute("SELECT * FROM v3_agent_deliveries WHERE receipt_hash=?",(digest_,)).fetchone()
             if not row or (aid is not None and row["assignment"]!=aid):
                 self._error("INVALID_DELIVERY_RECEIPT",409)
+            origin=c.execute("SELECT session FROM v3_sequence_deliveries WHERE receipt_hash=?",(digest_,)).fetchone()
+            if origin:
+                grant=seq.capability(self,c,token)
+                if grant["session"]!=origin[0]:
+                    self._error("SEQUENTIAL_CAPABILITY_MISMATCH",403)
+                self.authorize(c,token,row["project"],row["sprint"],row["assignment"],row["phone"])
+            elif seq.reserved_token(token) or seq.configured(self,row["project"],row["sprint"],row["phone"]):
+                self._error("SEQUENTIAL_CAPABILITY_MISMATCH",403)
             result={"id":row["assignment"],"queue":"managed-v3","attempt":row["attempt"]}
             terminal={"ack":"acked","nack":"nacked"}.get(action)
             if terminal and row["status"]==terminal:
@@ -376,13 +539,22 @@ class AgentProtocol:
             # Unknown projects belong to the existing API; a known project
             # never falls back to old mutable legacy state.
             if not c.execute("SELECT 1 FROM sprints WHERE project=?",(project,)).fetchone():
+                if seq.reserved_token(token):
+                    self._error("SEQUENTIAL_PROJECT_MISMATCH",403)
                 return None
             phone=phone.strip()
-            expected=self.credentials.get(phone)
-            if expected is None:
-                fail("SCOPE_CONTROL_CREDENTIAL_UNAVAILABLE",503)
-            if not token or not hmac.compare_digest(expected,hashlib.sha256(token.encode()).hexdigest()):
-                fail("SCOPE_CONTROL_FORBIDDEN",403)
+            cap=seq.capability(self,c,token) if token.startswith(seq.CAP_PREFIX) else None
+            if token.startswith(seq.SESSION_PREFIX):
+                fail("SEQUENTIAL_CAPABILITY_REQUIRED",403)
+            if cap is not None:
+                if cap["project"]!=project or cap["phone"]!=phone:
+                    fail("SEQUENTIAL_CAPABILITY_MISMATCH",403)
+            else:
+                expected=self.credentials.get(phone)
+                if expected is None:
+                    fail("SCOPE_CONTROL_CREDENTIAL_UNAVAILABLE",503)
+                if not token or not hmac.compare_digest(expected,hashlib.sha256(token.encode()).hexdigest()):
+                    fail("SCOPE_CONTROL_FORBIDDEN",403)
             payload=ManagedContinuityRuntime.parse_body(body,cid,allow_empty=True)
             identity=set(payload)<= {"message"}
             requested=payload.get("assignment_id")
@@ -390,10 +562,18 @@ class AgentProtocol:
             for entry in self._bindings(c,project):
                 state,archive,domain,kind,a,owner=entry
                 live=self._live(state,kind,a)
+                if cap is not None and (state["sprint_id"],a["assignment_id"])!=(cap["sprint"],cap["assignment"]):
+                    continue
                 if (identity and live and owner==phone) or (not identity and a["assignment_id"]==requested):
                     bindings.append(entry)
             if not identity and not isinstance(requested,str):
                 fail("INVALID_MANAGED_SPRINT_REQUEST",400,field="assignment_id")
+            if not identity and cap is not None:
+                # Inspect the decoded payload too (JSON escapes must not be a
+                # way to persist the worker capability in result history).
+                serialized=json.dumps(payload,ensure_ascii=False)
+                if token in serialized or re.search(r"(?:seq|v3cap)\.[A-Za-z0-9_-]{43}",serialized):
+                    fail("INVALID_MANAGED_SPRINT_REQUEST",400)
             if not bindings:
                 fail("MANAGED_ASSIGNMENT_NOT_FOUND",404)
             if not identity and len(bindings)!=1:
@@ -401,6 +581,7 @@ class AgentProtocol:
             state,archive,domain,kind,a,owner=bindings[0]
             if owner!=phone:
                 fail("MANAGED_IDENTITY_MISMATCH",403)
+            self.authorize(c,token,project,state["sprint_id"],a["assignment_id"],phone)
             scope=self._scope_snapshot(state,domain,a,token)
             if kind=="coordinator" and active_amendment(domain.get("scope_control") or {}) is not None and scope is None:
                 fail("V3_SCOPE_RECOVERY_REQUIRED",409)
@@ -412,15 +593,21 @@ class AgentProtocol:
                 except LegacyScopeControlError as exc:
                     fail(exc.code,exc.status_code)
             if identity:
-                if kind!="coordinator" and unresolved_for_assignment(archive,domain,a.get("source_assignment_id",a["assignment_id"])):
+                if kind not in ("coordinator","resolver") and unresolved_for_assignment(archive,domain,a.get("source_assignment_id",a["assignment_id"])):
                     fail("V3_COORDINATOR_RECOVERY_REQUIRED",409)
                 response=self._identity(state,archive,domain,kind,a,owner)
+                if kind=="resolver":
+                    response["resolver_context"]=self._resolver_context(c,state,archive,domain,a,phone)
                 delivery=self._latest_delivery(c,project,sprint,a["assignment_id"])
                 response["execution_authorized"]=(delivery is None or delivery["status"]=="acked") and (not scope or scope["acknowledged"])
+                if kind=="resolver" and delivery is None:
+                    response["execution_authorized"]=False
                 if scope:
                     response["effective_scope"]=scope
                     response["instruction_precedence"]=scope["instruction_precedence"]
                 return response
+            if kind=="resolver":
+                return self._submit_resolver(project,sprint,requested,phone,payload,token)
             if kind=="coordinator":
                 # Existing frozen receipts and new supported decisions are
                 # bound to the exact Coordinator context and request fingerprint.

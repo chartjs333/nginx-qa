@@ -19,9 +19,9 @@ jobs:
           python-version: "3.12"
       - run: python -m pip install bandit pip-audit
       - name: Full static findings (report)
-        run: python -m bandit -r nginx_qa -f json -o bandit.json --exit-zero
+        run: python -m bandit -r nginx_qa tools/managed_sequence_client.py -f json -o bandit.json --exit-zero
       - name: Gate high-severity, high-confidence findings
-        run: python -m bandit -r nginx_qa -lll -iii
+        run: python -m bandit -r nginx_qa tools/managed_sequence_client.py -lll -iii
       - name: Audit resolved application dependency sets
         if: always()
         run: python -m pip_audit --strict -r requirements-dev.txt -r requirements-postgres.txt -f json -o pip-audit.json

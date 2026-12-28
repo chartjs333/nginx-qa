@@ -80,10 +80,10 @@ class NativeProtocolTests(unittest.TestCase):
             c.execute("INSERT INTO sprints VALUES(?,?,?,?,?) ON CONFLICT(project,sprint) DO UPDATE SET archive_json=excluded.archive_json",
                       (self.project,self.sprint,canonical(self.state),canonical(self.archive),"fixture"))
 
-    def client(self):
+    def client(self,*,sessions=None):
         store=RuntimeStore(self.store.root,self.store.artifacts)
         creds={p:hashlib.sha256(t.encode()).hexdigest() for p,t in self.tokens.items()}
-        return TestClient(create_app(AgentProtocol(store,creds,self.root/"results")))
+        return TestClient(create_app(AgentProtocol(store,creds,self.root/"results",sessions=sessions)))
 
     def headers(self,phone="2864"):
         return {ROLE_TOKEN_HEADER:self.tokens[phone]}
@@ -131,6 +131,190 @@ class NativeProtocolTests(unittest.TestCase):
         with self.store.connect() as c:
             rows=c.execute("SELECT receipt_hash,status FROM v3_agent_deliveries ORDER BY attempt").fetchall()
             self.assertTrue(all(len(r["receipt_hash"])==64 and r["receipt_hash"]!=receipt for r in rows))
+
+    def sequence_config(self, phones=None):
+        import secrets
+        key="seq."+secrets.token_urlsafe(32)
+        return key,{"single-worker":{"project":self.project,"sprint":self.sprint,
+            "phones":phones or list(self.tokens),"token_sha256":hashlib.sha256(key.encode()).hexdigest()}}
+
+    def test_sequential_whoami_switches_only_after_exact_result_and_review(self):
+        key,sessions=self.sequence_config()
+        launcher={ROLE_TOKEN_HEADER:key}
+        with self.client(sessions=sessions) as api:
+            self.assertEqual(api.get("/api/v1/agents/whoami",headers=launcher).json()["reply_url"],self.url)
+            self.assertEqual(api.post(self.url,json={**self.discovery,"project_id":"wrong"},headers=launcher).status_code,403)
+            self.assertEqual(api.post(self.url,json=self.discovery,headers=self.headers()).status_code,404)
+            first=api.post(self.url,json=self.discovery,headers=launcher)
+            self.assertEqual(first.status_code,200,first.text)
+            first=first.json()
+            cap=first["sequence"]["capability"]
+            worker={ROLE_TOKEN_HEADER:cap}
+            self.assertEqual(first["agent"]["phone"],"2864")
+            self.assertNotIn(key,str(first))
+            self.assertEqual(api.post(self.whoami(),json=self.result,headers=launcher).status_code,403)
+            self.assertEqual(api.post(self.whoami(),json=self.result,headers=self.headers()).status_code,403)
+            self.assertEqual(api.post(self.whoami("2891"),json=self.result,headers=worker).status_code,403)
+            self.assertEqual(api.post(self.url,json=self.discovery,headers=worker).status_code,403)
+            self.assertEqual(api.post(self.whoami(),json=self.result,headers=worker).status_code,428)
+            receipt={"id":self.aid,"receipt":first["delivery"]["receipt"]}
+            self.assertEqual(api.post("/api/v1/queue-deliveries/ack",json=receipt).status_code,403)
+            self.assertEqual(api.post("/api/v1/queue-deliveries/ack",json=receipt,headers=launcher).status_code,403)
+        # Recreate the actual sidecar and SQLite connection before ACK; same
+        # grant and receipt, no duplicate assignment consumed.
+        with self.client(sessions=sessions) as api:
+            replay=api.post(self.url,json=self.discovery,headers=launcher).json()
+            self.assertEqual(replay["sequence"]["capability"],cap)
+            self.assertEqual(replay["delivery"]["receipt"],receipt["receipt"])
+            self.assertEqual(api.post("/api/v1/queue-deliveries/ack",json=receipt,headers=worker).status_code,200)
+            self.assertTrue(api.post(self.url,json=self.discovery,headers=launcher).json()["execution_authorized"])
+            self.assertEqual(api.post(self.whoami(),json=self.result,headers=worker).status_code,200)
+            self.assertTrue(api.post(self.whoami(),json=self.result,headers=worker).json()["deduplicated"])
+            previous=worker
+            for phone in ("2891","2892"):
+                claim=api.post(self.url,json=self.discovery,headers=launcher)
+                self.assertEqual(claim.status_code,200,claim.text)
+                claim=claim.json()
+                self.assertEqual(claim["agent"]["phone"],phone)
+                worker={ROLE_TOKEN_HEADER:claim["sequence"]["capability"]}
+                aid=claim["active_task"]["id"]
+                decision={"assignment_id":aid,"status":"APPROVE"}
+                self.assertEqual(api.post(self.whoami(phone),json=decision,headers=previous).status_code,403)
+                self.assertEqual(api.post(self.whoami(phone),json=decision,headers=worker).status_code,428)
+                self.assertEqual(api.post("/api/v1/queue-deliveries/ack",json={"id":aid,"receipt":claim["delivery"]["receipt"]},headers=worker).status_code,200)
+                self.assertEqual(api.post(self.whoami(phone),json=decision,headers=worker).status_code,200)
+                previous=worker
+            self.assertEqual(api.post(self.url,json=self.discovery,headers=launcher).status_code,404)
+            self.assertEqual(api.post(self.whoami(),json=self.result,headers={ROLE_TOKEN_HEADER:cap}).status_code,403)
+        with self.store.connect() as c:
+            row=c.execute("SELECT * FROM v3_sequence_grants").fetchone()
+            self.assertEqual(row["phone"],"2892")
+            self.assertNotIn(key,str(tuple(row)))
+            self.assertNotIn(cap,str(tuple(row)))
+
+    def test_sequential_nack_expiry_rotation_and_scope_ack(self):
+        self.archive,_=apply_scope_revision(self.archive,[],assignment_id=self.aid,amendment_id="scope-sequence",
+            proposal={"instructions":"Verify extra conditions","retained_restrictions":["No deploy"],
+                      "node_ids":["build"],"reviewer_ids":["reviewer-a","reviewer-b"]},
+            source={"repository_key":self.repository,"commit":self.head,"path":"scope.json","sha256":"a"*64},
+            authorization={"actor":"operator"},expected_scope_revision=0,applied_at="2026-01-01T00:00:00Z")
+        self.persist()
+        key,sessions=self.sequence_config()
+        launcher={ROLE_TOKEN_HEADER:key}
+        with self.client(sessions=sessions) as api:
+            first=api.post(self.url,json=self.discovery,headers=launcher).json()
+            old={ROLE_TOKEN_HEADER:first["sequence"]["capability"]}
+            receipt={"id":self.aid,"receipt":first["delivery"]["receipt"]}
+            self.assertEqual(api.post("/api/v1/queue-deliveries/nack",json=receipt,headers=old).status_code,200)
+            second=api.post(self.url,json=self.discovery,headers=launcher).json()
+            worker={ROLE_TOKEN_HEADER:second["sequence"]["capability"]}
+            self.assertNotEqual(worker,old)
+            self.assertEqual(second["delivery"]["attempt"],2)
+            self.assertEqual(api.post("/api/v1/queue-deliveries/ack",json=receipt,headers=worker).status_code,409)
+            receipt["receipt"]=second["delivery"]["receipt"]
+            self.assertEqual(api.post("/api/v1/queue-deliveries/ack",json=receipt,headers=old).status_code,403)
+            self.assertEqual(api.post("/api/v1/queue-deliveries/ack",json=receipt,headers=worker).status_code,200)
+            uri=f"/api/v1/projects/{self.project}/assignments/{self.aid}/effective-scope"
+            ctx=api.get(uri,headers=worker).json()["scope_context"]
+            self.assertEqual(api.post(self.whoami(),json={**self.result,"scope_context":ctx},headers=worker).status_code,428)
+            self.assertEqual(api.post(uri+"/ack",json={"schema_version":1,"scope_context":ctx},headers=worker).status_code,200)
+            # Expire only the grant; the acknowledged assignment survives.
+            with self.store.connect() as c:
+                c.execute("UPDATE v3_sequence_grants SET expires=0")
+            self.assertEqual(api.get(uri,headers=worker).status_code,403)
+            refreshed=api.post(self.url,json=self.discovery,headers=launcher).json()
+            self.assertTrue(refreshed["execution_authorized"])
+            current={ROLE_TOKEN_HEADER:refreshed["sequence"]["capability"]}
+            self.assertNotEqual(current,worker)
+            self.assertEqual(api.post(self.whoami(),json={**self.result,"scope_context":ctx},headers=current).status_code,200)
+
+    def test_sequence_cannot_adopt_static_lease_or_cross_project(self):
+        with self.client() as api:
+            claim=api.post(self.url,json=self.discovery,headers=self.headers()).json()
+            self.assertEqual(api.post("/api/v1/queue-deliveries/ack",json={"id":self.aid,"receipt":claim["delivery"]["receipt"]}).status_code,200)
+        key,sessions=self.sequence_config()
+        with self.client(sessions=sessions) as api:
+            self.assertEqual(api.post(self.url,json=self.discovery,headers={ROLE_TOKEN_HEADER:key}).status_code,409)
+            unknown=api.post(self.url,json={"git_address":"https://example.invalid/foreign/repo.git","lease_seconds":60},
+                             headers={ROLE_TOKEN_HEADER:key})
+            self.assertIn(unknown.status_code,(403,409))
+            self.assertNotIn("x-nginx-qa-v3-unmanaged",unknown.headers)
+
+    def test_sequence_concurrent_claim_and_portable_restore(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from nginx_qa.managed_v3_backup import snapshot, restore_snapshot
+        key,sessions=self.sequence_config()
+        launcher={ROLE_TOKEN_HEADER:key}
+        def claim():
+            with self.client(sessions=sessions) as api:
+                r=api.post(self.url,json=self.discovery,headers=launcher)
+                self.assertEqual(r.status_code,200,r.text)
+                return r.json()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a,b=list(pool.map(lambda _:claim(),range(2)))
+        self.assertEqual(a["sequence"]["capability"],b["sequence"]["capability"])
+        self.assertEqual(a["delivery"]["receipt"],b["delivery"]["receipt"])
+        backup=self.root/"backup"
+        with snapshot((self.store.root,self.store.artifacts),backup):
+            pass
+        restored=(self.root/"restored",self.root/"restored-artifacts")
+        restore_snapshot(backup,restored)
+        self.store=RuntimeStore(*restored)
+        old={ROLE_TOKEN_HEADER:a["sequence"]["capability"]}
+        with self.client(sessions=sessions) as api:
+            self.assertEqual(api.post(self.whoami(),headers=old).status_code,403)
+            new=api.post(self.url,json=self.discovery,headers=launcher).json()
+            self.assertNotEqual(new["sequence"]["capability"],a["sequence"]["capability"])
+            self.assertNotEqual(new["delivery"]["receipt"],a["delivery"]["receipt"])
+            current={ROLE_TOKEN_HEADER:new["sequence"]["capability"]}
+            self.assertEqual(api.post("/api/v1/queue-deliveries/ack",
+                json={"id":self.aid,"receipt":a["delivery"]["receipt"]},headers=current).status_code,409)
+            self.assertEqual(api.post("/api/v1/queue-deliveries/ack",
+                json={"id":self.aid,"receipt":new["delivery"]["receipt"]},headers=current).status_code,200)
+
+    def test_sequence_proxy_and_trusted_client_do_not_forward_credentials(self):
+        from unittest.mock import patch
+        from fastapi import FastAPI
+        from nginx_qa.managed_v3_agent_http import AgentProxy
+        from tools.managed_sequence_client import SequentialClient,ProtocolError
+        key,sessions=self.sequence_config()
+        launcher={ROLE_TOKEN_HEADER:key}
+        fallback=FastAPI()
+        @fallback.api_route("/{path:path}",methods=["GET","POST"])
+        async def legacy(path:str):
+            return {"legacy":True}
+        with self.client(sessions=sessions) as sidecar:
+            def forward(path,method,route,body,token,*args):
+                response=sidecar.request(method,route,content=body,headers={ROLE_TOKEN_HEADER:token})
+                return response.status_code,response.content,response.headers.get("x-nginx-qa-v3-unmanaged")=="1"
+            with patch("nginx_qa.managed_v3_agent_http.proxy_request",side_effect=forward):
+                with TestClient(AgentProxy(fallback,"fixture-socket")) as api:
+                    self.assertTrue(api.get("/api/v1/agents/whoami").json()["legacy"])
+                    self.assertEqual(api.get("/api/v1/agents/whoami",headers=launcher).status_code,200)
+                    self.assertEqual(api.post("/api/v1/queue-deliveries/ack",json={"receipt":"legacy"},headers=launcher).status_code,403)
+                    client=SequentialClient("http://127.0.0.1:8025",key,self.discovery["git_address"],self.project)
+                    def request(path,credential,payload=None,*,method="POST"):
+                        response=api.request(method,path,json=payload,headers={ROLE_TOKEN_HEADER:credential})
+                        if response.status_code!=200:
+                            raise ProtocolError(response.status_code)
+                        return response.json()
+                    with patch.object(client,"_request",side_effect=request):
+                        role=client.whoami()
+                        self.assertNotIn("capability",role["sequence"])
+                        self.assertNotIn("receipt",role["delivery"])
+                        self.assertNotIn(key,str(role))
+                        with self.assertRaises(ValueError):
+                            client.submit(self.result)
+                        self.assertTrue(client.acknowledge(self.aid)["execution_authorized"])
+                        cap=client._claim["sequence"]["capability"]
+                        self.assertEqual(api.get("/legacy/other",headers={ROLE_TOKEN_HEADER:cap}).status_code,403)
+                        with self.assertRaises(ValueError):
+                            client.submit({**self.result,"assignment_id":"some-other-assignment"})
+                        self.assertEqual(client.submit(self.result)["status"],"REVIEWS_PENDING")
+                        self.assertEqual(client.whoami()["agent"]["phone"],"2891")
+            with patch("nginx_qa.managed_v3_agent_http.proxy_request",side_effect=OSError("unavailable")):
+                with TestClient(AgentProxy(fallback,"fixture-socket")) as api:
+                    self.assertEqual(api.get("/api/v1/agents/whoami",headers=launcher).status_code,503)
 
     def test_scope_get_ack_independent_for_review_and_archive_immutable(self):
         self.archive,_=apply_scope_revision(self.archive,[],assignment_id=self.aid,amendment_id="scope-1",

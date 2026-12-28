@@ -107,6 +107,12 @@ def progress_gate(store,c,state,archive,domain,policies,config):
     _require(isinstance(config,dict) and set(config)<={"resolver","verifier","ai"},"invalid integration policy")
     from . import managed_v3_ai as ai
     policy_ai=ai.policy_for(config,archive)
+    collided=False
+    if policy_ai and "phone" in policy_ai:
+        from .managed_continuity import _graph_revision
+        definition=_graph_revision(domain,domain["graph_revision"])["definition"]
+        actors=[n["agent"] for n in definition["nodes"] if "agent" in n]+definition["execution"]["reviewers"]
+        collided=policy_ai["phone"] in {str(a["phone"]) for a in actors}
     for gate in domain.get("merge_gates",[]):
         phase=gate["phase"]
         if phase in ("dispatched","blocked"):
@@ -130,13 +136,24 @@ def progress_gate(store,c,state,archive,domain,policies,config):
                     settle(c,state,domain,a,"blocked")
                     record(domain["workflow"]["occurrences"],"occurrence_id",a["occurrence_id"])["state"]="blocked"
             gate.update(phase="blocked",error="INTEGRATION_SCOPE_AUTHORIZATION_REQUIRED")
+            if gate.get("ai_request"):
+                ai.retire_phone_response(c,gate["ai_request"])
             gate.pop("ai_request",None)
             save(c,state,domain,{"kind":"MERGE_SCOPE_STALE","integration":gate["id"]})
+            return True
+        if collided and phase in ("awaiting_resolution","awaiting_verification","awaiting_ai"):
+            if gate.get("ai_request"):
+                ai.retire_phone_response(c,gate["ai_request"])
+                gate.pop("ai_request",None)
+            gate.update(phase="blocked",error="AI_RESOLVER_PHONE_COLLISION")
+            save(c,state,domain,{"kind":"MERGE_GATE_BLOCKED","integration":gate["id"]})
             return True
         # AI is opt-in per canonical repository and pinned to this gate.
         # A changed/revoked policy cannot consume an earlier model response.
         if gate.get("ai_policy") and gate["ai_policy"]!=policy_ai and phase=="awaiting_ai":
             gate.update(phase="blocked",error="AI_POLICY_CHANGED")
+            ai.retire_phone_response(c,gate["ai_request"])
+            gate.pop("ai_request",None)
             save(c,state,domain,{"kind":"MERGE_GATE_BLOCKED","integration":gate["id"]})
             return True
         if policy_ai and config.get("verifier") and phase=="awaiting_resolution":
@@ -148,7 +165,17 @@ def progress_gate(store,c,state,archive,domain,policies,config):
             try:
                 if time.time()>=req["deadline"]:
                     raise ValueError("AI_TIMEOUT")
-                response=ai.read_response(req)
+                if "phone" in req:
+                    # The configured phone agent is a local, bounded proposal
+                    # channel. Never poll or fall back to the paid API broker.
+                    if gate.get("phone_context_checked")!=req["id"]:
+                        ai.phone_context(store,gate)
+                        gate["phone_context_checked"]=req["id"]
+                        save(c,state,domain,{"kind":"MERGE_PHONE_CONTEXT_READY","integration":gate["id"]})
+                        return True
+                    response=ai.phone_response(c,state,req)
+                else:
+                    response=ai.read_response(req)
                 if response is None:
                     continue
                 if (isinstance(response,dict) and set(response)=={"request","error"}
@@ -166,6 +193,7 @@ def progress_gate(store,c,state,archive,domain,policies,config):
                 gate.update(phase="awaiting_verification",artifact=artifact,head=head,assignment=None)
                 gate.pop("ai_request",None)
                 gate.pop("error",None)
+            ai.retire_phone_response(c,req)
             save(c,state,domain,{"kind":"MERGE_AI_RESULT","integration":gate["id"],"phase":gate["phase"]})
             return True
         if phase in ("resolving","verifying"):

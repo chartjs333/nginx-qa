@@ -21,6 +21,7 @@ RULES = {
     "slack-token": rb"\bxox[baprs]-[A-Za-z0-9-]{12,}\b",
     "gitlab-token": rb"\bgl(?:pat|rt|ptt|cbt)-[A-Za-z0-9_-]{16,}\b",
     "openai-token": rb"\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{24,}\b",
+    "managed-sequence-token": rb"(?<![A-Za-z0-9_-])(?:seq|v3cap)\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])",
     "google-api-key": rb"\bAIza[0-9A-Za-z_-]{35}\b",
     "stripe-secret": rb"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b",
     "npm-token": rb"\bnpm_[A-Za-z0-9]{32,}\b",

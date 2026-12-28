@@ -39,15 +39,20 @@ def policy_for(config, archive):
     policy = (config or {}).get("ai")
     if policy is None:
         return None
-    _require(isinstance(policy,dict) and set(policy)=={"repositories","model","max_repair_cycles","timeout_seconds"},
+    common={"repositories","max_repair_cycles","timeout_seconds"}
+    _require(isinstance(policy,dict) and set(policy) in (common|{"model"},common|{"phone"}),
              "invalid AI integration policy")
+    phone=policy.get("phone")
+    if "phone" in policy:
+        _require(isinstance(phone,str) and re.fullmatch(r"[0-9]{4}",phone),"invalid AI resolver phone")
+    model=policy.get("model","phone-agent")
     repos=policy["repositories"]
     _require(isinstance(repos,list) and 0<len(repos)<=128 and all(isinstance(x,str) and 0<len(x)<=512 for x in repos)
-             and isinstance(policy["model"],str) and MODEL.fullmatch(policy["model"])
+             and isinstance(model,str) and MODEL.fullmatch(model)
              and type(policy["max_repair_cycles"]) is int and 0<=policy["max_repair_cycles"]<=5
              and type(policy["timeout_seconds"]) is int and 15<=policy["timeout_seconds"]<=900,
              "invalid AI integration policy limits")
-    return {k:v for k,v in policy.items() if k!="repositories"} if archive["repository"]["canonical_remote"] in repos else None
+    return {**{k:v for k,v in policy.items() if k!="repositories"},"model":model} if archive["repository"]["canonical_remote"] in repos else None
 
 
 def begin(gate, policy, *, reason="CONFLICT", feedback=""):
@@ -58,6 +63,8 @@ def begin(gate, policy, *, reason="CONFLICT", feedback=""):
     body={"gate":gate["id"],"round":round_,"artifact":gate["artifact"],"head":gate["head"],
           "parents":gate["parents"],"model":policy["model"],"reason":reason,"feedback":feedback,
           "conflict":gate.get("seed")==gate["head"],"deadline":int(time.time())+policy["timeout_seconds"]}
+    if "phone" in policy:
+        body["phone"]=policy["phone"]
     body["id"]=digest(body)
     gate.update(phase="awaiting_ai",ai_request=body,assignment=None)
     return body
@@ -371,7 +378,7 @@ def broker_once(db, artifacts, outbox, config, endpoint, key, *, test=False, scr
     from .git_provider import ManagedFileLock
     outbox=Path(outbox)
     with ManagedFileLock(outbox/".broker.lock",timeout=1):
-        requests=pending(db)
+        requests=[(repo,req) for repo,req in pending(db) if "phone" not in req]
         active={r["id"] for _,r in requests}
         # Only broker-owned spool. Retire results after the controller has durably
         # advanced; claims survive crash while a request is still active.
@@ -381,7 +388,7 @@ def broker_once(db, artifacts, outbox, config, endpoint, key, *, test=False, scr
         for repo,req in requests:
             checked_request(req)
             policy=policy_for(config,{"repository":{"canonical_remote":repo}})
-            if not policy or policy["model"]!=req["model"] or time.time()>=req["deadline"]:
+            if not policy or "phone" in policy or policy["model"]!=req["model"] or time.time()>=req["deadline"]:
                 continue
             result=outbox/(req["id"]+".json"); claim=outbox/(req["id"]+".claim")
             if result.exists():
@@ -410,6 +417,36 @@ def broker_once(db, artifacts, outbox, config, endpoint, key, *, test=False, scr
                     value={"request":req["id"],"error":"AI_PROPOSAL_FAILED"}
             atomic_json(result,value)
             break
+
+
+def init_phone_responses(c):
+    c.execute("""CREATE TABLE IF NOT EXISTS v3_phone_ai_responses(
+        request TEXT PRIMARY KEY, project TEXT NOT NULL, sprint TEXT NOT NULL,
+        phone TEXT NOT NULL, proposal_hash TEXT NOT NULL, body TEXT,
+        FOREIGN KEY(project,sprint) REFERENCES sprints(project,sprint))""")
+
+
+def phone_context(store, gate):
+    req=gate["ai_request"]
+    checked_request(req)
+    _require("phone" in req and req["phone"]==gate["ai_policy"]["phone"],"invalid phone resolver binding")
+    path=store.artifacts/(req["artifact"]+".bundle")
+    _require(file_digest(path)==req["artifact"] and gate["head"]==req["head"]
+             and gate["parents"]==req["parents"],"AI candidate identity changed")
+    with bundle_repo(path,head=req["head"],scratch=store.scratch) as (repo,_):
+        return context(repo,req)
+
+
+def phone_response(c, state, req):
+    row=c.execute("SELECT body FROM v3_phone_ai_responses WHERE request=? AND project=? AND sprint=? AND phone=?",
+                  (req["id"],state["project_id"],state["sprint_id"],req["phone"])).fetchone()
+    return strict_json(row[0].encode("utf-8")) if row and row[0] is not None else None
+
+
+def retire_phone_response(c, req):
+    if "phone" in req:
+        # Preserve a bounded idempotency digest, not copies of the proposal text.
+        c.execute("UPDATE v3_phone_ai_responses SET body=NULL WHERE request=?",(req["id"],))
 
 
 def read_response(req, outbox=None):

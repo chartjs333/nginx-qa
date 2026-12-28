@@ -449,6 +449,80 @@ ACK. The private proxy never routes a v3 capability to the v2 queue authority.
 These APIs are not universal replacements for every legacy raw queue,
 project/context alias or history endpoint.
 
+### P0 — one sequential executor, rotating phone identity
+
+For a trusted launcher managing a single physical executor, the old
+`GET /api/v1/agents/whoami` → Git repository reply → task → result → whoami
+conversation is available with a separate sequence credential. It cannot
+impersonate a static role. Configure one entry per exact project and sprint
+in an optional private `sessions.json` alongside `roles.json` in
+`NGINX_QA_MANAGED_AGENT_AUTH_DIR`:
+
+```json
+{
+  "worker-1": {
+    "project": "1234",
+    "sprint": "EXACT_IMPORTED_SPRINT_ID",
+    "phones": ["2864", "2865", "2891", "2892", "2990"],
+    "token_sha256": "REPLACE_WITH_SHA256_OF_LAUNCHER_CREDENTIAL"
+  }
+}
+```
+
+The launcher credential is `seq.` followed by the 43-character URL-safe
+encoding of 32 random bytes (Python `secrets.token_urlsafe(32)`). Create
+it in a private secret store/file outside Git; store **only its SHA-256**
+in sessions.json, and do not expose the launcher credential to the worker,
+its tool environment or model prompt. Restart the private API after
+reviewed configuration changes. A session exclusively reserves the listed
+phones in its one sprint; static role credentials still operate normally
+for other roles and sprints. Configure the session before claiming tasks
+via static credentials. An existing live static delivery is **not** silently
+adopted: settle it using its original authorized flow before reserving the
+role. Session credentials must be distinct from role credentials and from
+other sessions.
+
+With the launcher credential in `X-Nginx-QA-Scope-Token`, call the common
+whoami and then POST the repository reply to `/api/v1/agents/whoami/repository`
+with an explicit project and `lease_seconds`. The server selects the current
+available assignment (prefer recovery, resolver and pending reviews over
+new work). It does not accept a proposed phone or a requested role in the
+reply. Repeating whoami before settlement recovers the same role and
+unacknowledged receipt; it never consumes an additional assignment.
+The controller commits the assignment grant and receipt together. It
+returns a `sequence.capability` (a `v3cap.` credential), limited to the
+exact project/sprint/phone/assignment and valid for at most one hour, with
+the current role card. It stores only a capability digest, not the credential.
+Use that capability, **not** the sequence credential, to ACK the exact
+receipt, ACK effective scope, request scope changes or submit the result
+to the phone-specific whoami endpoint. A new assignment or delivery attempt
+revokes the former capability even when the phone is repeated. No stale
+capability can authorize the next result. Acknowledged assignments can
+recover with a refreshed capability; rotating the launcher configuration
+invalidates old grants, and a portable restore revokes all grants and
+expires previously unacknowledged sequence receipts. A legacy fallback is
+forbidden for both credential namespaces.
+
+The trusted client in `tools/managed_sequence_client.py` automates routing:
+its `whoami()` returns a detached public card without the capability or
+receipt, `acknowledge(assignment_id)` is called after durable receipt of
+the card, `acknowledge_scope(...)` requires the worker's exact scope
+confirmation, and `submit(payload)` uses the retained grant and fixed
+destination. The launcher then calls whoami again. For example, after
+2864 submits DONE, the next identity can be 2891, then 2892, then a new
+worker or 2990. The same physical AI may be reused; it never receives
+all of the role secrets or the sequence credential. The client requires
+HTTPS except for explicit loopback testing; redirects and proxy-related
+credential forwarding are disabled.
+
+Two logical reviewer identities and the independently executed native verifier
+are still mandatory. If one physical model or person plays both reviewer
+roles, this is **not** independent human/model judgment; production requiring
+independent reviewers must leave their phones outside the sequential session
+and supply separate trusted reviewers. A trusted launcher is the security
+boundary and must not offer its private credential file or arbitrary launcher
+process access as a worker tool.
+
 Previously approved Scope Control bindings are copied into the v3 workflow
 domain without changing the archived source. GET effective-scope and POST
 effective-scope/ack expose only the authored instructions and exact
@@ -854,6 +928,54 @@ delete/modify, multi-parent conflicts and over-limit context require explicit
 operator resolution. The existing legacy Scope/Coordinator release gates
 remain separate and are not closed by this feature.
 
+
+### P0 — phone-addressed external AI resolver (no provider key on the server)
+
+Instead of the API-model policy above, an operator can choose a dedicated
+four-digit resolver phone. The policies are mutually exclusive:
+
+```json
+{
+  "repositories": ["github.com/ORG/REPO"],
+  "phone": "2990",
+  "max_repair_cycles": 2,
+  "timeout_seconds": 180
+}
+```
+
+Use this object under `integration.ai`, with the same independent
+`integration.verifier` policy. The phone cannot collide with a graph actor
+or reviewer. Provision the phone with an individual role credential or
+include it in the exact sequential session. The runtime exposes the
+hash-bound repair request as its assignment (identity kind `resolver`),
+with the same bounded, scanned base/parent/candidate text and rejection
+feedback. The external worker may be a person, an AI already connected to
+another service, or a test worker; nginx-qa does not need an OpenAI key.
+The resolver must obtain and ACK the exact delivery, then submit
+`{"assignment_id": "...", "proposal": {"edits": [{"path": "...",
+"content": "..."}]}}` to its phone-specific whoami endpoint. Only the
+controller constructs the unverified Git commit; it verifies the proposal
+again, preserves ordered parents, schedules a separate native verification
+and requires two fresh review approvals. Rejected verification/review
+results create a new request and a new role grant within the same bounded
+repair budget. Duplicate proposals are idempotent, different proposals for
+the same request are rejected, stale requests and revoked scope/policy fail
+closed, and finished proposal bodies are retired from SQLite. Binary,
+structural and oversized context exclusions apply to phone requests too.
+The API broker does not claim these requests or make provider calls for them.
+
+Qualification: run `python -m unittest tests.test_managed_v3_native_protocol
+tests.test_managed_v3_ai.PhoneResolverTests` in an isolated test environment.
+The Server Edition CI also runs `python -m tools.smoke_managed_phone_sequence`
+against disposable Compose containers with NGINX, the real C++ native
+verifier and one launcher moving among worker, reviewer and resolver phones.
+The synthetic worker intentionally produces an invalid combination, a
+corrected combination rejected during review, and a final corrected
+proposal. No provider credentials are used. This qualifies the external
+agent transport and the safety/repair gate; it does not certify the semantic
+ability of every possible external model. Direct OpenAI broker qualification
+remains opt-in and requires the actual provider key if that deployment mode
+is selected.
 
 ### Deterministic AI escalation and live-model qualification
 

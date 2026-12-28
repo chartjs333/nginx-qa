@@ -28,6 +28,8 @@ class SecretPolicyTests(unittest.TestCase):
                 "glpat-" + "a" * 24,
                 entropy,
                 custom,
+                "seq." + "A" * 43,
+                "v3cap." + "B" * 43,
             ]
             path = repo / ".env"
             path.write_text("\n".join(samples), encoding="utf-8")
@@ -40,7 +42,7 @@ class SecretPolicyTests(unittest.TestCase):
             self.assertFalse(report["clean"])
             names = {x["rule"] for x in report["findings"]}
             self.assertTrue({"connection-url", "env-credential", "private-key", "gitlab-token",
-                             "high-entropy", "custom-internal"} <= names, names)
+                             "high-entropy", "custom-internal", "managed-sequence-token"} <= names, names)
             for value in samples:
                 self.assertNotIn(value, json.dumps(report))
             allow = SecretPolicy({"rules": {"custom-internal": "INTERNAL-TEST-credential-[0-9]+"},
