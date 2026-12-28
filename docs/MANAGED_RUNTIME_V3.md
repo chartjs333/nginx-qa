@@ -710,3 +710,66 @@ native jobs in Docker with a conflicting two-parent fixture, review quorum,
 archive-before-deletion and executor restart, using the actual built-in structural resolver. These are additive to the full
 Windows/Linux discovery matrix; production quota-backed volumes and real
 project-specific resolver/verifier policies must be separately qualified.
+
+### AI-assisted code resolution and bounded repair
+
+The optional `managed-v3-ai` broker is separate from the networkless
+controller and from both native executors. Enable it only for repositories
+explicitly authorized to disclose source to the model provider. Add an
+`integration.ai` policy to the operator workflow JSON, **in addition to**
+the independent, allowlisted native verifier:
+
+```json
+{
+  "repositories": ["github.com/ORG/REPO"],
+  "model": "YOUR_STRUCTURED_OUTPUT_MODEL_ID",
+  "max_repair_cycles": 2,
+  "timeout_seconds": 180
+}
+```
+
+Repository identities must match the canonical imported repository exactly;
+no wildcard or implicit opt-in. Start the broker only after mounting a
+private, readable-by-UID-10001 directory containing a file named `key` using
+`NGINX_QA_MANAGED_AI_SECRET_DIR`; use `docker compose --profile managed-ai up -d managed-v3-ai`.
+Never put credentials in the workflow JSON, repository, model input, worker
+environment or command line. The broker alone uses the HTTPS Responses API,
+with strict structured outputs and `store: false`. This is not a guarantee
+of provider-side zero data retention. The default configuration remains
+offline; no model or paid call is required for existing workflows.
+
+For a two-parent content conflict the controller records a hash-bound
+request and the broker computes the exact stage paths, common-base, parent
+versions and candidate text by opening the immutable bundle. For rejected
+candidates it selects bounded tracked text paths differing from the parents.
+The model may propose whole-file replacements, not shell commands, new or
+deleted paths, symlinks, submodules, file mode changes or arbitrary commits.
+Secret scanning, size/path validation, ancestry, immutable bundle installation
+and marker checks are enforced again by the controller. Only the controller
+creates a new **unverified** commit. A new independent native verification
+and two fresh reviews are required after *every* proposed repair, even if
+an earlier candidate received one approval.
+
+A failed verifier or rejected review causes a new durable repair request
+with the rejected candidate and redacted failure classification or validated
+review feedback. The maximum is 0–5 repair cycles; timeout, invalid output
+and interrupted provider calls exhaust the same finite budget. Operator
+stops, structural conflicts and invalid native provenance fail closed.
+No prior approval is reused. The exact parent tokens are consumed only
+after the final accepted candidate. The spool has one durable claim per
+request (no silent replay of uncertain calls) and a bounded number of
+entries; the broker reclaims obsolete files after committed gate advancement.
+Historical proposal artifacts are included in backup validation and normal
+artifact admission limits.
+
+`compose.server.ai-test.yaml` is a **CI-only** overlay: the model protocol is
+served by a deterministic, isolated HTTP fixture with no key or network
+egress. The qualification submits two incompatible Python changes, deliberately
+fails native verification, repairs, rejects a subsequent review, repairs
+again and demands two fresh approvals. Passing this test establishes
+controller/transport/recovery behavior, not semantic quality of a real LLM.
+Production requires real model evaluations, organizational permission for
+source transfer and a trusted project-specific verifier. Binary, rename,
+delete/modify, multi-parent conflicts and over-limit context require explicit
+operator resolution. The existing legacy Scope/Coordinator release gates
+remain separate and are not closed by this feature.

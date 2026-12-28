@@ -866,7 +866,7 @@ def resolve_integration(store,project,sprint,target,bundle,*,policy=None):
             _require(head!=gate.get("seed"),"unresolved seed is not a resolution")
             verify_candidate(store,gate,artifact,head)
             gate.update(phase="awaiting_verification",artifact=artifact,head=head,assignment=None)
-            for field in ("error","verification_generation","verification_result","review_ids"):
+            for field in ("error","verification_generation","verification_result","review_ids","ai_request"):
                 gate.pop(field,None)
             save(c,state,domain,{"kind":"MERGE_RESOLUTION_PROPOSED","integration":gate["id"]})
         else:

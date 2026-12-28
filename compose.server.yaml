@@ -215,12 +215,14 @@ services:
     # This controller requires no PostgreSQL/Redis credentials or network.
     environment:
       NGINX_QA_MANAGED_SECRET_POLICY: /secret-policy/policy.json
+      NGINX_QA_MANAGED_AI_OUTBOX: /ai-outbox
       NGINX_QA_MANAGED_QUOTA_STATUS: /gc-state/quota.json
       NGINX_QA_ARTIFACT_QUOTA_BYTES: "${NGINX_QA_ARTIFACT_QUOTA_BYTES:-34359738368}"
       NGINX_QA_STORAGE_RESERVE_BYTES: "${NGINX_QA_STORAGE_RESERVE_BYTES:-268435456}"
       NGINX_QA_ARTIFACT_ORPHAN_GRACE_SECONDS: "${NGINX_QA_ARTIFACT_ORPHAN_GRACE_SECONDS:-86400}"
     network_mode: none
     volumes:
+      - managed-v3-ai-outbox:/ai-outbox:ro
       - managed-v3-gc-state:/gc-state:ro
       - ${NGINX_QA_MANAGED_SECRET_POLICY_DIR:-./deploy/server/managed-secret-policy}:/secret-policy:ro
       - managed-v3-state:/managed-v3
@@ -235,6 +237,39 @@ services:
     cpus: 0.5
     mem_limit: 256m
     pids_limit: 32
+
+  managed-v3-ai:
+    profiles: [managed-ai]
+    image: nginxqa-server:local
+    user: "10001:10001"
+    init: true
+    read_only: true
+    tmpfs: ["/tmp:size=536870912,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    entrypoint: ["python", "-m", "nginx_qa.managed_v3_ai"]
+    restart: unless-stopped
+    environment:
+      NGINX_QA_MANAGED_SECRET_POLICY: /secret-policy/policy.json
+    networks: [ai-egress]
+    volumes:
+      - managed-v3-state:/managed-v3:ro
+      - managed-artifacts:/managed-artifacts:ro
+      - managed-v3-ai-outbox:/ai-outbox
+      - ${NGINX_QA_MANAGED_SECRET_POLICY_DIR:-./deploy/server/managed-secret-policy}:/secret-policy:ro
+      - ${NGINX_QA_MANAGED_WORKFLOW_DIR:-./deploy/server/managed-workflow}:/workflow:ro
+      - ${NGINX_QA_MANAGED_AI_SECRET_DIR:-./deploy/server/managed-ai-secret}:/ai-secret:ro
+    depends_on:
+      managed-v3:
+        condition: service_started
+    cpus: 0.5
+    mem_limit: 512m
+    pids_limit: 32
+    logging:
+      driver: json-file
+      options:
+        max-size: "1m"
+        max-file: "2"
 
   managed-v3-gc:
     image: nginxqa-server:local
@@ -433,6 +468,7 @@ services:
       - prometheus
 
 networks:
+  ai-egress:
   publication-egress:
   backend:
     internal: true
@@ -458,6 +494,7 @@ volumes:
   supervisor-pool-control:
   managed-v3-state:
   managed-v3-agent-control:
+  managed-v3-ai-outbox:
   managed-v3-gc-state:
   managed-artifacts:
   executor-a-results:

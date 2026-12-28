@@ -11,6 +11,9 @@ on:
       - tools/smoke_native_managed_pool.py
       - tools/smoke_managed_runtime_v3.py
       - tools/smoke_managed_merge_p0.py
+      - tools/smoke_managed_ai_merge.py
+      - tools/managed_ai_model_fixture.py
+      - compose.server.ai-test.yaml
       - tests/test_managed_runtime_v3.py
       - tests/test_managed_v3_delivery.py
       - tests/native_v3_workspace_probe.cpp
@@ -93,7 +96,8 @@ jobs:
                       "wall_time_seconds":120,"max_attempts":1,"port":port,"health_path":"/health",
                       "startup_seconds":60,"backoff_seconds":0}
           Path("deploy/server/managed-workflow/workflow.json").write_text(json.dumps({"nodes":{},"outcomes":{},"integration":{
-              "resolver":policy("pool-merge-resolver",18081),"verifier":policy("pool-merge-verifier",18082)}}))
+              "resolver":policy("pool-merge-resolver",18081),"verifier":policy("pool-merge-verifier",18082),
+              "ai":{"repositories":["example.invalid/acme/9105"],"model":"fixture-merge-model","max_repair_cycles":2,"timeout_seconds":180}}}))
           PYCI
           docker compose build bootstrap supervisor
           docker compose up -d --wait --wait-timeout 120 postgres redis
@@ -123,6 +127,13 @@ jobs:
         run: python -m tools.smoke_managed_runtime_v3
       - name: Qualify real native merge resolver, independent verifier and GC
         run: python -m tools.smoke_managed_merge_p0
+      - name: Qualify isolated AI broker, native failure and human rejection repair
+        env:
+          COMPOSE_FILE: compose.server.yaml:compose.server.ai-test.yaml
+        run: |
+          docker compose --profile managed-ai up -d --no-deps model-fixture managed-v3-ai
+          python -m tools.smoke_managed_ai_merge
+          docker compose --profile managed-ai stop managed-v3-ai model-fixture
       - name: NGINX HTTP load test (1000 POST/GET/ACK cycles)
         run: |
           set -o pipefail

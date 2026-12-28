@@ -46,7 +46,11 @@ def validate_snapshot(database, artifacts):
         if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v3_workflows'").fetchone():
             for row in c.execute("SELECT body FROM v3_workflows"):
                 domain=json.loads(row[0])
-                artifacts_needed.update(g["artifact"] for g in domain.get("merge_gates",[]) if g.get("artifact"))
+                for gate in domain.get("merge_gates",[]):
+                    if gate.get("artifact"):
+                        artifacts_needed.add(gate["artifact"])
+                    artifacts_needed.update(r["artifact"] for key in ("ai_proposals","repair_history")
+                                            for r in gate.get(key,[]) if r.get("artifact"))
                 artifacts_needed.update(i["artifact"] for i in domain.get("integrations",[]) if i.get("artifact"))
         for sha in artifacts_needed:
             if not BUNDLE.fullmatch(sha + ".bundle"):

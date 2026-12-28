@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import tempfile
+import time
 
 from .managed_git_safety import git, git_env
 from .managed_runtime_v3 import _require, digest, file_digest, TERMINAL
@@ -87,7 +88,9 @@ def progress_gate(store,c,state,archive,domain,policies,config):
     """Advance at most one durable gate step, never consume pending parents."""
     from .managed_v3_workflow import create_assignment, record, save, schedule_join, settle
     config=config or {}
-    _require(isinstance(config,dict) and set(config)<={"resolver","verifier"},"invalid integration policy")
+    _require(isinstance(config,dict) and set(config)<={"resolver","verifier","ai"},"invalid integration policy")
+    from . import managed_v3_ai as ai
+    policy_ai=ai.policy_for(config,archive)
     for gate in domain.get("merge_gates",[]):
         phase=gate["phase"]
         if phase in ("dispatched","blocked"):
@@ -95,13 +98,51 @@ def progress_gate(store,c,state,archive,domain,policies,config):
         exact_inputs(store,c,state,domain,gate)
         if active_amendment(domain.get("scope_control") or {}):
             return False
+        # AI is opt-in per canonical repository and pinned to this gate.
+        # A changed/revoked policy cannot consume an earlier model response.
+        if gate.get("ai_policy") and gate["ai_policy"]!=policy_ai and phase=="awaiting_ai":
+            gate.update(phase="blocked",error="AI_POLICY_CHANGED")
+            save(c,state,domain,{"kind":"MERGE_GATE_BLOCKED","integration":gate["id"]})
+            return True
+        if policy_ai and config.get("verifier") and phase=="awaiting_resolution":
+            ai.begin(gate,policy_ai)
+            save(c,state,domain,{"kind":"MERGE_AI_REQUESTED","integration":gate["id"],"request":gate["ai_request"]["id"]})
+            return True
+        if phase=="awaiting_ai":
+            req=gate["ai_request"]
+            try:
+                if time.time()>=req["deadline"]:
+                    raise ValueError("AI_TIMEOUT")
+                response=ai.read_response(req)
+                if response is None:
+                    continue
+                artifact,head=ai.apply(store,gate,response)
+                verify_candidate(store,gate,artifact,head)
+            except (ValueError,OSError,TypeError,KeyError,RuntimeError):
+                ai.reject(gate,"AI_PROPOSAL_FAILED")
+            else:
+                gate.setdefault("ai_proposals",[]).append({"request":req["id"],"model":req["model"],
+                    "round":req["round"],"head":head,"artifact":artifact})
+                gate.update(phase="awaiting_verification",artifact=artifact,head=head,assignment=None)
+                gate.pop("ai_request",None)
+                gate.pop("error",None)
+            save(c,state,domain,{"kind":"MERGE_AI_RESULT","integration":gate["id"],"phase":gate["phase"]})
+            return True
         if phase in ("resolving","verifying"):
-            row=c.execute("SELECT phase FROM attempts WHERE project=? AND sprint=? AND assignment=?",
+            row=c.execute("SELECT phase,generation FROM attempts WHERE project=? AND sprint=? AND assignment=?",
                           (state["project_id"],state["sprint_id"],gate["assignment"])).fetchone()
             if row and row[0] in ("failed","stopped"):
                 a=record(state["assignments"],"assignment_id",gate["assignment"])
                 settle(c,state,domain,a,"blocked")
-                gate.update(phase="blocked",error="INTEGRATION_JOB_FAILED")
+                occurrence=record(domain["workflow"]["occurrences"],"occurrence_id",a["occurrence_id"])
+                occurrence["state"]="blocked"
+                if phase=="verifying" and row[0]=="failed" and gate.get("ai_policy")==policy_ai and policy_ai:
+                    ai.reject(gate,"INTEGRATION_VERIFIER_FAILED",
+                              "Independent native verifier failed. Fix candidate without changing verifier or parent commits.")
+                    gate["repair_history"][-1]["failed_generation"]=row[1]
+                    gate["repair_history"][-1]["failed_assignment"]=a["assignment_id"]
+                else:
+                    gate.update(phase="blocked",error="INTEGRATION_JOB_FAILED")
                 save(c,state,domain,{"kind":"MERGE_GATE_BLOCKED","integration":gate["id"]})
                 return True
             continue
@@ -115,6 +156,8 @@ def progress_gate(store,c,state,archive,domain,policies,config):
         if phase not in ("awaiting_resolution","awaiting_verification"):
             raise ValueError("invalid integration gate phase")
         role="resolver" if phase=="awaiting_resolution" else "verifier"
+        if role=="verifier" and policy_ai:
+            gate.setdefault("ai_policy",policy_ai)
         policy=config.get(role)
         if not policy:
             continue  # no implicit fallback to an untrusted/default job
@@ -243,7 +286,12 @@ def internal_review(c,state,domain,a,r,peers,occurrence):
                 peer["status"]="cancelled"
         settle(c,state,domain,a,"blocked")
         occurrence["state"]="blocked"
-        gate.update(phase="blocked",error="INTEGRATION_REVIEW_REJECTED")
+        if gate.get("ai_policy"):
+            from .managed_v3_ai import reject
+            feedback=record(domain["reviews"],"assignment_id",r["assignment_id"])["feedback"]
+            reject(gate,"INTEGRATION_REVIEW_REJECTED",feedback)
+        else:
+            gate.update(phase="blocked",error="INTEGRATION_REVIEW_REJECTED")
     elif sum(p.get("decision")=="APPROVE" for p in peers)==2:
         settle(c,state,domain,a,"completed")
         occurrence["state"]="completed"

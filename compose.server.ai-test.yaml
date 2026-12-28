@@ -1,0 +1,26 @@
+# CI-only overlay: two containers, internal network, no credential mount or port.
+services:
+  managed-v3-ai:
+    networks: !override [ai-test]
+    command: ["--test-endpoint", "http://model-fixture:8080/v1/responses"]
+    depends_on:
+      model-fixture:
+        condition: service_started
+  model-fixture:
+    profiles: [managed-ai]
+    image: nginxqa-server:local
+    user: "10001:10001"
+    init: true
+    read_only: true
+    tmpfs: ["/tmp:size=16777216"]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    entrypoint: ["python", "/fixture.py"]
+    volumes:
+      - ./tools/managed_ai_model_fixture.py:/fixture.py:ro
+    networks: [ai-test]
+    mem_limit: 96m
+    pids_limit: 16
+networks:
+  ai-test:
+    internal: true

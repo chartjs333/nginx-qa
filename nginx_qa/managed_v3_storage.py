@@ -229,6 +229,53 @@ def collect_one(row, artifacts, work, results, *, delay=0):
     return True
 
 
+def collect_failed_ai(row, artifacts, work, results, *, delay=0):
+    """Reclaim only an explicitly settled failed *read-only* AI verifier.
+
+    Unlike failed authoring jobs, this verifier has no accepted result to
+    preserve. Its exact input candidate and authoritative rejection record
+    are retained. Unexpected result bytes are never discarded.
+    """
+    gen,sha=row["generation"],row["artifact"]
+    _require(GEN.fullmatch(gen) and SHA.fullmatch(sha),"invalid AI verifier GC identity")
+    snap=json.loads(row["snapshot_json"] or "{}")
+    _require(snap.get("generation")==gen and snap.get("phase")=="failed" and snap.get("slot") in SLOTS
+             and snap.get("assignment")==row["assignment"] and snap.get("project")==row["project"]
+             and snap.get("sprint")==row["sprint"] and snap.get("artifact")==sha,
+             "unverified failed AI verifier receipt")
+    state=json.loads(row["state_json"])
+    assignment=next((a for a in state["assignments"] if a["assignment_id"]==row["assignment"]),None)
+    if not assignment or assignment["status"]!="blocked" or row["assignment"] in state["active_assignment_ids"]:
+        return False
+    workspace=next((w for w in state["workspaces"] if w["workspace_id"]==assignment["workspace_id"]),None)
+    _require(workspace and workspace["artifact"]==sha and workspace["head"]==snap.get("git_head")
+             and workspace["legacy_branch"] is None and assignment["branch_lease_id"] is None,
+             "failed AI verifier was not read-only")
+    archive=artifacts/(sha+".bundle")
+    _regular(archive)
+    _require(file_digest(archive)==sha,"failed AI verifier input archive mismatch")
+    slot=snap["slot"]; directory=work[slot]/gen
+    marker=results[slot]/(gen+".collected")
+    for suffix in (".bundle",".pending"):
+        source=results[slot]/(gen+suffix)
+        _require(not source.exists() and not source.is_symlink(),"unexpected failed verifier result")
+    if not directory.exists() and not directory.is_symlink():
+        return False
+    st=directory.lstat()
+    _require(stat.S_ISDIR(st.st_mode) and st.st_uid==st.st_gid and 11000<=st.st_uid<=59999
+             and stat.S_IMODE(st.st_mode)==0o700 and shutil.rmtree.avoids_symlink_attacks,
+             "unsafe failed verifier directory")
+    if time.time()-st.st_mtime<delay:
+        return False
+    _marker(marker,{"generation":gen,"artifact":sha,"slot":slot,"kind":"failed_read_only_ai_verifier"})
+    fd=os.open(work[slot],os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:
+        shutil.rmtree(gen,dir_fd=fd);os.fsync(fd)
+    finally:
+        os.close(fd)
+    return True
+
+
 def database(root):
     return sqlite3.connect((Path(root)/DB_NAME).absolute().as_uri()+"?mode=ro",uri=True,timeout=10)
 
@@ -236,15 +283,25 @@ def database(root):
 def collect_batch(root,artifacts,work,results,cursor,*,delay=0,limit=32):
     with closing(database(root)) as c:
         c.row_factory=sqlite3.Row
-        rows=c.execute("""SELECT a.generation,a.project,a.sprint,a.assignment,a.snapshot_json,r.artifact,s.state_json
+        rows=c.execute("""SELECT * FROM (
+            SELECT a.generation,a.project,a.sprint,a.assignment,a.snapshot_json,r.artifact,s.state_json,0 failed_ai
             FROM attempts a JOIN v3_results r ON r.generation=a.generation AND r.project=a.project
               AND r.sprint=a.sprint AND r.assignment=a.assignment
-            JOIN sprints s ON s.project=a.project AND s.sprint=a.sprint
-            WHERE a.phase='completed' AND a.generation>? ORDER BY a.generation LIMIT ?""",(cursor,limit)).fetchall()
+            JOIN sprints s ON s.project=a.project AND s.sprint=a.sprint WHERE a.phase='completed'
+            UNION ALL
+            SELECT a.generation,a.project,a.sprint,a.assignment,a.snapshot_json,
+                   json_extract(h.value,'$.artifact') artifact,s.state_json,1 failed_ai
+            FROM attempts a JOIN sprints s ON s.project=a.project AND s.sprint=a.sprint
+              JOIN v3_workflows w ON w.project=a.project AND w.sprint=a.sprint,
+              json_each(w.body,'$.merge_gates') g,json_each(g.value,'$.repair_history') h
+            WHERE a.phase='failed' AND json_extract(h.value,'$.failed_generation')=a.generation
+              AND json_extract(h.value,'$.failed_assignment')=a.assignment
+              AND json_extract(h.value,'$.reason')='INTEGRATION_VERIFIER_FAILED'
+            ) WHERE generation>? ORDER BY generation LIMIT ?""",(cursor,limit)).fetchall()
     count=0
     for row in rows:
         try:
-            count+=int(collect_one(row,artifacts,work,results,delay=delay))
+            count+=int((collect_failed_ai if row["failed_ai"] else collect_one)(row,artifacts,work,results,delay=delay))
         except (OSError,ValueError,RuntimeError):
             print("GC deferred: verified retained data left intact",flush=True)
     return (rows[-1]["generation"] if len(rows)==limit else ""),count

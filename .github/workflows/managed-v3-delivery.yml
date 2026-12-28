@@ -38,7 +38,7 @@ jobs:
       - name: Install runtime test dependencies
         run: python -m pip install psutil httpx -r requirements.txt
       - name: Review, publication, backup, process and history checks
-        run: python -m unittest tests.test_managed_v3_delivery tests.test_managed_runtime_v3 tests.test_native_managed_pool tests.test_managed_v3_secret_policy tests.test_managed_v3_agent_http tests.test_managed_v3_recovery tests.test_managed_v3_publication_transport tests.test_managed_v3_native_protocol tests.test_managed_v3_frozen_merge tests.test_managed_v3_merge_gate tests.test_managed_v3_storage tests.test_managed_v3_structural_resolver -v
+        run: python -m unittest tests.test_managed_v3_delivery tests.test_managed_runtime_v3 tests.test_native_managed_pool tests.test_managed_v3_secret_policy tests.test_managed_v3_agent_http tests.test_managed_v3_recovery tests.test_managed_v3_publication_transport tests.test_managed_v3_native_protocol tests.test_managed_v3_frozen_merge tests.test_managed_v3_merge_gate tests.test_managed_v3_storage tests.test_managed_v3_structural_resolver tests.test_managed_v3_ai -v
       - name: Hard kernel disk quota on dedicated Linux filesystems
         if: runner.os == 'Linux'
         run: |
