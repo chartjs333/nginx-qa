@@ -584,8 +584,11 @@ class StagingIsolationTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "PowerShell behavior is Windows-specific")
     def test_base_interpreter_provenance_includes_version_and_hash(self) -> None:
         environment = parse_environment_example()
-        base_python = Path(environment["NGINX_QA_STAGING_BASE_PYTHON"])
+        ci_python = os.environ.get("NGINX_QA_CI_STAGING_BASE_PYTHON")
+        base_python = Path(ci_python or environment["NGINX_QA_STAGING_BASE_PYTHON"])
         if not base_python.is_file():
+            if ci_python:
+                self.fail("CI-provisioned base interpreter is unavailable")
             self.skipTest(f"configured base Python is unavailable: {base_python}")
         with tempfile.TemporaryDirectory(prefix="nginx-qa-python-proof-") as raw_temp:
             completed = run_powershell(

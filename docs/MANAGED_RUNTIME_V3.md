@@ -418,8 +418,10 @@ The private `managed-v3-agent-api` service connects to app replicas via a
 Unix socket, without egress or executor credentials. It supports the legacy
 phone-specific POST whoami request and legacy result/review JSON schemas.
 Imported v3 projects never fall through to v2 after transport failure.
-Unknown project IDs are passed to the existing HTTP handler. Known imported project scope, repair, and start-from-Git routes, and repository identity requests matching an imported repository, fail closed until those v3 contracts are implemented. This prevents accidentally mutating the retired authority. The default
-role credential configuration is empty and therefore denies v3 access.
+Unknown project IDs are passed to the existing HTTP handler. For imported
+projects, unsupported start-from-Git, new scope request/amendment management
+and graph repair routes fail closed. Role credential configuration is empty
+by default, and duplicate role credential digests are rejected.
 
 Provision fresh strong random role tokens independently of legacy PID/port
 state. Set `NGINX_QA_MANAGED_AGENT_AUTH_DIR` to a private directory outside the
@@ -429,26 +431,55 @@ hex digests of their individual tokens. Agents send the original tokens in
 updating the private file and restarting the sidecar. Native results are
 verified against the terminal slot bundle. An operator can stage an agent-only
 bundle with `managed-v3 stage-agent-result PROJECT SPRINT ASSIGNMENT --bundle /private/result.bundle`;
-the JSON request must refer to that exact commit. This port does not yet
-support arbitrary remote result discovery, result summary persistence, global
-repository discovery, managed agent queue delivery, scope amendments/ACK,
-new Coordinator submissions and Graph Repair. Exact previously approved Coordinator requests can replay a completed receipt. Governed assignments fail closed
-instead of skipping scope checks. Use the old runtime only before cutover;
-this is not full parity and is not a production cutover authorization.
+the JSON request must refer to that exact commit.
 
-The controller can retry a frozen two-parent PREPARED legacy merge with the
-original commit metadata, reserving and consuming the exact parent tokens
-in one transaction. Already persisted legacy conflict/failed integrations
-remain explicit token-bound blockers. Old host Git workspaces are never
-mutated. Unresolved Coordinator contexts are detected from the actual
-recovery ledger, not a nonexistent context status field. For already-authorized legacy pending CONTINUE_NODE, ROUTE_REWORK and
-BLOCK_EXTERNAL decisions that match the archived fingerprint and exact
-source assignment, the controller atomically resumes the v3 transition.
-Tests exercise real interrupted legacy operations and lease transfer, and
-exact replay after restart. Unsupported decision types, ambiguous history,
-missing artifact, active scope amendment, and other ineligible states stay
-blocked. Multi-parent legacy merge replay, RETRY_HANDOFF, RETRY_IMPORT and
-APPLY_REPAIR require further work.
+Repository discovery accepts POST `/api/v1/agents/whoami/repository` with
+`git_address` and integer `lease_seconds` (1–3600). It resolves the authenticated
+logical role from the configured token and uses the v3 database exclusively.
+When several imported projects share a repository, specify an exact
+`project_id`/ `project_phone` (or the stored repository context reference).
+An ambiguous or inconsistent reference is rejected rather than guessed.
+The active task includes the frozen authored tasks and result endpoint.
+Delivery receipts use the separate `v3.` namespace; only their SHA-256 hashes
+are persisted. ACK, NACK and renew use the legacy queue-deliveries endpoint
+with the exact task ID and receipt. Before ACK the claim cannot authorize
+submission; after ACK the same identity is reusable until it settles.
+When a binding is governed, execution additionally requires the exact scope
+ACK. The private proxy never routes a v3 capability to the v2 queue authority.
+These APIs are not universal replacements for every legacy raw queue,
+project/context alias or history endpoint.
+
+Previously approved Scope Control bindings are copied into the v3 workflow
+domain without changing the archived source. GET effective-scope and POST
+effective-scope/ack expose only the authored instructions and exact
+hash-bound context, not archived active-task host paths. ACKs are
+transactional and idempotent; source and reviewer ACKs remain independent.
+New workflow assignments and reviews inherit the active amendment through
+the legacy pure binding projector. Governed result/review writes require
+the acknowledged context under the same transaction; native ready/prepared
+dispatch waits for the ACK. Automated result ingestion without an explicit
+scope context remains blocked for governed work. New human scope request,
+approval/amendment management, repair, and arbitrary remote result discovery
+are not yet implemented. Do not treat effective-scope ACK support as full
+Scope Control parity.
+
+The controller can retry frozen PREPARED legacy merges with the original
+commit metadata and exact ordered multi-parent provenance, even when
+distinct results share a parent commit. The legacy porcelain merge tree is
+computed in a disposable worktree; the exact commit object is created
+without folding duplicate parents. Parent bundle hashes and HEADs are
+verified. Already persisted conflict/failed integrations remain explicit
+token-bound blockers. Old host Git workspaces are never mutated.
+Unresolved Coordinator contexts are detected from the actual recovery ledger.
+Eligible previously authorized CONTINUE_NODE, ROUTE_REWORK, BLOCK_EXTERNAL
+and result-bound RETRY_HANDOFF recoveries can resume against verified v3
+artifacts. An authenticated Coordinator can submit these supported actions
+against an existing unresolved context; the receipt and native effects
+commit atomically or the request is rejected. RETRY_HANDOFF maps exact
+legacy enqueue identities to the native discovery availability record,
+not a fabricated consumer delivery or ACK. Ambiguous, unsupported,
+terminal or scope-governed recovery cases remain fail-closed; RETRY_IMPORT,
+APPLY_REPAIR and new graph repair are still open release gates.
 
 ### Secret policy
 
@@ -480,7 +511,7 @@ workflow in the protected `managed-publication-staging` environment, using an
 explicit dedicated staging repository (do not use a production repository).
 Variables: STAGING_HTTPS_URL and STAGING_SSH_URL, pointing to the same repo.
 Secrets: STAGING_TOKEN, STAGING_SSH_KEY, STAGING_KNOWN_HOSTS,
-STAGING_DENIED_TOKEN, STAGING_DENIED_SSH_KEY. Use a write-scoped credential for
+STAGING_DENIED_TOKEN, STAGING_DENIED_SSH_KEY; optional STAGING_HTTPS_CA for a trusted private CA. Use a write-scoped credential for
 each positive case and a read-only or invalid credential for each negative
 case. Verify known_hosts independently; the smoke does not disable SSH host
 verification. The script creates a random disposable branch per transport,
@@ -501,3 +532,30 @@ The runner validates all ancestors using the production workspace guard and
 sets TEMP/TMP/TMPDIR for its child only. It never modifies the user's repository
 or patches the isolation check. For Windows use an isolated drive/directory
 outside a parent Git repository. CI retains its existing isolated temp setup.
+
+### Coverage audit and release gates
+
+The full matrix retains the frozen codec and production workspace safeguards.
+Each shard now writes machine-readable selected-test IDs and outcomes
+rather than relying on interleaved stdout. The service-coverage job runs
+the real PostgreSQL/Redis tests that skip without credentials/configuration.
+The Windows staging provenance test receives the actual private CI
+interpreter path instead of assuming `C:\Python312\python.exe` is installed.
+The final coverage-audit job rejects missing/duplicate shards, mixed commit
+reports, different OS discovery inventories, failed outcomes, or tests
+that have not passed in at least one appropriate environment. It does not
+turn a platform skip into a pass and does not bypass any guard.
+
+The audit of run 52177782927 found 171 skip instances; the intentionally
+platform-specific cases require complementary OS evidence, and 16 unique
+database cases skipped on both OS shards. Run 52213604274 verified those
+database cases with real services on the next baseline revision. One
+Windows interpreter-provenance case was skipped due to the hard-coded
+interpreter path; it is now explicitly provisioned in CI. This historical
+evidence cannot certify a new revision. Every final candidate needs the
+full new matrix and separate external staging transport qualification.
+
+Release remains blocked until the current candidate has passed the complete
+matrix, Server Edition/Docker and staging transport qualification, all
+remaining legacy import/repair operations, full protocol compatibility and
+scope governance flows. No merge into main is implied by qualification.

@@ -34,7 +34,7 @@ jobs:
       - name: Install runtime test dependencies
         run: python -m pip install psutil httpx -r requirements.txt
       - name: Review, publication, backup, process and history checks
-        run: python -m unittest tests.test_managed_v3_delivery tests.test_managed_runtime_v3 tests.test_native_managed_pool tests.test_managed_v3_secret_policy tests.test_managed_v3_agent_http tests.test_managed_v3_recovery tests.test_managed_v3_publication_transport -v
+        run: python -m unittest tests.test_managed_v3_delivery tests.test_managed_runtime_v3 tests.test_native_managed_pool tests.test_managed_v3_secret_policy tests.test_managed_v3_agent_http tests.test_managed_v3_recovery tests.test_managed_v3_publication_transport tests.test_managed_v3_native_protocol tests.test_managed_v3_frozen_merge -v
   publication-transports:
     runs-on: ubuntu-latest
     timeout-minutes: 10

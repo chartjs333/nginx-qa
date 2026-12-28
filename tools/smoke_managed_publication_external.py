@@ -63,9 +63,14 @@ def run(url, config, denied_config=None):
         def remote(*args, conf=config):
             with remote_env(repository, conf) as (address, auth):
                 return remote_git(repo, *args, "--", address, ref, env=auth).stdout.decode().strip()
+        # Do not attempt cleanup unless the initial absence of this unique
+        # branch has been established. In particular, a failed authentication
+        # or pre-existing ref must not be reinterpreted as our own creation.
+        absent=False
         try:
             if remote("ls-remote", "--heads"):
                 raise RuntimeError("generated smoke branch exists")
+            absent=True
             # An invalid/read-only credential must never succeed in publishing.
             if denied_config is not None:
                 denied = {"url":url, "allow_create":True, **denied_config}
@@ -97,7 +102,7 @@ def run(url, config, denied_config=None):
             return {"transport":url.split(":",1)[0], "push":True, "retry":True,
                     "conflict":True, "fast_forward":True, "network_failure":True,"access_denial":denied_config is not None}
         finally:
-            observed = remote("ls-remote","--heads")
+            observed = remote("ls-remote","--heads") if absent else ""
             # Never delete another writer's branch, even if our attempt failed.
             if observed:
                 current = observed.split()[0]
@@ -122,7 +127,9 @@ def main():
     parser.add_argument("--denied-token-file", required=True)
     parser.add_argument("--denied-ssh-key", required=True)
     args=parser.parse_args()
-    if canonical_remote_from_address(args.https_url) != canonical_remote_from_address(args.ssh_url):
+    if (not args.https_url.startswith("https://") or not args.ssh_url.startswith("ssh://")
+            or not canonical_remote_from_address(args.https_url)
+            or canonical_remote_from_address(args.https_url) != canonical_remote_from_address(args.ssh_url)):
         parser.error("HTTPS and SSH must target the same staging repository")
     try:
         tls = {"ca_file": args.ca_file} if args.ca_file else {}

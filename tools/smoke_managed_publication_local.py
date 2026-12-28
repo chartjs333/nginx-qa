@@ -244,7 +244,13 @@ os.execv(git, [git, service.removeprefix("git-"), path])
 def main():
     if not sys.platform.startswith("linux") or os.getuid() == 0:
         raise SystemExit("Run the loopback smoke as an unprivileged Linux user with sshd and openssl")
-    with git_tempdir(prefix="v3-publication-transports-") as root:
+    # OpenSSH StrictModes rejects authorized_keys beneath a writable /tmp
+    # ancestor. Put the disposable server fixtures under the invoking user's
+    # private home instead; retain StrictModes and real trust checks.
+    home = Path.home().resolve(strict=True)
+    if home.stat().st_uid != os.getuid() or home.stat().st_mode & 0o022:
+        raise SystemExit("Loopback SSH qualification requires a privately owned home")
+    with git_tempdir(prefix="v3-publication-transports-", scratch=home) as root:
         probe = root / "probe"
         git(root, "init", "--bare", str(probe))
         tls = root / "tls"
@@ -276,4 +282,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except GitOperationFailed as exc:
+        # Value-free diagnosis (never subprocess stderr or credentials).
+        raise SystemExit("Local publication smoke failed: "+exc.category) from None

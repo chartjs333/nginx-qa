@@ -15,12 +15,15 @@ from fastapi.responses import JSONResponse
 from .managed_continuity import ManagedContinuityError
 from .managed_runtime_v3 import RuntimeStore, read_json
 from .managed_v3_agent import AgentProtocol, ROLE_TOKEN_HEADER
+from .legacy_scope_control import LegacyScopeControlError
 
 ROUTE = "/api/v1/projects/{project}/agents/{phone}/whoami"
 MATCH = re.compile(r"/api/v1/projects/[^/]+/agents/[^/]+/whoami\Z")
-PROJECT_GUARD = re.compile(r"/api/v1/projects/([^/]+)/(?:assignments/[^/]+/effective-scope(?:/ack)?|sprints/(?:start-from-git|[^/]+/(?:scope-amendments(?:/[^/]+)?|scope-requests(?:/[^/]+)*)))\Z")
+PROJECT_GUARD = re.compile(r"/api/v1/projects/([^/]+)/(?:assignments/[^/]+/(?:effective-scope(?:/ack)?|scope-request-context)|sprints/(?:start-from-git|[^/]+/(?:scope-amendments(?:/[^/]+)?|scope-requests(?:/[^/]+)*)))\Z")
 SPRINT_GUARD = re.compile(r"/api/v1/sprints/([^/]+)/repair\Z")
 REPOSITORY_ROUTE = "/api/v1/agents/whoami/repository"
+DELIVERY_ROUTE = "/api/v1/queue-deliveries/{action}"
+DELIVERY_MATCH = re.compile(r"/api/v1/queue-deliveries/(?:ack|nack|renew)\Z")
 BODY_LIMIT = 4*1024*1024
 REPLY_LIMIT = 4*1024*1024
 NOT_MANAGED = "x-nginx-qa-v3-unmanaged"
@@ -39,11 +42,52 @@ def create_app(protocol):
             response=await asyncio.to_thread(protocol.submit,project,phone,bytes(raw),request.headers.get(ROLE_TOKEN_HEADER,""))
             if response is None:
                 return JSONResponse({},404,headers={NOT_MANAGED:"1"})
-            return JSONResponse(response)
+            return JSONResponse(response,headers={"Cache-Control":"private, no-store"})
         except ManagedContinuityError as exc:
             return JSONResponse(exc.envelope,exc.http_status)
         except Exception:
             # Avoid displaying archived host paths, secrets or SQLite errors.
+            return JSONResponse({"detail":{"error":"CONTINUITY_RUNTIME_FAILED","correlation_id":"v3-agent-runtime"}},500)
+    @app.post(REPOSITORY_ROUTE)
+    @app.post(DELIVERY_ROUTE)
+    async def discovery_or_delivery(request: Request,action: str | None=None):
+        raw=bytearray()
+        limit=4096 if action is not None else BODY_LIMIT
+        async for chunk in request.stream():
+            if len(raw)+len(chunk)>limit:
+                return JSONResponse({"error":"MANAGED_FORWARD_BODY_TOO_LARGE"},413)
+            raw.extend(chunk)
+        try:
+            if action is None:
+                result=await asyncio.to_thread(protocol.discover,bytes(raw),request.headers.get(ROLE_TOKEN_HEADER,""))
+            else:
+                result=await asyncio.to_thread(protocol.settle_delivery,action,bytes(raw))
+            if result is None:
+                return JSONResponse({},404,headers={NOT_MANAGED:"1"})
+            return JSONResponse(result,headers={"Cache-Control":"private, no-store"})
+        except ManagedContinuityError as exc:
+            return JSONResponse(exc.envelope,exc.http_status,headers={"Cache-Control":"private, no-store"})
+        except Exception:
+            return JSONResponse({"detail":{"error":"CONTINUITY_RUNTIME_FAILED","correlation_id":"v3-agent-runtime"}},500)
+    @app.get("/api/v1/projects/{project}/assignments/{assignment}/effective-scope")
+    @app.post("/api/v1/projects/{project}/assignments/{assignment}/effective-scope/ack")
+    async def effective_scope(project: str,assignment: str,request: Request):
+        raw=bytearray()
+        async for chunk in request.stream():
+            if len(raw)+len(chunk)>256*1024:
+                return JSONResponse({"error":"SCOPE_ACK_TOO_LARGE"},413)
+            raw.extend(chunk)
+        try:
+            result=await asyncio.to_thread(protocol.scope,project,assignment,bytes(raw),
+                request.headers.get(ROLE_TOKEN_HEADER,""),acknowledge=request.method=="POST")
+            if result is None:
+                return JSONResponse({},404,headers={NOT_MANAGED:"1"})
+            return JSONResponse(result,headers={"Cache-Control":"private, no-store"})
+        except LegacyScopeControlError as exc:
+            return JSONResponse({"detail":{"error":exc.code}},exc.status_code)
+        except ManagedContinuityError as exc:
+            return JSONResponse(exc.envelope,exc.http_status)
+        except Exception:
             return JSONResponse({"detail":{"error":"CONTINUITY_RUNTIME_FAILED","correlation_id":"v3-agent-runtime"}},500)
     # Guard the remaining incompatible routes for already imported projects.
     # An unsupported operation is never permitted to mutate a different
@@ -59,21 +103,6 @@ def create_app(protocol):
                 known=bool(c.execute("SELECT 1 FROM sprints WHERE project=? LIMIT 1",(project[1],)).fetchone())
             elif sprint:
                 known=bool(c.execute("SELECT 1 FROM sprints WHERE sprint=? LIMIT 1",(sprint[1],)).fetchone())
-            elif path==REPOSITORY_ROUTE:
-                from .git_provider import canonical_remote_from_address
-                try:
-                    raw=bytearray()
-                    async for chunk in request.stream():
-                        raw.extend(chunk)
-                        if len(raw)>BODY_LIMIT:
-                            return JSONResponse({"error":"MANAGED_FORWARD_BODY_TOO_LARGE"},413)
-                    body=json.loads(raw)
-                    repository=canonical_remote_from_address(body.get("git_address")) if isinstance(body,dict) else None
-                except (ValueError,TypeError):
-                    repository=None
-                if repository:
-                    known=bool(c.execute("SELECT 1 FROM sprints WHERE json_extract(archive_json,'$.repository.canonical_remote')=? LIMIT 1",
-                                         (repository,)).fetchone())
         if known:
             return JSONResponse({"detail":{"error":"V3_PROTOCOL_OPERATION_NOT_AVAILABLE","correlation_id":"v3-compatibility-guard"}},409)
         return JSONResponse({},404,headers={NOT_MANAGED:"1"})
@@ -114,20 +143,41 @@ class AgentProxy:
         if scope["type"]!="http":
             return await self.app(scope,receive,send)
         path,method=scope["path"],scope["method"]
-        routed=(method=="POST" and (MATCH.fullmatch(path) or path==REPOSITORY_ROUTE)) or (
+        routed=(method=="POST" and (MATCH.fullmatch(path) or path==REPOSITORY_ROUTE or DELIVERY_MATCH.fullmatch(path))) or (
             method in ("GET","POST","PUT","PATCH","DELETE") and (PROJECT_GUARD.fullmatch(path) or SPRINT_GUARD.fullmatch(path)))
         if not routed:
             return await self.app(scope,receive,send)
         raw=bytearray()
+        limit=4096 if DELIVERY_MATCH.fullmatch(path) else BODY_LIMIT
         while True:
             message=await receive()
             if message["type"]=="http.disconnect":
                 return
             raw.extend(message.get("body",b""))
-            if len(raw)>BODY_LIMIT:
+            if len(raw)>limit:
                 return await JSONResponse({"error":"MANAGED_FORWARD_BODY_TOO_LARGE"},413)(scope,receive,send)
             if not message.get("more_body"):
                 break
+        # Legacy receipts remain the responsibility of the existing queue
+        # authority. Never forward a v3 capability to it, including after
+        # restart, expiry or an unavailable private service.
+        if DELIVERY_MATCH.fullmatch(path):
+            from .managed_v3_agent import DELIVERY_PREFIX
+            try:
+                from .managed_continuity import ManagedContinuityRuntime
+                payload=ManagedContinuityRuntime.parse_body(bytes(raw),"v3-delivery")
+                receipt=payload.get("receipt") if isinstance(payload,dict) else None
+            except ManagedContinuityError as exc:
+                return await JSONResponse(exc.envelope,exc.http_status)(scope,receive,send)
+            if not isinstance(receipt,str) or not receipt.startswith(DELIVERY_PREFIX):
+                delivered=False
+                async def legacy_receive():
+                    nonlocal delivered
+                    if delivered:
+                        return await receive()
+                    delivered=True
+                    return {"type":"http.request","body":bytes(raw),"more_body":False}
+                return await self.app(scope,legacy_receive,send)
         tokens=[v for k,v in scope["headers"] if k.lower()==ROLE_TOKEN_HEADER.lower().encode()]
         if len(tokens)>1:
             return await JSONResponse({"detail":{"error":"INVALID_MANAGED_SPRINT_REQUEST"}},400)(scope,receive,send)
@@ -138,7 +188,7 @@ class AgentProxy:
         except (OSError,ValueError,http.client.HTTPException,AttributeError):
             return await JSONResponse({"detail":{"error":"MANAGED_RUNTIME_UNAVAILABLE","correlation_id":"v3-agent-proxy"}},
                                       503)(scope,receive,send)
-        if unmanaged and status==404:
+        if unmanaged and status==404 and not DELIVERY_MATCH.fullmatch(path):
             delivered=False
             async def replay():
                 nonlocal delivered
@@ -148,7 +198,7 @@ class AgentProxy:
                 return {"type":"http.request","body":bytes(raw),"more_body":False}
             return await self.app(scope,replay,send)
         from starlette.responses import Response
-        return await Response(body,status,media_type="application/json")(scope,receive,send)
+        return await Response(body,status,media_type="application/json",headers={"Cache-Control":"private, no-store"})(scope,receive,send)
 
 
 def main():

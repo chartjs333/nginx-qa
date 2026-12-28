@@ -6,6 +6,7 @@ continuity. All new durable effects share the v3 SQLite write transaction.
 from __future__ import annotations
 
 from dataclasses import asdict
+from copy import deepcopy
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -16,11 +17,14 @@ from .managed_continuity import (
     ManagedContinuityRuntime, _allowed_outcomes, _graph_revision, _node,
     _outcome_target, _stable_id, _recovery_settles_context, _is_rework_limit_context,
 )
-from .managed_git_safety import git, git_env, PATTERNS
+from .managed_git_safety import git, git_env, SecretPolicy, detect
 from .managed_runtime_v3 import _require, canonical, digest, validate_state, TERMINAL
 from .branch_leases import deterministic_branch_lease_id
 from .managed_v3_publication import capture_result, bundle_repo, install_bundle
 from .native_managed_pool import ManagedAttempt
+from .legacy_scope_control import (assignment_binding, acknowledgement_for_binding,
+    acknowledgement_id, require_exact_scope_context, LegacyScopeControlError)
+from .scope_runtime_adapters import bind_new_assignments
 from .sprint_types import managed_occurrence_id, managed_result_key, managed_transition_token_id, managed_integration_id, managed_integration_workspace_id, review_request_fingerprint, recovery_request_fingerprint
 
 
@@ -111,11 +115,57 @@ def load(c, project, sprint):
     old = c.execute("SELECT body FROM v3_workflows WHERE project=? AND sprint=?",(project,sprint)).fetchone()
     domain = json.loads(old[0]) if old else initial_domain(archive)
     prepare_legacy_recovery(domain, archive)
+    if "scope_control" not in domain and isinstance(archive.get("scope_control"),dict):
+        domain["scope_control"]=deepcopy(archive["scope_control"])
+        domain["scope_execution_revision"]=int(archive.get("execution_revision") or 0)
+    bind_scope(state,domain)
     return state,archive,domain
+
+
+def bind_scope(state,domain):
+    """Reuse pure legacy scope binding rules on v3 logical identities only."""
+    if not isinstance(domain.get("scope_control"),dict):
+        return
+    assignments=[]
+    for a in state["assignments"]:
+        meta=domain["assignment_meta"][a["assignment_id"]]
+        actor=_node(domain,meta["graph_revision"],a["node_id"])["agent"]
+        assignments.append({**a,"graph_revision":meta["graph_revision"],
+                            "rework_cycle":meta["rework_cycle"],"agent_id":actor["id"],"agent_phone":actor["phone"]})
+    projection={"sprint_type":"managed_workspace_v1","status":state["legacy_status"],
+                "graph_revision":domain["graph_revision"],"graph_revisions":domain["graph_revisions"],
+                "workflow":domain["workflow"],"assignments":assignments,
+                "review_assignments":domain["review_assignments"],"scope_control":domain["scope_control"]}
+    bind_new_assignments(projection)
+
+
+def scope_binding(domain,assignment):
+    return assignment_binding({"scope_control":domain.get("scope_control")},assignment)
+
+
+def require_scope(domain,assignment,context):
+    binding=scope_binding(domain,assignment)
+    if binding is None:
+        if context is not None:
+            raise LegacyScopeControlError("SCOPE_CONTEXT_MISMATCH","Assignment has no scope binding")
+        return {}
+    require_exact_scope_context(context,binding)
+    if acknowledgement_for_binding(domain["scope_control"],binding) is None:
+        raise LegacyScopeControlError("SCOPE_ACK_REQUIRED","ACK current effective scope before execution",status_code=428)
+    return {"scope_context":deepcopy(binding["scope_context"]),"scope_ack_id":acknowledgement_id(binding)}
+
+
+def require_delivery(c,project,sprint,assignment):
+    """Close the discovery/submit race inside the writer transaction."""
+    row=c.execute("""SELECT status FROM v3_agent_deliveries WHERE project=? AND sprint=? AND assignment=?
+        ORDER BY attempt DESC LIMIT 1""",(project,sprint,assignment)).fetchone()
+    if row is not None and row[0]!="acked":
+        raise LegacyScopeControlError("DELIVERY_ACK_REQUIRED","ACK the claimed task before submission",status_code=428)
 
 
 def save(c,state,domain,event=None):
     validate_state(state)
+    bind_scope(state,domain)
     project,sprint=state["project_id"],state["sprint_id"]
     c.execute("UPDATE sprints SET state_json=? WHERE project=? AND sprint=?",(canonical(state),project,sprint))
     c.execute("""INSERT INTO v3_workflows VALUES(?,?,?) ON CONFLICT(project,sprint)
@@ -156,11 +206,13 @@ def settle(c,state,domain,assignment,status):
         c.execute("UPDATE branch_leases SET status='released' WHERE lease_id=?",(l["lease_id"],))
 
 
-def submit_result(store, project, sprint, assignment, outcome, *, bundle=None, result_root=None, expected_head=None, request_fingerprint=None):
+def submit_result(store, project, sprint, assignment, outcome, *, bundle=None, result_root=None, expected_head=None, request_fingerprint=None, scope_context=None):
     with store.connect() as c:
         c.execute("BEGIN IMMEDIATE")
         state,archive,domain=load(c,project,sprint)
         a=record(state["assignments"],"assignment_id",assignment)
+        require_delivery(c,project,sprint,assignment)
+        scope_provenance=require_scope(domain,assignment,scope_context)
         previous=[x for x in domain["result_receipts"] if x["assignment_id"]==assignment]
         if previous:
             _require(len(previous)==1 and previous[0]["outcome"]==outcome,"result conflict")
@@ -183,7 +235,7 @@ def submit_result(store, project, sprint, assignment, outcome, *, bundle=None, r
         _require(expected_head is None or expected_head==head,"result HEAD mismatch")
         key=managed_result_key(assignment,outcome,head)
         domain["result_receipts"].append({"result_key":key,"assignment_id":assignment,"outcome":outcome,
-            "result_commit":head,"from_commit":a["initial_head_commit"],"artifact":artifact,"accepted_at":now(),
+            "result_commit":head,"from_commit":a["initial_head_commit"],"artifact":artifact,"accepted_at":now(),**scope_provenance,
             **({"request_fingerprint":request_fingerprint} if request_fingerprint is not None else {})})
         reviewers=graph["execution"]["reviewers"]
         _require(len(reviewers)==2,"review quorum must be two")
@@ -262,17 +314,69 @@ def create_assignment(store,c,state,archive,domain,*,node_id,occurrence,revision
     return aid
 
 
-def merge_inputs(store, inputs, *, frozen=None):
-    """Deterministic ordered, no-fast-forward merge using only isolated objects.
-    No checkout, external merge drivers, remote credentials or Git hooks.
+def _merge_frozen_inputs(store, inputs, frozen):
+    """Reproduce the legacy porcelain tree and exact ordered parent object.
+
+    A frozen integration is not a sequence of unrelated two-parent commits.
+    Git's commit-tree folds duplicate parents, so use the same canonical raw
+    commit encoding as the legacy controller. All checkout/merge effects live
+    in a disposable repository with no source configuration or hooks.
     """
+    parents = [head for _, head in inputs]
+    _require(len(parents) >= 2 and len(set(parents)) > 1 and
+             frozen.get("strategy") == "merge_no_ff", "invalid legacy integration parents")
+    _require(parents == [p["commit"] for p in frozen["parents"]], "legacy integration parents changed")
+    from .managed_runtime_v3 import file_digest
+    for artifact, _ in inputs:
+        _require(file_digest(store.artifacts/(artifact+".bundle")) == artifact, "integration artifact digest mismatch")
+    first, head = inputs[0]
+    with bundle_repo(store.artifacts/(first+".bundle"), head=head, scratch=store.scratch) as (repo, _):
+        for index, (artifact, expected) in enumerate(inputs[1:], 1):
+            ref = "refs/heads/input"+str(index)
+            git(repo, "fetch", "--no-tags", str((store.artifacts/(artifact+".bundle")).absolute()), "HEAD:"+ref)
+            _require(git(repo, "rev-parse", ref).stdout.decode("ascii").strip() == expected,
+                     "integration artifact HEAD mismatch")
+        env = git_env()
+        env.update(GIT_AUTHOR_NAME=frozen["author_name"], GIT_AUTHOR_EMAIL=frozen["author_email"],
+                   GIT_AUTHOR_DATE=frozen["author_timestamp"], GIT_COMMITTER_NAME=frozen["committer_name"],
+                   GIT_COMMITTER_EMAIL=frozen["committer_email"], GIT_COMMITTER_DATE=frozen["committer_timestamp"],
+                   LC_ALL="C", LANG="C")
+        with tempfile.TemporaryDirectory(prefix="v3-frozen-merge-", dir=store.scratch) as name:
+            work = Path(name)/"work"
+            git(repo, "worktree", "add", "--detach", str(work), head)
+            merge = git(work, "-c", "commit.gpgsign=false", "merge", "--no-ff", "--no-commit",
+                        "--no-edit", *parents[1:], env=env, allowed=(0,1))
+            if merge.returncode:
+                raise ValueError("INTEGRATION_CONFLICT")
+            tree = git(work, "write-tree").stdout.decode("ascii").strip()
+            author = git(work, "var", "GIT_AUTHOR_IDENT", env=env).stdout.decode("utf-8").rstrip("\r\n")
+            committer = git(work, "var", "GIT_COMMITTER_IDENT", env=env).stdout.decode("utf-8").rstrip("\r\n")
+            _require(all(value and not any(ch in value for ch in "\r\n\0")
+                         for value in (author, committer)), "legacy integration identity changed")
+            content = "\n".join(["tree "+tree, *("parent "+parent for parent in parents),
+                                  "author "+author, "committer "+committer, "", frozen["commit_message"]])+"\n"
+            raw = Path(name)/"commit"
+            raw.write_bytes(content.encode("utf-8"))
+            current = git(repo, "hash-object", "-t", "commit", "-w", str(raw)).stdout.decode("ascii").strip()
+            if frozen.get("integration_commit"):
+                _require(frozen["integration_commit"]==current,"legacy integration commit changed")
+            git(repo, "update-ref", "refs/heads/result", current)
+            git(repo, "symbolic-ref", "HEAD", "refs/heads/result")
+            bundle = Path(name)/"result.bundle"
+            git(repo, "bundle", "create", str(bundle), "HEAD")
+            return install_bundle(store, bundle, source_commit=head)
+
+
+def merge_inputs(store, inputs, *, frozen=None):
+    """Deterministic ordered merge using only isolated, verified objects."""
     if len({head for _,head in inputs})==1:
         _require(not frozen,"legacy merge parents unexpectedly identical")
         return inputs[0]
     if frozen:
-        _require(len(inputs)==2 and len({head for _,head in inputs})==2 and frozen.get("strategy")=="merge_no_ff",
-                 "LEGACY_MULTI_PARENT_REQUIRES_REVIEW")
-        _require([head for _,head in inputs]==[p["commit"] for p in frozen["parents"]],"legacy integration parents changed")
+        return _merge_frozen_inputs(store, inputs, frozen)
+    from .managed_runtime_v3 import file_digest
+    for artifact, _ in inputs:
+        _require(file_digest(store.artifacts/(artifact+".bundle")) == artifact, "integration artifact digest mismatch")
     first, head=inputs[0]
     with bundle_repo(store.artifacts/(first+".bundle"),head=head,scratch=store.scratch) as (repo,current):
         env=git_env()
@@ -284,21 +388,14 @@ def merge_inputs(store, inputs, *, frozen=None):
                 continue
             ref="refs/heads/input"+str(index)
             git(repo,"fetch","--no-tags",str((store.artifacts/(artifact+".bundle")).absolute()),"HEAD:"+ref)
+            _require(git(repo,"rev-parse",ref).stdout.decode("ascii").strip()==other,"integration artifact HEAD mismatch")
             merge=git(repo,"merge-tree","--write-tree",current,other,allowed=(0,1))
             if merge.returncode:
                 raise ValueError("INTEGRATION_CONFLICT")
             tree=merge.stdout.decode("ascii").splitlines()[0]
             date="@"+str(max(int(git(repo,"show","-s","--format=%ct",commit).stdout) for commit in (current,other)))+" +0000"
             env.update(GIT_AUTHOR_DATE=date,GIT_COMMITTER_DATE=date)
-            message="Managed integration"
-            if frozen:
-                env.update(GIT_AUTHOR_NAME=frozen["author_name"],GIT_AUTHOR_EMAIL=frozen["author_email"],
-                           GIT_AUTHOR_DATE=frozen["author_timestamp"],GIT_COMMITTER_NAME=frozen["committer_name"],
-                           GIT_COMMITTER_EMAIL=frozen["committer_email"],GIT_COMMITTER_DATE=frozen["committer_timestamp"])
-                message=frozen["commit_message"]
-            current=git(repo,"commit-tree",tree,"-p",current,"-p",other,"-m",message,env=env).stdout.decode("ascii").strip()
-            if frozen and frozen.get("integration_commit"):
-                _require(frozen["integration_commit"]==current,"legacy integration commit changed")
+            current=git(repo,"commit-tree",tree,"-p",current,"-p",other,"-m","Managed integration",env=env).stdout.decode("ascii").strip()
         git(repo,"update-ref","refs/heads/result",current)
         git(repo,"symbolic-ref","HEAD","refs/heads/result")
         with tempfile.TemporaryDirectory(prefix="v3-merge-",dir=store.scratch) as name:
@@ -307,15 +404,17 @@ def merge_inputs(store, inputs, *, frozen=None):
             return install_bundle(store,bundle,source_commit=head)
 
 
-def review(store,project,sprint,review_id,reviewer,decision,feedback="",*,policies=None):
+def review(store,project,sprint,review_id,reviewer,decision,feedback="",*,policies=None,scope_context=None):
     _require(decision in ("APPROVE","REJECT") and (decision!="REJECT" or bool(feedback.strip())),"invalid review decision")
-    _require(len(feedback)<=16384 and not any(p.search(feedback.encode()) for p in PATTERNS.values()),
+    _require(len(feedback)<=16384 and not list(detect(feedback.encode(),"blob",SecretPolicy.configured())),
              "review feedback contains a possible credential or is too long")
     policies=policies or {}
     with store.connect() as c:
         c.execute("BEGIN IMMEDIATE")
         state,archive,domain=load(c,project,sprint)
         r=record(domain["review_assignments"],"assignment_id",review_id)
+        require_delivery(c,project,sprint,review_id)
+        scope_provenance=require_scope(domain,review_id,scope_context)
         _require(r["reviewer_id"]==reviewer,"reviewer identity mismatch")
         fingerprint=review_request_fingerprint(review_id,decision,feedback.strip())
         if r["status"]=="decided":
@@ -328,7 +427,7 @@ def review(store,project,sprint,review_id,reviewer,decision,feedback="",*,polici
         receipt=record(domain["result_receipts"],"result_key",r["result_key"])
         r.update(status="decided",decision=decision,v3_fingerprint=fingerprint,decided_at=now())
         domain["reviews"].append({"assignment_id":review_id,"result_key":r["result_key"],"decision":decision,
-                                  "feedback":feedback.strip(),"decided_at":now()})
+                                  "feedback":feedback.strip(),"decided_at":now(),**scope_provenance})
         peers=[x for x in domain["review_assignments"] if x["result_key"]==r["result_key"]]
         meta=domain["assignment_meta"][a["assignment_id"]]
         revision=meta["graph_revision"]
@@ -417,7 +516,54 @@ def _bundle_at_commit(store, artifact, commit):
             return install_bundle(store,path)
 
 
-def resume_legacy_coordinator(store,c,state,archive,domain,policies):
+def _recover_handoff(store,c,state,archive,domain,context,legacy):
+    """Translate an already committed result-bound queue intent to native
+    discovery. Only exact verified review/assignment bindings are eligible.
+    A recovery receipt proves native availability, not consumer delivery/ACK.
+    """
+    if context.get("reason_code")!="HANDOFF_DELIVERY_FAILED" or context.get("failure_scope")!="recovery":
+        return None
+    key=legacy["parameters"].get("result_key")
+    receipt=next((r for r in domain["result_receipts"] if r["result_key"]==key),None)
+    if not receipt or receipt["assignment_id"]!=context.get("failed_assignment_id"):
+        return None
+    artifact,head=input_bundle(store,c,state,domain,key)
+    from .managed_runtime_v3 import file_digest
+    _require(file_digest(store.artifacts/(artifact+".bundle"))==artifact and head==receipt["result_commit"],
+             "handoff result artifact unavailable")
+    journal=next((j for j in archive.get("transition_journal",[]) if j.get("result_key")==key),{})
+    relevant=[event for event in archive.get("outbox",[]) if event.get("payload",{}).get("result_key")==key
+              or event["event_id"] in journal.get("outbox_event_ids",[])]
+    if not relevant:
+        return None
+    mapped=[]
+    for event in relevant:
+        payload=event["payload"]
+        if event["event_type"]=="REVIEW_ENQUEUE":
+            target=next((r for r in domain["review_assignments"] if r["assignment_id"]==payload.get("review_assignment_id")),None)
+            if not target or target["source_assignment_id"]!=receipt["assignment_id"] or target["result_key"]!=key or str(target["reviewer_phone"])!=str(payload.get("reviewer_phone")):
+                return None
+        elif event["event_type"]=="ASSIGNMENT_ENQUEUE":
+            target=next((r for r in state["assignments"] if r["assignment_id"]==payload.get("assignment_id")),None)
+            old_target=next((r for r in archive["assignments"] if r["assignment_id"]==payload.get("assignment_id")),None)
+            if not target or not old_target or key not in old_target.get("source_result_keys",[]) or target["node_id"]!=payload.get("node_id"):
+                return None
+            actor=_node(domain,domain["assignment_meta"][target["assignment_id"]]["graph_revision"],target["node_id"])["agent"]
+            if str(actor["phone"])!=str(payload.get("agent_phone")):
+                return None
+            workspace=record(state["workspaces"],"workspace_id",target["workspace_id"])
+            if target["status"] in ("active","prepared") and (not workspace["artifact"] or
+                    file_digest(store.artifacts/(workspace["artifact"]+".bundle"))!=workspace["artifact"]):
+                return None
+        else:
+            return None
+        mapped.append({"event_id":event["event_id"],"assignment_id":target["assignment_id"],
+                       "status":"available" if target["status"] in ("active","prepared") else "settled"})
+    domain.setdefault("native_handoffs",[]).extend(mapped)
+    return [key,*(entry["event_id"] for entry in mapped)]
+
+
+def resume_legacy_coordinator(store,c,state,archive,domain,policies,*,only_context=None):
     """Resume only already-authorized terminal/continue/rework decisions.
 
     All new state, branch lease transfer, receipt and due work commit in the
@@ -428,17 +574,29 @@ def resume_legacy_coordinator(store,c,state,archive,domain,policies):
     if active_amendment(archive.get("scope_control") or {}):
         return False
     for intent in domain.get("legacy_recoveries",[]):
-        if intent["status"]!="pending" or len(intent["pending"])!=1:
+        if (only_context is not None and intent["context"]!=only_context) or intent["status"]!="pending" or len(intent["pending"])!=1:
             continue
-        legacy=record(archive["recovery_records"],"recovery_id",intent["pending"][0])
+        legacy=record(archive.get("recovery_records",[])+domain.get("v3_recovery_requests",[]),"recovery_id",intent["pending"][0])
         action=legacy["action"]
-        if action not in ("CONTINUE_NODE","ROUTE_REWORK","BLOCK_EXTERNAL"):
+        if action not in ("CONTINUE_NODE","ROUTE_REWORK","BLOCK_EXTERNAL","RETRY_HANDOFF"):
             continue
         context=record(archive["coordinator_contexts"],"context_id",intent["context"])
         aid=context.get("failed_assignment_id")
         if (not aid or context.get("join_target") is not None or context.get("import_attempt_id") is not None
                 or legacy.get("assignment_id")!=aid or legacy["graph_revision"]!=domain["graph_revision"]):
             continue
+        if action=="RETRY_HANDOFF":
+            fingerprint=recovery_request_fingerprint(context["context_id"],legacy["graph_revision"],action,
+                            legacy.get("import_attempt_id"),aid,legacy["parameters"],legacy.get("join_target"))
+            _require(fingerprint==legacy["request_fingerprint"],"legacy recovery fingerprint mismatch")
+            produced=_recover_handoff(store,c,state,archive,domain,context,legacy)
+            if produced is None:
+                continue
+            intent.update(status="completed",recovery_id=legacy["recovery_id"],action=action,
+                          produced_record_ids=produced,completed_at=now())
+            domain["blockers"]=[b for b in domain["blockers"] if b.get("context")!=context["context_id"]]
+            save(c,state,domain,{"kind":"LEGACY_RECOVERY_COMPLETED","recovery":legacy["recovery_id"],"action":action})
+            return True
         source=record(state["assignments"],"assignment_id",aid)
         old=record(archive["assignments"],"assignment_id",aid)
         if source["status"] not in ("active","reviews_pending") or aid not in state["active_assignment_ids"]:
@@ -526,6 +684,57 @@ def resume_legacy_coordinator(store,c,state,archive,domain,policies):
         save(c,state,domain,{"kind":"LEGACY_RECOVERY_COMPLETED","recovery":legacy["recovery_id"],"action":action})
         return True
     return False
+
+
+def submit_coordinator(store,project,sprint,context_id,coordinator,payload,policies):
+    """Commit a new supported recovery against an existing frozen context.
+
+    All effects and the idempotency receipt commit together. Unsupported
+    imports/repairs or invalid context parameters never leave a pending
+    placeholder or mutate the read-only legacy archive.
+    """
+    action=payload["action"]
+    key=payload["idempotency_key"]
+    params=payload["parameters"]
+    fields={"CONTINUE_NODE":{"node_id","source_commit"},
+            "ROUTE_REWORK":{"rejected_result_key","feedback"},
+            "BLOCK_EXTERNAL":{"reason_code","operator_action"},
+            "RETRY_HANDOFF":{"result_key"}}
+    _require(action in fields and isinstance(key,str) and 1<=len(key)<=200 and
+             isinstance(params,dict) and set(params)==fields[action] and
+             all(isinstance(v,str) and v.strip() for v in params.values()),"unsupported or invalid recovery")
+    with store.connect() as c:
+        c.execute("BEGIN IMMEDIATE")
+        state,archive,domain=load(c,project,sprint)
+        context=record(archive.get("coordinator_contexts",[]),"context_id",context_id)
+        graph=_graph_revision(domain,context["graph_revision"])["definition"]
+        actor=_node(domain,context["graph_revision"],graph["coordinator"]["node_id"])["agent"]
+        _require(actor["id"]==coordinator,"coordinator identity mismatch")
+        require_delivery(c,project,sprint,context_id)
+        require_scope(domain,context_id,payload.get("scope_context"))
+        fingerprint=recovery_request_fingerprint(context_id,context["graph_revision"],action,
+                       context.get("import_attempt_id"),context.get("failed_assignment_id"),params,context.get("join_target"))
+        records=archive.get("recovery_records",[])+domain.get("v3_recovery_requests",[])
+        existing=next((r for r in records if r["coordinator_id"]==coordinator and r["idempotency_key"]==key),None)
+        intent=record(domain.get("legacy_recoveries",[]),"context",context_id)
+        if existing:
+            _require(existing["request_fingerprint"]==fingerprint and intent.get("recovery_id")==existing["recovery_id"]
+                     and intent["status"]=="completed","recovery conflict")
+            return {"recovery_id":existing["recovery_id"],"action":action,"status":"RECOVERY_COMPLETED",
+                    "produced_record_ids":intent["produced_record_ids"],"deduplicated":True}
+        _require(state["legacy_status"]=="active" and intent["status"]=="pending" and not intent["pending"],
+                 "recovery conflict")
+        rid=_stable_id("recovery",sprint,coordinator,key,fingerprint,compact=True)
+        request={"recovery_id":rid,"coordinator_id":coordinator,"context_id":context_id,"graph_revision":context["graph_revision"],
+                 "idempotency_key":key,"request_fingerprint":fingerprint,"action":action,"parameters":params,
+                 "assignment_id":context.get("failed_assignment_id"),"import_attempt_id":context.get("import_attempt_id"),
+                 "join_target":context.get("join_target")}
+        domain.setdefault("v3_recovery_requests",[]).append(request)
+        intent["pending"]=[rid]
+        _require(resume_legacy_coordinator(store,c,state,archive,domain,policies,only_context=context_id) and intent.get("recovery_id")==rid
+                 and intent["status"]=="completed","recovery cannot be safely applied")
+        return {"recovery_id":rid,"action":action,"status":"RECOVERY_COMPLETED",
+                "produced_record_ids":intent["produced_record_ids"],"deduplicated":False}
 
 
 def reconcile_one(store,project,sprint,policies):
@@ -679,6 +888,7 @@ def status(store,project,sprint):
         return {"active_reviews":[r for r in domain["review_assignments"] if r["status"]=="active"],
                 "blockers":domain["blockers"],"tokens":domain["workflow"]["transition_tokens"],
                 "legacy_recoveries":domain.get("legacy_recoveries",[]),
+                "native_handoffs":domain.get("native_handoffs",[]),
                 "result_errors":[dict(r) for r in c.execute("""SELECT d.* FROM v3_result_due d JOIN attempts a
                     ON a.generation=d.generation WHERE a.project=? AND a.sprint=?""",(project,sprint))],
                 "failed_attempts":[dict(r) for r in c.execute("SELECT generation,assignment,phase FROM attempts WHERE project=? AND sprint=? AND phase IN ('failed','uncertain','stopped')",(project,sprint))],

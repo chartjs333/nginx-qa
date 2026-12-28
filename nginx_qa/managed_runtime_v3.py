@@ -748,6 +748,18 @@ class RuntimeStore:
             next_at = time.time() + 3
             try:
                 spec = ManagedAttempt(**json.loads(raw))
+                # Scope-controlled instructions must be acknowledged before
+                # a fixed native generation is prepared or launched. Never
+                # mark a blocked ready intent as uncertain or consume it.
+                if phase in ("ready","prepared"):
+                    from .managed_v3_workflow import load,scope_binding
+                    from .legacy_scope_control import acknowledgement_for_binding
+                    with self.connect() as c:
+                        _,_,domain=load(c,spec.project,spec.sprint)
+                        binding=scope_binding(domain,spec.assignment)
+                        if binding is not None and acknowledgement_for_binding(domain["scope_control"],binding) is None:
+                            c.execute("UPDATE attempts SET next_at=? WHERE generation=?",(next_at,gen))
+                            continue
                 # A durable known generation is never silently recreated if
                 # native state disappeared. Only a never-dispatched intent may prepare.
                 if phase == "ready":
