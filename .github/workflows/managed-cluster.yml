@@ -31,6 +31,18 @@ jobs:
         run: |
           python -m pip install -r requirements-dev.txt -r requirements-postgres.txt
           export CLUSTER_TEST_ROOT="$RUNNER_TEMP/qa-cluster"
+          cat >> "$GITHUB_ENV" <<EOF
+          CLUSTER_TEST_ROOT=$CLUSTER_TEST_ROOT
+          NGINX_QA_CLUSTER_CONFIG_DIR=$CLUSTER_TEST_ROOT/config
+          NGINX_QA_CLUSTER_ARTIFACT_DIR=$CLUSTER_TEST_ROOT/artifacts
+          NGINX_QA_MANAGED_WORKFLOW_DIR=$CLUSTER_TEST_ROOT/workflow
+          NGINX_QA_MANAGED_AGENT_AUTH_DIR=$CLUSTER_TEST_ROOT/auth
+          NGINX_QA_CLUSTER_JOBS_DIR=$CLUSTER_TEST_ROOT/jobs
+          NGINX_QA_CLUSTER_JOBS=cluster-probe
+          NGINX_QA_CLUSTER_NETWORK=qa-cluster-ci
+          NGINX_QA_CLUSTER_NODE=cleanup
+          NGINX_QA_WORKSPACE_GC_DELAY_SECONDS=0
+          EOF
           mkdir -p "$CLUSTER_TEST_ROOT"/{config,workflow,auth,jobs/jobs,artifacts}
           chmod 0755 "$CLUSTER_TEST_ROOT"
           sudo chown root:10001 "$CLUSTER_TEST_ROOT/artifacts"
@@ -59,20 +71,8 @@ jobs:
           PYCI
           sudo chown -R root:10001 "$CLUSTER_TEST_ROOT/config"
           sudo chmod 0750 "$CLUSTER_TEST_ROOT/config"
-          sudo chmod 0640 "$CLUSTER_TEST_ROOT/config/"*
+          sudo chmod 0640 "$CLUSTER_TEST_ROOT/config/dsn" "$CLUSTER_TEST_ROOT/config/authority.json"
           chmod 0600 "$CLUSTER_TEST_ROOT/host-dsn"
-          cat >> "$GITHUB_ENV" <<EOF
-          CLUSTER_TEST_ROOT=$CLUSTER_TEST_ROOT
-          NGINX_QA_CLUSTER_CONFIG_DIR=$CLUSTER_TEST_ROOT/config
-          NGINX_QA_CLUSTER_ARTIFACT_DIR=$CLUSTER_TEST_ROOT/artifacts
-          NGINX_QA_MANAGED_WORKFLOW_DIR=$CLUSTER_TEST_ROOT/workflow
-          NGINX_QA_MANAGED_AGENT_AUTH_DIR=$CLUSTER_TEST_ROOT/auth
-          NGINX_QA_CLUSTER_JOBS_DIR=$CLUSTER_TEST_ROOT/jobs
-          NGINX_QA_CLUSTER_JOBS=cluster-probe
-          NGINX_QA_CLUSTER_NETWORK=qa-cluster-ci
-          NGINX_QA_CLUSTER_NODE=cleanup
-          NGINX_QA_WORKSPACE_GC_DELAY_SECONDS=0
-          EOF
           for i in $(seq 1 60); do docker exec qa-cluster-db pg_isready -U postgres && break; sleep 1; done
       - name: Build and qualify real controllers and C++ nodes
         run: |

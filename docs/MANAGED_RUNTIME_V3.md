@@ -1109,7 +1109,7 @@ input bundle and exact sealed result on acceptance.
 Database advisory transaction locks serialize compound graph mutations;
 shared unique branch leases and the existing remote-head CAS remain
 mandatory. Policy hashes (workflow, agent auth, secret scan and publication)
-are pinned in the database; mixed controller revisions fail closed. A
+are pinned in the database; mixed policy revisions fail closed. A
 planned configuration change requires drained executions, stopped writers,
 and `cluster-reconfigure --policy NAME --expect OLD_SHA256 --replace NEW_SHA256 --writers-stopped`
 with exact hashes (workflow/publication hash = canonical JSON digest;
