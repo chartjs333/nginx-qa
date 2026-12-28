@@ -131,6 +131,8 @@ services:
       - b-results:/managed-results/slot-b:ro
       - gc-state:/gc-state:ro
       - node-state:/cluster-node
+      - ${NGINX_QA_CLUSTER_JOBS_DIR:-./deploy/server/supervisor}/jobs.tsv:/config/jobs.tsv:ro
+      - ${NGINX_QA_CLUSTER_JOBS_DIR:-./deploy/server/supervisor}/jobs:/jobs:ro
     depends_on: [pool,gc]
     cpus: 0.5
     mem_limit: 256m

@@ -1014,7 +1014,7 @@ def main():
         if name == "cluster-init":
             pass
         elif name=="cluster-reconfigure":
-            cmd.add_argument("--policy",choices=("workflow","agent-auth","secret-scan","publication"),required=True)
+            cmd.add_argument("--policy",choices=("workflow","agent-auth","secret-scan","publication","native-jobs"),required=True)
             cmd.add_argument("--expect",required=True)
             cmd.add_argument("--replace",required=True)
             cmd.add_argument("--writers-stopped",action="store_true",required=True)

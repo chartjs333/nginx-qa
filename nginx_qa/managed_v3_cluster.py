@@ -40,8 +40,10 @@ def init_tables(c):
           generation TEXT PRIMARY KEY REFERENCES attempts(generation), spec TEXT NOT NULL,
           desired TEXT NOT NULL, phase TEXT NOT NULL, epoch INTEGER NOT NULL,
           node TEXT, incarnation TEXT, physical TEXT UNIQUE, lease_until DOUBLE PRECISION,
-          snapshot TEXT, created DOUBLE PRECISION NOT NULL);
+          hard_deadline DOUBLE PRECISION, snapshot TEXT, created DOUBLE PRECISION NOT NULL);
         CREATE INDEX v3_cluster_due ON v3_cluster_runs(phase,desired,created,generation);
+        CREATE INDEX v3_cluster_lease_due ON v3_cluster_runs(lease_until,hard_deadline)
+            WHERE phase NOT IN ('completed','failed','stopped') AND node IS NOT NULL;
         CREATE TABLE v3_cluster_placements(
           generation TEXT NOT NULL REFERENCES v3_cluster_runs(generation), epoch INTEGER NOT NULL,
           node TEXT NOT NULL, incarnation TEXT NOT NULL, physical TEXT NOT NULL UNIQUE,
@@ -93,16 +95,10 @@ def snapshot(c, row):
 
 def expire(c, current):
     """Revoke the old epoch before any replacement becomes claimable."""
-    rows=c.execute("""SELECT x.*,p.started FROM v3_cluster_runs x
-        JOIN v3_cluster_placements p ON x.physical=p.physical WHERE x.node IS NOT NULL
-        AND x.phase NOT IN ('completed','failed','stopped')""").fetchall()
+    rows=c.execute("""SELECT * FROM v3_cluster_runs WHERE node IS NOT NULL
+        AND phase NOT IN ('completed','failed','stopped')
+        AND (lease_until<=? OR hard_deadline<=?)""",(current,current)).fetchall()
     for row in rows:
-        spec=ManagedAttempt(**json.loads(row["spec"]))
-        # A heartbeating but hung local native pool may not extend a placement
-        # forever. Allow the declared native retry budget plus one lease grace.
-        deadline=row["started"]+spec.max_attempts*(spec.wall_time_seconds+spec.startup_seconds+spec.backoff_seconds)+LEASE_SECONDS
-        if row["lease_until"]>current and deadline>current:
-            continue
         gen=row["generation"]
         c.execute("UPDATE v3_cluster_placements SET ended=?,disposition='lost' WHERE physical=?",(current,row["physical"]))
         terminal = "stopped" if row["desired"]=="stop" else ("failed" if row["epoch"]>=MAX_PLACEMENTS else None)
@@ -230,21 +226,29 @@ class Node:
                 pending=sum(r["physical"] not in visible for r in mine)
                 free=free[pending:]
             if ready and free:
-                due=c.execute("""SELECT * FROM v3_cluster_runs WHERE desired='run' AND phase='pending'
-                                AND node IS NULL ORDER BY created,generation""").fetchall()
+                due=c.execute("""SELECT * FROM v3_cluster_runs x WHERE desired='run' AND phase='pending'
+                                AND node IS NULL AND json_extract(spec,'$.job') IN (SELECT value FROM json_each(?))
+                                AND NOT EXISTS(SELECT 1 FROM v3_cluster_placements p WHERE p.generation=x.generation
+                                    AND p.node=? AND p.disposition='incompatible')
+                                AND EXISTS(SELECT 1 FROM json_each(?) slot
+                                   WHERE CAST(json_extract(x.spec,'$.cpu_percent') AS BIGINT)*CAST(json_extract(slot.value,'$.cpu_period_us') AS BIGINT)
+                                         <=CAST(json_extract(slot.value,'$.cpu_quota_us') AS BIGINT)*100
+                                     AND CAST(json_extract(x.spec,'$.memory_bytes') AS BIGINT)<=CAST(json_extract(slot.value,'$.memory_limit_bytes') AS BIGINT)
+                                     AND CAST(json_extract(x.spec,'$.process_count') AS BIGINT)<=CAST(json_extract(slot.value,'$.pids_limit') AS BIGINT))
+                                ORDER BY created,generation LIMIT 64""",(canonical(self.jobs),self.node,canonical(free))).fetchall()
                 for row in due:
                     spec=ManagedAttempt(**json.loads(row["spec"]))
                     candidate=next((s for s in free if fits(spec,s)),None)
-                    if spec.job not in self.jobs or candidate is None or c.execute(
-                        "SELECT 1 FROM v3_cluster_placements WHERE generation=? AND node=? AND disposition='incompatible'",
-                        (row["generation"],self.node)).fetchone():
+                    if spec.job not in self.jobs or candidate is None:
                         continue
                     free.remove(candidate)
                     epoch=row["epoch"]+1
                     physical=physical_spec(spec,epoch).generation
                     c.execute("""UPDATE v3_cluster_runs SET epoch=?,node=?,incarnation=?,physical=?,
-                                 lease_until=?,phase='pending' WHERE generation=?""",
-                              (epoch,self.node,self.incarnation,physical,current+LEASE_SECONDS,row["generation"]))
+                                 lease_until=?,hard_deadline=?,phase='pending' WHERE generation=?""",
+                              (epoch,self.node,self.incarnation,physical,current+LEASE_SECONDS,
+                               current+spec.max_attempts*(spec.wall_time_seconds+spec.startup_seconds+spec.backoff_seconds)+LEASE_SECONDS,
+                               row["generation"]))
                     c.execute("INSERT INTO v3_cluster_placements VALUES(?,?,?,?,?,?,NULL,'active',NULL,NULL)",
                               (row["generation"],epoch,self.node,self.incarnation,physical,current))
                     event(c,row["generation"],"PLACED",node=self.node,epoch=epoch,physical=physical)
@@ -444,6 +448,24 @@ def result_bundle(store,c,snapshot):
     return p
 
 
+def job_digest(manifest,root):
+    manifest,root=Path(manifest),Path(root)
+    _require(manifest.is_file() and not manifest.is_symlink() and root.is_dir() and not root.is_symlink(),
+             "invalid trusted job inventory")
+    values=[("manifest",file_digest(manifest),0)]
+    total=manifest.stat().st_size
+    for path in sorted(root.rglob("*")):
+        st=path.lstat()
+        _require(not path.is_symlink(),"cluster job inventory must be immutable regular files")
+        if path.is_dir():
+            continue
+        _require(stat.S_ISREG(st.st_mode) and len(values)<4096 and total+st.st_size<=512*1024**2,
+                 "cluster job inventory exceeds limits")
+        total+=st.st_size
+        values.append((path.relative_to(root).as_posix(),file_digest(path),stat.S_IMODE(st.st_mode)&0o111))
+    return hashlib.sha256(canonical(values).encode()).hexdigest()
+
+
 def main():
     from .managed_v3_storage import admission_allowed
     from .git_provider import ManagedFileLock
@@ -455,15 +477,24 @@ def main():
     parser.add_argument("--artifacts",type=Path,default=Path("/managed-artifacts"))
     parser.add_argument("--results",type=Path,default=Path("/managed-results"))
     parser.add_argument("--state",type=Path,default=Path("/cluster-node"))
+    parser.add_argument("--job-manifest",type=Path,default=Path("/config/jobs.tsv"))
+    parser.add_argument("--job-root",type=Path,default=Path("/jobs"))
     args=parser.parse_args()
     authority=Authority.configured()
     _require(authority is not None,"explicit PostgreSQL cluster config required")
     _require(bool(os.environ.get("NGINX_QA_MANAGED_QUOTA_STATUS")),"cluster node requires live quota watchdog")
     args.state.mkdir(mode=0o700,parents=True,exist_ok=True)
     with ManagedFileLock(args.state/".node.lock",timeout=2):
+        pinned=job_digest(args.job_manifest,args.job_root)
+        authority.pin("native-jobs",pinned)
         node=Node(authority,args.node,args.artifacts,args.results,args.job or args.jobs.split(","),quota_check=admission_allowed)
         try:
+            last_check=0.0
             while True:
+                if time.monotonic()-last_check>=30:
+                    _require(job_digest(args.job_manifest,args.job_root)==pinned,"native job inventory changed")
+                    authority.pin("native-jobs",pinned)
+                    last_check=time.monotonic()
                 node.tick()
                 time.sleep(1)
         finally:

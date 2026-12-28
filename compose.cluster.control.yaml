@@ -54,6 +54,11 @@ services:
       - ./deploy/cluster/nginx.conf:/etc/nginx/nginx.conf:ro
       - agent-control:/agent-control:ro
     depends_on: [agent-api]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
   publisher:
     <<: *control
     profiles: ["publish"]

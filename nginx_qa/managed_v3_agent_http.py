@@ -36,6 +36,17 @@ OPERATOR_HEADER = "x-nginx-qa-private-operator"
 
 def create_app(protocol):
     app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None)
+    @app.get("/internal/v3/ready")
+    async def ready():
+        def check():
+            with protocol.store.connect() as c:
+                c.execute("SELECT 1").fetchone()
+        try:
+            await asyncio.to_thread(check)
+            return JSONResponse({"ready":True},headers={"Cache-Control":"no-store"})
+        except (ClusterUnavailable,ValueError,OSError,RuntimeError):
+            return JSONResponse({"ready":False},503,headers={"Cache-Control":"no-store"})
+
     @app.api_route(IDENTITY_ROUTE,methods=["GET","POST"])
     async def sequential_identity(request: Request):
         try:

@@ -1057,7 +1057,9 @@ can be replaced on another trusted Linux host.
   the absolute paths. Docker bind mount is just the mountpoint; it does not
   create a distributed storage system.
 - Use the host-local HTTPS reverse proxy/load balancer in front of the
-  loopback agent gateway. The gateway allowlists agent protocol routes,
+  loopback agent gateway. Health-check `GET /healthz` (database and policy
+  readiness) and never automatically retry a mutation through another host.
+  The gateway allowlists agent protocol routes,
   strips the private operator header, rejects internal/operator paths, and
   never retries mutating requests. Full legacy UI/admin/Scope operator
   actions must still go via the authenticated Server Edition application
@@ -1108,12 +1110,16 @@ input bundle and exact sealed result on acceptance.
 
 Database advisory transaction locks serialize compound graph mutations;
 shared unique branch leases and the existing remote-head CAS remain
-mandatory. Policy hashes (workflow, agent auth, secret scan and publication)
+mandatory. Policy hashes (workflow, agent auth, secret scan, native job inventory and publication)
 are pinned in the database; mixed policy revisions fail closed. A
 planned configuration change requires drained executions, stopped writers,
 and `cluster-reconfigure --policy NAME --expect OLD_SHA256 --replace NEW_SHA256 --writers-stopped`
 with exact hashes (workflow/publication hash = canonical JSON digest;
-agent-auth = digest of `[roles,sessions]`; secret-scan = SecretPolicy digest).
+agent-auth = digest of `[roles,sessions]`; secret-scan = SecretPolicy digest;
+native-jobs = `managed_v3_cluster.job_digest(manifest, jobs_root)`).
+  The native job tree and executable bits are checked on each trusted node
+  at startup and periodically; deploy identical reviewed images and immutable
+  job mounts on every member.
 It revokes outstanding temporary role/host grants. Recreate replicas with
 the identical new config before resuming.
 

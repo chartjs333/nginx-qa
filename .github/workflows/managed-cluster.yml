@@ -81,7 +81,18 @@ jobs:
           docker compose -f compose.cluster.control.yaml config --quiet
           docker compose -f compose.cluster.node.yaml config --quiet
           set -o pipefail
-          sudo -E "$(command -v python)" -m tools.smoke_managed_cluster | tee cluster-report.jsonl
+          sudo env \
+            CLUSTER_TEST_ROOT="$CLUSTER_TEST_ROOT" \
+            NGINX_QA_CLUSTER_CONFIG_DIR="$NGINX_QA_CLUSTER_CONFIG_DIR" \
+            NGINX_QA_CLUSTER_ARTIFACT_DIR="$NGINX_QA_CLUSTER_ARTIFACT_DIR" \
+            NGINX_QA_MANAGED_WORKFLOW_DIR="$NGINX_QA_MANAGED_WORKFLOW_DIR" \
+            NGINX_QA_MANAGED_AGENT_AUTH_DIR="$NGINX_QA_MANAGED_AGENT_AUTH_DIR" \
+            NGINX_QA_CLUSTER_JOBS_DIR="$NGINX_QA_CLUSTER_JOBS_DIR" \
+            NGINX_QA_CLUSTER_JOBS="$NGINX_QA_CLUSTER_JOBS" \
+            NGINX_QA_CLUSTER_NETWORK="$NGINX_QA_CLUSTER_NETWORK" \
+            NGINX_QA_CLUSTER_NODE="$NGINX_QA_CLUSTER_NODE" \
+            NGINX_QA_WORKSPACE_GC_DELAY_SECONDS="$NGINX_QA_WORKSPACE_GC_DELAY_SECONDS" \
+            "$(command -v python)" -m tools.smoke_managed_cluster | tee cluster-report.jsonl
       - name: Diagnostics
         if: failure()
         run: |
