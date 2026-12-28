@@ -40,6 +40,7 @@ int main(int argc,char** argv) {
     int check=isolation();if(check){fprintf(stderr,"pool isolation %d\n",check);return 100+check;}
     const char* port=getenv("NGINX_QA_MANAGED_PORT"),*gen=getenv("NGINX_QA_MANAGED_LAUNCH_NONCE");
     if(!port||!gen||!getenv("NGINX_QA_MANAGED_PROJECT_ID")||!getenv("NGINX_QA_MANAGED_ASSIGNMENT_ID"))return 65;
+    int resolver=!strcmp(argv[1],"merge-resolver"),verifier=!strcmp(argv[1],"merge-verifier");
     int complete=!strcmp(argv[1],"v3-complete");
     if(!strcmp(argv[1],"v3")||complete) {
         const char *workspace=getenv("NGINX_QA_MANAGED_WORKSPACE");
@@ -54,6 +55,8 @@ int main(int argc,char** argv) {
            strcmp(branch,"ref: refs/heads/agent/managed-build\n"))return 79;
     }
     if(complete && system("printf 'completed native output\n' > result.txt && git add result.txt && git -c user.name=CI -c user.email=ci@example.invalid commit -m result >/dev/null")!=0) return 80;
+    if(resolver && system("git show HEAD^1:result.txt | grep -qx build && git show HEAD^2:result.txt | grep -qx other && printf 'build+other\\n' > result.txt && git add result.txt && git -c user.name=CI -c user.email=ci@example.invalid commit -m resolve >/dev/null")!=0)return 81;
+    if(verifier && system("grep -qx 'build+other' result.txt && git show HEAD^:result.txt | grep -q '^<<<<<<< ' && git diff --exit-code")!=0)return 82;
     int launches=0;
     FILE* old=fopen("checkpoint","r");
     if(old){if(fscanf(old,"%d",&launches)!=1)return 66;fclose(old);}
@@ -82,6 +85,6 @@ int main(int argc,char** argv) {
         if(received>0){const char* response=!strcmp(argv[1],"unhealthy")?bad:healthy;
             if(write(client,response,strlen(response))<0 && errno!=EPIPE){close(client);continue;}}
         close(client);while(waitpid(-1,NULL,WNOHANG)>0){}
-        if(complete&&++served>=4) {close(sock);return 0;}
+        if((complete||resolver||verifier)&&++served>=4) {close(sock);return 0;}
     }
 }

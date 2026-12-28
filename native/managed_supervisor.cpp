@@ -592,6 +592,13 @@ struct Service {
         if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 ||
             prctl(PR_SET_PDEATHSIG, SIGKILL) < 0 || getppid() != parent) worker_error("parent fence");
         struct rlimit core{0, 0}; if (setrlimit(RLIMIT_CORE, &core) < 0) worker_error("core limit");
+        if (state.managed()) {
+            // Hard per-file process limit; aggregate volume limits are handled
+            // by storage admission/watchdog and optional host FS quota.
+            const auto bytes=managed_pool::integer(env("NGINX_QA_EXECUTOR_FILE_BYTES","2147483648"),16777216,1099511627776LL);
+            struct rlimit file_limit{static_cast<rlim_t>(bytes),static_cast<rlim_t>(bytes)};
+            if(setrlimit(RLIMIT_FSIZE,&file_limit)<0)worker_error("file limit");
+        }
         signal(SIGTERM, SIG_DFL); signal(SIGINT, SIG_DFL); signal(SIGPIPE, SIG_DFL);
         umask(0077);
         // No control socket, state lock or listening socket survives exec.
@@ -694,6 +701,17 @@ struct Service {
 #endif
         const auto name=state.generation+".bundle", temp=state.generation+".pending",
                    failed=state.generation+".failed";
+        const auto collected=state.generation+".collected";
+        if(fstatat(gate.fd,collected.c_str(),&st,AT_SYMLINK_NOFOLLOW)==0) {
+            // Only the dedicated GC can leave a root-owned durable receipt.
+            require(S_ISREG(st.st_mode)&&st.st_nlink==1,"unsafe GC receipt");
+#ifndef SUPERVISOR_TEST
+            require(st.st_uid==0&&st.st_gid==control_gid&&(st.st_mode&0777)==0640,
+                    "invalid GC receipt ownership");
+#endif
+            return;
+        }
+        require(errno==ENOENT,"GC receipt inspection failed");
         if (fstatat(gate.fd,name.c_str(),&st,AT_SYMLINK_NOFOLLOW)==0 ||
             fstatat(gate.fd,failed.c_str(),&st,AT_SYMLINK_NOFOLLOW)==0) return;
         unlinkat(gate.fd,temp.c_str(),0);

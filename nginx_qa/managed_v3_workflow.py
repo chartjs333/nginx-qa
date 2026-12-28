@@ -213,6 +213,10 @@ def submit_result(store, project, sprint, assignment, outcome, *, bundle=None, r
         a=record(state["assignments"],"assignment_id",assignment)
         require_delivery(c,project,sprint,assignment)
         scope_provenance=require_scope(domain,assignment,scope_context)
+        if domain["assignment_meta"][assignment].get("internal_role"):
+            from .managed_v3_integration import internal_result
+            return internal_result(store,c,state,archive,domain,a,outcome,bundle=bundle,
+                                   result_root=result_root,expected_head=expected_head,request_fingerprint=request_fingerprint)
         previous=[x for x in domain["result_receipts"] if x["assignment_id"]==assignment]
         if previous:
             _require(len(previous)==1 and previous[0]["outcome"]==outcome,"result conflict")
@@ -266,7 +270,7 @@ def input_bundle(store,c,state,domain,key):
 
 
 def create_assignment(store,c,state,archive,domain,*,node_id,occurrence,revision,source_kind,
-                      result_keys,artifact,head,cycle=0,policy=None,identity_salt=None):
+                      result_keys,artifact,head,cycle=0,policy=None,identity_salt=None,internal_role=None,gate_id=None):
     graph=_graph_revision(domain,revision)["definition"]
     node=_node(domain,revision,node_id)
     project,sprint=state["project_id"],state["sprint_id"]
@@ -278,6 +282,9 @@ def create_assignment(store,c,state,archive,domain,*,node_id,occurrence,revision
     workspace=node["workspace"]
     access=workspace["access"]
     branch=(workspace.get("git") or graph["git"])["assigned_branch"] if access=="write" else None
+    if internal_role:
+        _require(internal_role in ("resolver","verifier") and gate_id and policy,"invalid integration job")
+        branch="nginx-qa-internal/merge-"+digest(gate_id)[:32] if internal_role=="resolver" else None
     mirror=archive["repository"]["mirror_storage_key"]
     lease_id=None
     if branch:
@@ -297,6 +304,8 @@ def create_assignment(store,c,state,archive,domain,*,node_id,occurrence,revision
         "initial_head_commit":head,"legacy_branch":branch,"artifact":artifact,"head":head,
         "native_branch":native_branch,"cwd":"."})
     domain["assignment_meta"][aid]={"graph_revision":revision,"rework_cycle":cycle}
+    if internal_role:
+        domain["assignment_meta"][aid].update(internal_role=internal_role,merge_gate=gate_id)
     if policy:
         # Only operator-supplied fixed native job allowlist semantics, no frozen
         # Python argv/environment or legacy host-port/PID used.
@@ -432,6 +441,9 @@ def review(store,project,sprint,review_id,reviewer,decision,feedback="",*,polici
         meta=domain["assignment_meta"][a["assignment_id"]]
         revision=meta["graph_revision"]
         occurrence=record(domain["workflow"]["occurrences"],"occurrence_id",a["occurrence_id"])
+        if meta.get("internal_role"):
+            from .managed_v3_integration import internal_review
+            return internal_review(c,state,domain,a,r,peers,occurrence)
         if decision=="REJECT":
             for peer in peers:
                 if peer["status"]=="active":
@@ -470,6 +482,13 @@ def schedule_join(store,c,state,archive,domain,*,target,selected,inputs,artifact
     keys=[t["result_key"] for t in selected]
     ids=[t["token_id"] for t in selected]
     divergent=len({head for _,head in inputs})>1
+    if divergent:
+        from .managed_v3_integration import gate_id
+        gate=record(domain.get("merge_gates",[]),"id",gate_id(state,domain,target,selected))
+        _require(gate["phase"]=="accepted" and gate["tokens"]==ids and gate["head"]==head
+                 and gate["artifact"]==artifact and gate.get("verification_generation") and
+                 len(gate.get("review_ids",[]))==2,"integration has no verified approval gate")
+        gate["phase"]="dispatched"
     occurrences=domain["workflow"]["occurrences"]
     generation=max((o["generation"] for o in occurrences if o["node_id"]==target),default=0)+1
     occ=managed_occurrence_id(sprint,revision,target,generation,ids)
@@ -737,7 +756,7 @@ def submit_coordinator(store,project,sprint,context_id,coordinator,payload,polic
                 "produced_record_ids":intent["produced_record_ids"],"deduplicated":False}
 
 
-def reconcile_one(store,project,sprint,policies):
+def reconcile_one(store,project,sprint,policies,integration=None):
     with store.connect() as c:
         c.execute("BEGIN IMMEDIATE")
         state,archive,domain=load(c,project,sprint)
@@ -747,10 +766,14 @@ def reconcile_one(store,project,sprint,policies):
             return True
         if any(b["reason"].startswith("LEGACY_") for b in domain["blockers"]):
             return False
+        from .managed_v3_integration import open_gate, progress_gate, conflict_seed
+        if progress_gate(store,c,state,archive,domain,policies,integration):
+            return True
         revision=domain["graph_revision"]
         tokens=domain["workflow"]["transition_tokens"]
         for target in sorted({t["target_node_id"] for t in tokens if t["status"]=="available"}):
-            if any(b.get("target")==target for b in domain["blockers"]):
+            if (any(b.get("target")==target for b in domain["blockers"]) or
+                any(g["target"]==target and g["phase"]!="dispatched" for g in domain.get("merge_gates",[]))):
                 continue
             selected=ManagedContinuityRuntime._ready_tokens(domain,target)
             if not selected:
@@ -770,16 +793,27 @@ def reconcile_one(store,project,sprint,policies):
                 if frozen:
                     _require(frozen["target_graph_revision"]==revision and
                              [x["result_key"] for x in frozen["parents"]]==keys,"legacy integration intent changed")
+                if divergent:
+                    from .legacy_scope_control import active_amendment
+                    if active_amendment(domain.get("scope_control") or {}):
+                        raise ValueError("INTEGRATION_SCOPE_AUTHORIZATION_REQUIRED")
                 artifact,head=merge_inputs(store,inputs,frozen=frozen)
             except ValueError as exc:
+                if str(exc)=="INTEGRATION_CONFLICT" and len(inputs)==2 and not frozen:
+                    artifact,head=conflict_seed(store,inputs)
+                    open_gate(c,state,domain,target,selected,inputs,artifact,head,conflict=True)
+                    return True
                 # A durable explicit blocker, never consume tokens or discard
                 # a parent result on Git conflict or unavailable artifact.
-                reason=str(exc) if str(exc) in {"INTEGRATION_CONFLICT","JOIN_COMMIT_DIVERGENCE"} else "INTEGRATION_ARTIFACT_UNAVAILABLE"
+                reason=str(exc) if str(exc) in {"INTEGRATION_CONFLICT","JOIN_COMMIT_DIVERGENCE","INTEGRATION_SCOPE_AUTHORIZATION_REQUIRED"} else "INTEGRATION_ARTIFACT_UNAVAILABLE"
                 domain["blockers"].append({"reason":reason,"tokens":ids,"target":target})
                 save(c,state,domain,{"kind":"INTEGRATION_BLOCKED","reason":reason,"target":target})
                 return True
-            schedule_join(store,c,state,archive,domain,target=target,selected=selected,
-                          inputs=inputs,artifact=artifact,head=head,policy=policies.get(target))
+            if divergent:
+                open_gate(c,state,domain,target,selected,inputs,artifact,head)
+            else:
+                schedule_join(store,c,state,archive,domain,target=target,selected=selected,
+                              inputs=inputs,artifact=artifact,head=head,policy=policies.get(target))
             return True
         if not state["active_assignment_ids"] and not any(t["status"]=="available" for t in tokens):
             terminal=[_node(domain,t["target_graph_revision"],t["target_node_id"]).get("status")
@@ -800,22 +834,40 @@ def resolve_integration(store,project,sprint,target,bundle,*,policy=None):
     with store.connect() as c:
         c.execute("BEGIN IMMEDIATE")
         state,archive,domain=load(c,project,sprint)
+        from .managed_v3_integration import open_gate, exact_inputs, verify_candidate
+        from .legacy_scope_control import active_amendment
+        _require(not active_amendment(domain.get("scope_control") or {}),"scope amendment requires integration authorization")
         blockers=[b for b in domain["blockers"] if b.get("target")==target]
-        _require(len(blockers)==1 and blockers[0]["reason"]=="INTEGRATION_CONFLICT",
-                 "target has no merge conflict eligible for resolution")
+        gates=[g for g in domain.get("merge_gates",[]) if g["target"]==target and g["phase"]!="dispatched"]
         _require(_node(domain,domain["graph_revision"],target)["workspace"].get("join_strategy")=="merge_no_ff",
                  "graph does not authorize an integration merge")
         selected=ManagedContinuityRuntime._ready_tokens(domain,target)
-        _require([t["token_id"] for t in selected]==blockers[0]["tokens"],"original integration tokens changed")
-        inputs=[input_bundle(store,c,state,domain,t["result_key"]) for t in selected]
+        if gates:
+            _require(len(gates)==1 and gates[0]["phase"] in ("awaiting_resolution","blocked"),
+                     "active integration job or review cannot be overridden")
+            gate=gates[0]
+            selected,inputs=exact_inputs(store,c,state,domain,gate)
+        else:
+            _require(len(blockers)==1 and blockers[0]["reason"]=="INTEGRATION_CONFLICT" and
+                     [t["token_id"] for t in selected]==blockers[0]["tokens"],
+                     "target has no eligible merge conflict")
+            inputs=[input_bundle(store,c,state,domain,t["result_key"]) for t in selected]
+            gate=None
         with bundle_repo(bundle,scratch=store.scratch) as (repo,head):
             for _,parent in inputs:
                 git(repo,"merge-base","--is-ancestor",parent,head)
         artifact,head=install_bundle(store,bundle)
-        domain["blockers"].remove(blockers[0])
-        schedule_join(store,c,state,archive,domain,target=target,selected=selected,inputs=inputs,
-                      artifact=artifact,head=head,policy=policy)
-        return {"integration_head":head}
+        if gate:
+            _require(head!=gate.get("seed"),"unresolved seed is not a resolution")
+            verify_candidate(store,gate,artifact,head)
+            gate.update(phase="awaiting_verification",artifact=artifact,head=head,assignment=None)
+            for field in ("error","verification_generation","verification_result","review_ids"):
+                gate.pop(field,None)
+            save(c,state,domain,{"kind":"MERGE_RESOLUTION_PROPOSED","integration":gate["id"]})
+        else:
+            domain["blockers"].remove(blockers[0])
+            open_gate(c,state,domain,target,selected,inputs,artifact,head)
+        return {"integration_head":head,"verification_required":True}
 
 
 def retry_integration(store,project,sprint,target):
@@ -839,13 +891,22 @@ def reconcile(store,config,result_root,*,limit=16):
             ON s.project=d.project AND s.sprint=d.sprint
             WHERE d.next_at<=? AND json_extract(s.state_json,'$.legacy_status')='active'
             ORDER BY d.next_at,d.project,d.sprint LIMIT ?""",(time.time(),limit)).fetchall()
-        due=[]
-        if outcomes:
-            due=c.execute("""SELECT a.project,a.sprint,a.assignment,a.generation,a.spec_json,
+        due=c.execute("""SELECT a.project,a.sprint,a.assignment,a.generation,a.spec_json,
+                EXISTS(SELECT 1 FROM json_each(w.body,'$.assignment_meta') m
+                  WHERE m.key=a.assignment AND json_extract(m.value,'$.internal_role') IS NOT NULL) internal,
                 COALESCE(d.attempts,0) attempts
                 FROM attempts a LEFT JOIN v3_result_due d ON a.generation=d.generation
-                WHERE a.phase='completed' AND json_extract(a.spec_json,'$.job') IN
-                    (SELECT value FROM json_each(?))
+                LEFT JOIN v3_workflows w ON w.project=a.project AND w.sprint=a.sprint
+                WHERE a.phase='completed' AND (json_extract(a.spec_json,'$.job') IN
+                    (SELECT value FROM json_each(?)) OR EXISTS(
+                         SELECT 1 FROM json_each(w.body,'$.assignment_meta') m
+                         WHERE m.key=a.assignment AND json_extract(m.value,'$.internal_role') IS NOT NULL
+                           AND EXISTS(SELECT 1 FROM json_each(w.body,'$.merge_gates') g
+                              WHERE json_extract(g.value,'$.assignment')=a.assignment
+                              AND json_extract(g.value,'$.phase') IN ('resolving','verifying'))))
+                AND NOT EXISTS(SELECT 1 FROM json_each(w.body,'$.merge_gates') g
+                    WHERE json_extract(g.value,'$.assignment')=a.assignment
+                      AND json_extract(g.value,'$.phase')='blocked')
                 AND COALESCE(d.next_at,0)<=?
                 AND NOT EXISTS(SELECT 1 FROM v3_results r
                     WHERE r.project=a.project AND r.sprint=a.sprint AND r.assignment=a.assignment)
@@ -854,11 +915,20 @@ def reconcile(store,config,result_root,*,limit=16):
     for row in due:
         spec=json.loads(row["spec_json"])
         try:
-            submit_result(store,row["project"],row["sprint"],row["assignment"],outcomes[spec["job"]],result_root=result_root)
+            submit_result(store,row["project"],row["sprint"],row["assignment"],("DONE" if row["internal"] else outcomes[spec["job"]]),result_root=result_root)
             with store.connect() as c:
                 c.execute("DELETE FROM v3_result_due WHERE generation=?",(row["generation"],))
         except (ValueError,OSError):
             with store.connect() as c:
+                c.execute("BEGIN IMMEDIATE")
+                if row["internal"] and row["attempts"]>=2:
+                    state,archive,domain=load(c,row["project"],row["sprint"])
+                    a=record(state["assignments"],"assignment_id",row["assignment"])
+                    if a["status"]=="active":
+                        gate=record(domain["merge_gates"],"id",domain["assignment_meta"][a["assignment_id"]]["merge_gate"])
+                        settle(c,state,domain,a,"blocked")
+                        gate.update(phase="blocked",error="INTEGRATION_RESULT_VERIFICATION_FAILED")
+                        save(c,state,domain,{"kind":"MERGE_GATE_BLOCKED","integration":gate["id"]})
                 c.execute("""INSERT INTO v3_result_due VALUES(?,?,?,?)
                     ON CONFLICT(generation) DO UPDATE SET next_at=excluded.next_at,attempts=excluded.attempts,error=excluded.error""",
                     (row["generation"],time.time()+min(300,2**min(row["attempts"]+1,8)),
@@ -867,7 +937,7 @@ def reconcile(store,config,result_root,*,limit=16):
     for project,sprint in sprints:
         error=None
         try:
-            progress+=int(reconcile_one(store,project,sprint,policies))
+            progress+=int(reconcile_one(store,project,sprint,policies,config.get("integration")))
         except (ValueError,OSError,RuntimeError) as exc:
             error="WORKFLOW_RECONCILIATION_FAILED"
         except Exception as exc:
@@ -888,6 +958,7 @@ def status(store,project,sprint):
         return {"active_reviews":[r for r in domain["review_assignments"] if r["status"]=="active"],
                 "blockers":domain["blockers"],"tokens":domain["workflow"]["transition_tokens"],
                 "legacy_recoveries":domain.get("legacy_recoveries",[]),
+                "merge_gates":domain.get("merge_gates",[]),
                 "native_handoffs":domain.get("native_handoffs",[]),
                 "result_errors":[dict(r) for r in c.execute("""SELECT d.* FROM v3_result_due d JOIN attempts a
                     ON a.generation=d.generation WHERE a.project=? AND a.sprint=?""",(project,sprint))],

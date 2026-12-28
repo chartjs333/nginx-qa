@@ -128,6 +128,7 @@ services:
     pids_limit: ${NGINX_QA_POOL_A_PIDS:-32}
     environment:
       NGINX_QA_SUPERVISOR_SLOT: slot-a
+      NGINX_QA_EXECUTOR_FILE_BYTES: "${NGINX_QA_EXECUTOR_FILE_BYTES:-2147483648}"
       NGINX_QA_SUPERVISOR_MANAGED_ONLY: "1"
       NGINX_QA_SUPERVISOR_CPUS: "${NGINX_QA_POOL_A_CPUS:-0.5}"
       NGINX_QA_SUPERVISOR_MEMORY_BYTES: "${NGINX_QA_POOL_A_MEMORY_BYTES:-268435456}"
@@ -149,6 +150,7 @@ services:
     pids_limit: ${NGINX_QA_POOL_B_PIDS:-64}
     environment:
       NGINX_QA_SUPERVISOR_SLOT: slot-b
+      NGINX_QA_EXECUTOR_FILE_BYTES: "${NGINX_QA_EXECUTOR_FILE_BYTES:-2147483648}"
       NGINX_QA_SUPERVISOR_MANAGED_ONLY: "1"
       NGINX_QA_SUPERVISOR_CPUS: "${NGINX_QA_POOL_B_CPUS:-1.0}"
       NGINX_QA_SUPERVISOR_MEMORY_BYTES: "${NGINX_QA_POOL_B_MEMORY_BYTES:-536870912}"
@@ -213,8 +215,13 @@ services:
     # This controller requires no PostgreSQL/Redis credentials or network.
     environment:
       NGINX_QA_MANAGED_SECRET_POLICY: /secret-policy/policy.json
+      NGINX_QA_MANAGED_QUOTA_STATUS: /gc-state/quota.json
+      NGINX_QA_ARTIFACT_QUOTA_BYTES: "${NGINX_QA_ARTIFACT_QUOTA_BYTES:-34359738368}"
+      NGINX_QA_STORAGE_RESERVE_BYTES: "${NGINX_QA_STORAGE_RESERVE_BYTES:-268435456}"
+      NGINX_QA_ARTIFACT_ORPHAN_GRACE_SECONDS: "${NGINX_QA_ARTIFACT_ORPHAN_GRACE_SECONDS:-86400}"
     network_mode: none
     volumes:
+      - managed-v3-gc-state:/gc-state:ro
       - ${NGINX_QA_MANAGED_SECRET_POLICY_DIR:-./deploy/server/managed-secret-policy}:/secret-policy:ro
       - managed-v3-state:/managed-v3
       - managed-artifacts:/managed-artifacts
@@ -229,6 +236,41 @@ services:
     mem_limit: 256m
     pids_limit: 32
 
+  managed-v3-gc:
+    image: nginxqa-server:local
+    user: "0:0"
+    init: true
+    read_only: true
+    network_mode: none
+    cap_drop: [ALL]
+    cap_add: [DAC_OVERRIDE, CHOWN, FOWNER]
+    security_opt: [no-new-privileges:true]
+    entrypoint: ["python", "-m", "nginx_qa.managed_v3_storage"]
+    command: ["--loop"]
+    restart: unless-stopped
+    environment:
+      NGINX_QA_WORKSPACE_QUOTA_BYTES: "${NGINX_QA_WORKSPACE_QUOTA_BYTES:-2147483648}"
+      NGINX_QA_EXECUTOR_QUOTA_BYTES: "${NGINX_QA_EXECUTOR_QUOTA_BYTES:-8589934592}"
+      NGINX_QA_STORAGE_RESERVE_BYTES: "${NGINX_QA_STORAGE_RESERVE_BYTES:-268435456}"
+      NGINX_QA_REQUIRE_BOUNDED_FILESYSTEM: "${NGINX_QA_REQUIRE_BOUNDED_FILESYSTEM:-0}"
+      NGINX_QA_WORKSPACE_ENTRY_LIMIT: "${NGINX_QA_WORKSPACE_ENTRY_LIMIT:-100000}"
+      NGINX_QA_WORKSPACE_GC_DELAY_SECONDS: "${NGINX_QA_WORKSPACE_GC_DELAY_SECONDS:-600}"
+    volumes:
+      - managed-v3-state:/managed-v3:ro
+      - managed-artifacts:/managed-artifacts:ro
+      - executor-a-work:/gc-work/slot-a
+      - executor-b-work:/gc-work/slot-b
+      - executor-a-results:/gc-results/slot-a
+      - executor-b-results:/gc-results/slot-b
+      - supervisor-pool-control:/pool-control:ro
+      - managed-v3-gc-state:/gc-state
+    depends_on:
+      managed-v3:
+        condition: service_started
+    cpus: 0.25
+    mem_limit: 128m
+    pids_limit: 16
+
   managed-v3-agent-api:
     image: nginxqa-server:local
     user: "10001:10001"
@@ -242,6 +284,8 @@ services:
     network_mode: none
     environment:
       NGINX_QA_MANAGED_SECRET_POLICY: /secret-policy/policy.json
+      NGINX_QA_ARTIFACT_QUOTA_BYTES: "${NGINX_QA_ARTIFACT_QUOTA_BYTES:-34359738368}"
+      NGINX_QA_STORAGE_RESERVE_BYTES: "${NGINX_QA_STORAGE_RESERVE_BYTES:-268435456}"
     volumes:
       - managed-v3-state:/managed-v3
       - managed-artifacts:/managed-artifacts
@@ -414,6 +458,7 @@ volumes:
   supervisor-pool-control:
   managed-v3-state:
   managed-v3-agent-control:
+  managed-v3-gc-state:
   managed-artifacts:
   executor-a-results:
   executor-b-results:

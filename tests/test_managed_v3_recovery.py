@@ -8,6 +8,7 @@ from nginx_qa.managed_v3_workflow import reconcile_one, status, load
 from tests import test_managed_import as legacy
 from tests import test_managed_v3_delivery as delivery
 from tests.test_managed_runtime_v3 import APPROVAL
+from tests.test_managed_v3_merge_gate import approve_fixture_merge
 
 
 class LegacyRecoveryTests(legacy.ManagedImportFixture):
@@ -64,6 +65,7 @@ class LegacyRecoveryTests(legacy.ManagedImportFixture):
         store=RuntimeStore(root,artifacts)
         store.import_package(package)
         self.assertTrue(reconcile_one(store,self.project_id,sprint,{}))
+        approve_fixture_merge(store,self.project_id,sprint,self.base)
         result=store.state(self.project_id,sprint)["state"]
         self.assertEqual(len(result["integration_workspaces"]),1)
         self.assertEqual(result["integration_workspaces"][0]["artifact_status"],"completed")

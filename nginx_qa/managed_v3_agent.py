@@ -78,6 +78,8 @@ class AgentProtocol:
         for row in c.execute("SELECT sprint FROM sprints WHERE project=? ORDER BY sprint",(project,)):
             state,archive,domain=load(c,project,row["sprint"])
             for a in state["assignments"]:
+                if domain["assignment_meta"][a["assignment_id"]].get("internal_role"):
+                    continue  # private native jobs are never claims by graph actors
                 node=_node(domain,domain["assignment_meta"][a["assignment_id"]]["graph_revision"],a["node_id"])
                 actor=node.get("agent",{})
                 yield state,archive,domain,"assignment",a,str(actor.get("phone",""))

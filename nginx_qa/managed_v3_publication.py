@@ -66,7 +66,7 @@ def install_bundle(store, bundle, *, source_commit=None, read_only=False):
     return sha, head
 
 
-def capture_result(store, c, state, archive, assignment, *, bundle=None, result_root=None):
+def capture_result(store, c, state, archive, assignment, *, bundle=None, result_root=None, publish_result=True):
     """Bind result to exact terminal native generation, or explicit operator
     bundle for an agent-only assignment. Never read a worker path from legacy.
     """
@@ -94,7 +94,7 @@ def capture_result(store, c, state, archive, assignment, *, bundle=None, result_
                                     read_only=workspace["legacy_branch"] is None)
     generation = attempt[0] if attempt else None
     c.execute("INSERT INTO v3_results VALUES(?,?,?,?,?,?)", (project,sprint,aid,artifact,head,generation))
-    if workspace["legacy_branch"]:
+    if workspace["legacy_branch"] and publish_result:
         lease = next(l for l in state["branch_leases"] if l["lease_id"] == assignment["branch_lease_id"])
         _require(lease["status"] == "active" and lease["mode"] == "write", "publication requires active write lease")
         repository = archive["repository"]["canonical_remote"]

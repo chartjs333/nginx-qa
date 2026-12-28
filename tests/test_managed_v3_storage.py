@@ -1,0 +1,84 @@
+"""Storage policies on real files and SQLite; no fake production quota."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+from nginx_qa.managed_runtime_v3 import RuntimeStore
+from nginx_qa.managed_v3_storage import (admission_allowed, artifact_budget, collect_orphans, usage,
+                                         quota_snapshot, MIB)
+
+
+class StorageTests(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root=Path(tmp.name)
+        self.store=RuntimeStore(self.root/"state",self.root/"artifacts")
+
+    def test_orphan_collection_keeps_recent_corrupt_and_unknown_files(self):
+        def put(data,old=True,corrupt=False):
+            sha=hashlib.sha256(data).hexdigest()
+            path=self.store.artifacts/(sha+".bundle")
+            path.write_bytes(b"corrupt" if corrupt else data)
+            if old:
+                os.utime(path,(100,100))
+            return path
+        old=put(b"old")
+        recent=put(b"recent",False)
+        corrupt=put(b"evidence",corrupt=True)
+        unknown=self.store.artifacts/"unrecognized";unknown.write_text("keep")
+        self.assertEqual(collect_orphans(self.store,now=time.time(),grace=3600),1)
+        self.assertFalse(old.exists())
+        self.assertTrue(all(p.exists() for p in (recent,corrupt,unknown)))
+
+    def test_artifact_admission_limit(self):
+        with patch.dict(os.environ,{"NGINX_QA_ARTIFACT_QUOTA_BYTES":str(16*MIB),"NGINX_QA_STORAGE_RESERVE_BYTES":"0"}):
+            artifact_budget(self.store,1)
+            with self.assertRaisesRegex(ValueError,"ARTIFACT_QUOTA"):
+                artifact_budget(self.store,17*MIB)
+
+    def test_stale_or_unhealthy_heartbeat_blocks_admission(self):
+        path=self.root/"heartbeat.json"
+        with patch.dict(os.environ,{"NGINX_QA_MANAGED_QUOTA_STATUS":str(path)}):
+            self.assertFalse(admission_allowed())
+            for ready,age,expected in ((True,5,True),(True,60,False),(False,0,False)):
+                path.write_text(json.dumps({"at":time.time()-age,"ready":ready}))
+                self.assertEqual(admission_allowed(),expected)
+
+    @unittest.skipUnless(os.scandir in os.supports_fd and hasattr(os,"O_NOFOLLOW"),"Linux FD traversal")
+    def test_usage_does_not_follow_symlinks_and_limits_entries(self):
+        work=self.root/"work";work.mkdir()
+        outside=self.root/"outside";outside.mkdir()
+        (outside/"big").write_bytes(bytes(MIB))
+        (work/"link").symlink_to(outside,target_is_directory=True)
+        (work/"small").write_bytes(b"abc")
+        size,entries=usage(work)
+        self.assertEqual(entries,2)
+        self.assertLess(size,MIB)
+        with self.assertRaisesRegex(ValueError,"inode limit"):
+            usage(work,entry_limit=1)
+
+    @unittest.skipUnless(os.scandir in os.supports_fd and hasattr(os,"O_NOFOLLOW"),"Linux FD traversal")
+    def test_overquota_slot_refuses_new_work(self):
+        roots={s:self.root/("work-"+s) for s in ("slot-a","slot-b")}
+        results={s:self.root/("result-"+s) for s in roots}
+        for p in (*roots.values(),*results.values()):
+            p.mkdir()
+        generation=roots["slot-a"]/"gen";generation.mkdir()
+        with (generation/"huge").open("wb") as f:
+            f.truncate(17*MIB)
+        with patch.dict(os.environ,{"NGINX_QA_WORKSPACE_QUOTA_BYTES":str(16*MIB),
+                                   "NGINX_QA_STORAGE_RESERVE_BYTES":"0"}):
+            result=quota_snapshot(self.store.root,roots,results)
+            self.assertFalse(result["ready"])
+            self.assertFalse(result["slots"]["slot-a"]["ready"])
+            self.assertTrue(result["slots"]["slot-b"]["ready"])
+
+
+if __name__=="__main__":
+    unittest.main()

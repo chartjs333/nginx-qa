@@ -43,6 +43,11 @@ def validate_snapshot(database, artifacts):
             artifacts_needed.update(row[0] for row in c.execute("SELECT artifact FROM v3_publications"))
         if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v3_agent_staged'").fetchone():
             artifacts_needed.update(row[0] for row in c.execute("SELECT artifact FROM v3_agent_staged"))
+        if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v3_workflows'").fetchone():
+            for row in c.execute("SELECT body FROM v3_workflows"):
+                domain=json.loads(row[0])
+                artifacts_needed.update(g["artifact"] for g in domain.get("merge_gates",[]) if g.get("artifact"))
+                artifacts_needed.update(i["artifact"] for i in domain.get("integrations",[]) if i.get("artifact"))
         for sha in artifacts_needed:
             if not BUNDLE.fullmatch(sha + ".bundle"):
                 raise ValueError("invalid managed artifact identity")

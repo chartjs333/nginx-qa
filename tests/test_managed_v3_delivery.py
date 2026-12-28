@@ -17,6 +17,7 @@ from nginx_qa.managed_runtime_v3 import RuntimeStore, export_legacy, digest
 from nginx_qa.managed_v3_publication import publish_once, install_bundle
 from tests import test_managed_import as legacy
 from tests.test_managed_runtime_v3 import APPROVAL, POLICY
+from tests.test_managed_v3_merge_gate import approve_fixture_merge
 
 
 class ManagedWorkflowTests(legacy.ManagedImportFixture):
@@ -200,9 +201,10 @@ class ManagedWorkflowTests(legacy.ManagedImportFixture):
             for r in workflow.status(store,self.project_id,sprint)["active_reviews"]:
                 workflow.review(store,self.project_id,sprint,r["assignment_id"],r["reviewer_id"],"APPROVE")
             self.assertEqual(workflow.reconcile_one(store,self.project_id,sprint,{}),bool(index))
+        approve_fixture_merge(store,self.project_id,sprint,self.base)
         state=store.state(self.project_id,sprint)["state"]
         self.assertEqual(len(state["integration_workspaces"]),1)
-        a=next(a for a in state["assignments"] if a["node_id"]=="join")
+        a=next(a for a in state["assignments"] if a["node_id"]=="join" and a["status"]=="active")
         w=next(w for w in state["workspaces"] if w["assignment_id"]==a["assignment_id"])
         from nginx_qa.managed_v3_publication import bundle_repo
         with bundle_repo(store.artifacts/(w["artifact"]+".bundle")) as (repo,head):
@@ -221,7 +223,7 @@ class ManagedWorkflowTests(legacy.ManagedImportFixture):
                 workflow.review(store,self.project_id,sprint,r["assignment_id"],r["reviewer_id"],"APPROVE")
         self.assertTrue(workflow.reconcile_one(store,self.project_id,sprint,{}))
         status=workflow.status(store,self.project_id,sprint)
-        self.assertEqual(status["blockers"][0]["reason"],"INTEGRATION_CONFLICT")
+        self.assertEqual(status["merge_gates"][0]["phase"],"awaiting_resolution")
         self.assertEqual(sum(t["status"]=="available" for t in status["tokens"]),2)
         with self.assertRaises(ValueError):
             workflow.resolve_integration(store,self.project_id,sprint,"join",bundles[0][0])
@@ -242,6 +244,9 @@ class ManagedWorkflowTests(legacy.ManagedImportFixture):
         self.assertEqual(outcome["integration_head"],self.git("rev-parse","HEAD",cwd=repo))
         status=workflow.status(store,self.project_id,sprint)
         self.assertFalse(status["blockers"])
+        self.assertEqual(sum(t["status"]=="available" for t in status["tokens"]),2)
+        approve_fixture_merge(store,self.project_id,sprint,self.base)
+        status=workflow.status(store,self.project_id,sprint)
         self.assertEqual(sum(t["status"]=="consumed" for t in status["tokens"]),2)
 
     def test_legacy_join_receipt_recovers_exact_commit_from_mirror(self):

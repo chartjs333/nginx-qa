@@ -586,6 +586,11 @@ class RuntimeStore:
                 raise
 
     def _install_artifact(self, source, sha):
+        from .git_provider import ManagedFileLock
+        with ManagedFileLock(self.root/".artifacts.lock",timeout=30):
+            return self._install_artifact_locked(source,sha)
+
+    def _install_artifact_locked(self, source, sha):
         _require(len(sha) == 64 and all(x in "0123456789abcdef" for x in sha), "invalid bundle digest")
         _require(not source.is_symlink() and source.is_dir(), "unsafe artifact package directory")
         src = _safe_file(source, sha + ".bundle")
@@ -594,6 +599,8 @@ class RuntimeStore:
         if dest.exists():
             _require(not dest.is_symlink() and file_digest(dest) == sha, "installed bundle corrupt")
             return
+        from .managed_v3_storage import artifact_budget
+        artifact_budget(self,src.stat().st_size)
         fd, name = tempfile.mkstemp(prefix=".bundle-", dir=self.artifacts)
         try:
             with os.fdopen(fd, "wb") as out, src.open("rb") as inp:
@@ -752,6 +759,11 @@ class RuntimeStore:
                 # a fixed native generation is prepared or launched. Never
                 # mark a blocked ready intent as uncertain or consume it.
                 if phase in ("ready","prepared"):
+                    from .managed_v3_storage import admission_allowed
+                    if not admission_allowed():
+                        with self.connect() as c:
+                            c.execute("UPDATE attempts SET next_at=? WHERE generation=?",(next_at,gen))
+                        continue
                     from .managed_v3_workflow import load,scope_binding
                     from .legacy_scope_control import acknowledgement_for_binding
                     with self.connect() as c:
@@ -777,6 +789,9 @@ class RuntimeStore:
                 if phase == "prepared":
                     with self.connect() as c:
                         c.execute("UPDATE attempts SET phase='prepared' WHERE generation=? AND phase='ready'", (gen,))
+                    from .managed_v3_storage import admission_allowed
+                    if not admission_allowed():
+                        continue
                     snapshot = adapter.launch_prepared(gen)
                     _require(snapshot["generation"] == gen and snapshot["project"] == spec.project and
                          snapshot["sprint"] == spec.sprint and snapshot["assignment"] == spec.assignment and
@@ -933,12 +948,20 @@ def main():
         result = workflow.review(store,args.project,args.sprint,args.review,args.reviewer,args.decision,feedback,policies=config.get("nodes",{}))
     else:
         config = read_json(args.config) if args.config else {}
+        last_gc=0.0
         while True:
             if args.command == "publish":
                 result = {"processed":publish_once(store,config)}
             else:
                 result = {"reconciled":store.dispatch_once(),
                           "workflow":workflow.reconcile(store,config,args.results)}
+                if time.monotonic()-last_gc>=60:
+                    from .managed_v3_storage import collect_orphans
+                    try:
+                        result["orphan_artifacts_collected"]=collect_orphans(store)
+                    except (OSError,ValueError,sqlite3.Error,RuntimeError):
+                        result["artifact_gc_error"]="ARTIFACT_GC_DEFERRED"
+                    last_gc=time.monotonic()
             if not args.loop:
                 break
             time.sleep(1)

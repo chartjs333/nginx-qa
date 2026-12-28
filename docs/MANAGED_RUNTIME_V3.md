@@ -286,13 +286,13 @@ transactionally; approval requires the two distinct configured reviewer records.
 Rejection requires feedback, starts rework from the rejected immutable commit
 subject to graph limits, and atomically transfers the branch lease. Routing uses
 the frozen graph and legacy token selection; all-parent joins wait for every
-parent and either require equal commits or create a no-FF merge. Conflicts
-remain explicit blockers, with input tokens preserved. For a merge_no_ff
-conflict an authorized operator may supply a reviewed resolution bundle using
+parent and either require equal commits or create a no-FF merge. Every new
+divergent join is subject to the mandatory P0 merge gate described below.
+No original parent token is consumed before the independent verifier and
+two distinct graph reviewers approve the exact result. Manual
 `resolve-integration PROJECT SPRINT TARGET --bundle /private/resolved.bundle
---config /workflow/workflow.json`. The controller verifies every original
-parent is an ancestor, rescans the history and atomically consumes the exact
-reserved tokens. Unavailable artifacts can be restored and retried with
+--config /workflow/workflow.json` proposes a candidate only; it cannot bypass
+verification. Unavailable artifacts can be restored and retried with
 `retry-integration PROJECT SPRINT TARGET`. A require_same_commit divergence
 cannot be overridden by that merge command.
 
@@ -585,3 +585,100 @@ integration qualification. It does not certify the production Git provider's
 account permissions, branch protection, SSH policy, TLS trust chain, or
 external network route. The protected external workflow remains available
 for final deployment-specific qualification.
+
+## P0 — merge isolation, verified acceptance, retention and storage limits
+
+These are release gates, not optional quality recommendations.
+
+| Gate | Required evidence |
+| --- | --- |
+| P0-MERGE-RESOLVE | A private two-parent conflict candidate, a distinct native resolution job, original parents retained, no publication of the unresolved or unapproved result |
+| P0-MERGE-VERIFY | Independent finite verifier on the identical candidate commit; two distinct graph reviewers; no token consumption or downstream assignment before approval |
+| P0-GC | Archived exact digest and durable terminal assignment; workspace removed safely; restart does not recreate the exported bundle |
+| P0-STORAGE | Artifact admission budget, per-generation/per-slot byte and inode watchdog, disk reserve, stale-heartbeat refusal, native per-file limit; production hard filesystem quotas separately qualified |
+
+The controller creates a private conflict-marker commit with both exact Git
+parents, then schedules the operator's allowlisted resolver executable. It
+must produce a new committed result, preserve all parents, and remove conflict
+markers. The controller scans the result and creates a separate **read-only**
+verification assignment. Its successful native exit is required, and its
+result HEAD must be identical to the candidate. Two independent configured
+reviewers must approve the resulting review tasks. Only then is the join
+dispatched and tokens consumed in a single durable transaction. Failed jobs,
+rejected reviews and unavailable configuration are fail-closed. A manual
+resolution also passes the same gate. Conflicted frozen legacy/octopus merges
+remain operator-resolved, rather than silently selecting a parent. Historical
+merges already consumed before this release are not retroactively reverified.
+There is no implicit AI/model API or generic semantic conflict solver: the
+operator must install an appropriate resolver and test executable. The CI-only
+native fixture is not a general-purpose production resolver.
+
+Configure `deploy/server/managed-workflow/workflow.json` (or the mounted
+operator policy). Example:
+
+```json
+{
+  "nodes": {},
+  "outcomes": {},
+  "integration": {
+    "resolver": {"job":"merge-resolve", "port":18081, "health_path":"/health",
+      "cpu_percent":50, "memory_bytes":268435456, "process_count":32,
+      "wall_time_seconds":120,"max_attempts":1,"startup_seconds":60,"backoff_seconds":0},
+    "verifier": {"job":"merge-test", "port":18082, "health_path":"/health",
+      "cpu_percent":50, "memory_bytes":268435456, "process_count":32,
+      "wall_time_seconds":120,"max_attempts":1,"startup_seconds":60,"backoff_seconds":0}
+  }
+}
+```
+
+Both commands must be separately registered in the native immutable job
+allowlist, implement their health endpoint and terminate successfully only
+when their work passes. The verifier runs the repository's actual required
+tests; a mere exit-zero executable is not a meaningful verification policy.
+Missing policy stops progression, never treats an unverified merge as approved.
+`workflow-status` reports the durable `merge_gates`, candidate HEAD, native
+generations and phase.
+
+### Garbage collection and quota configuration
+
+The isolated, networkless Docker service `managed-v3-gc` reads SQLite and the
+artifact store read-only and owns only the executor scratch/result volumes.
+It verifies the exact completed pool generation, terminal settled assignment,
+and SHA-256 equality of the archived and exported bundle before deleting.
+A durable root-owned tombstone prevents PID1 from re-exporting on restart.
+Active, failed without archived result, unknown and corrupt data are retained
+for inspection. The controller separately removes only old unreferenced,
+digest-verified bundles, under the SQLite writer barrier and artifact lock.
+Referenced history and publication artifacts are never expired automatically.
+
+| Environment variable | Default |
+| --- | --- |
+| NGINX_QA_WORKSPACE_QUOTA_BYTES | 2 GiB per generation (sampled) |
+| NGINX_QA_EXECUTOR_QUOTA_BYTES | 8 GiB total per executor slot (sampled) |
+| NGINX_QA_WORKSPACE_ENTRY_LIMIT | 100000 entries per generation |
+| NGINX_QA_ARTIFACT_QUOTA_BYTES | 32 GiB immutable artifact admission limit |
+| NGINX_QA_STORAGE_RESERVE_BYTES | 256 MiB free disk reserve |
+| NGINX_QA_WORKSPACE_GC_DELAY_SECONDS | 600 seconds |
+| NGINX_QA_ARTIFACT_ORPHAN_GRACE_SECONDS | 86400 seconds |
+| NGINX_QA_REQUIRE_BOUNDED_FILESYSTEM | 0; 1 refuses admission unless work/result filesystems report capacity within slot budget |
+
+A 2 GiB per-file RLIMIT_FSIZE is also enforced inside workers. Logical and
+allocated byte accounting is conservative; the watchdog stops tracked
+overbudget native generations and refuses new dispatch if the last sample is
+unhealthy or over 15 seconds old. **Sampled limits are not kernel-enforced
+aggregate disk quotas:** for production configure and qualify dedicated
+size-limited filesystems or host project quotas for both work and result
+volumes and enforce the combined slot budget and per-generation quota.
+The strict bounded-filesystem option is an additional admission check, not a
+substitute for those host controls. Artifact history requires external capacity
+planning and backup retention; failed unarchived work requires operator triage.
+Do not delete directories manually while native processes are active.
+
+Qualification: `tests.test_managed_v3_merge_gate` exercises the Git/SQLite
+contract with explicit native receipt fixtures; `tests.test_managed_v3_storage`
+exercises real accounting/admission, digest-based orphan collection and
+symlink-safe traversal. `tools.smoke_managed_merge_p0` runs the real separate
+native jobs in Docker with a conflicting two-parent fixture, review quorum,
+archive-before-deletion and executor restart. These are additive to the full
+Windows/Linux discovery matrix; production quota-backed volumes and real
+project-specific resolver/verifier policies must be separately qualified.
