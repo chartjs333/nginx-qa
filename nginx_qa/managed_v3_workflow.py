@@ -412,7 +412,7 @@ def _merge_frozen_inputs(store, inputs, frozen):
             work = Path(name)/"work"
             git(repo, "worktree", "add", "--detach", str(work), head)
             merge = git(work, "-c", "commit.gpgsign=false", "merge", "--no-ff", "--no-commit",
-                        "--no-edit", *parents[1:], env=env, allowed=(0,1))
+                        "--no-edit", *parents[1:], env=env, allowed=(0,1,2))
             if merge.returncode:
                 raise ValueError("INTEGRATION_CONFLICT")
             tree = git(work, "write-tree").stdout.decode("ascii").strip()
@@ -1009,6 +1009,10 @@ def resolve_integration(store,project,sprint,target,bundle,*,policy=None):
             for _,parent in inputs:
                 git(repo,"merge-base","--is-ancestor",parent,head)
         artifact,head=install_bundle(store,bundle)
+        frozen=next((i for i in domain.get("legacy_integrations",[]) if i["target_node_id"]==target
+                     and i["trigger_token_ids"]==[t["token_id"] for t in selected] and i["status"]=="PREPARED"),None)
+        if frozen and frozen.get("integration_commit"):
+            _require(head==frozen["integration_commit"],"legacy integration commit changed")
         if gate:
             _require(head!=gate.get("seed"),"unresolved seed is not a resolution")
             verify_candidate(store,gate,artifact,head)

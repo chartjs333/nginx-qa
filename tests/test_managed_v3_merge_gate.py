@@ -238,6 +238,46 @@ class MergeGateTests(unittest.TestCase):
         self.assertFalse(self.step())
         self.assertTrue(all(t["status"]=="consumed" for t in self.status()["tokens"]))
 
+    def test_octopus_conflict_needs_exact_parent_order_and_verification(self):
+        from nginx_qa.managed_v3_publication import bundle_repo
+        self.seed(True,parents=("left","right","third"))
+        self.assertTrue(self.step({}))
+        self.assertEqual(self.status()["blockers"][0]["reason"],"INTEGRATION_CONFLICT")
+        self.assertTrue(all(t["status"]=="available" for t in self.status()["tokens"]))
+        with self.store.connect() as c:
+            state,_,domain=flow.load(c,self.project,self.sprint)
+            selected=flow.ManagedContinuityRuntime._ready_tokens(domain,"join")
+            inputs=[flow.input_bundle(self.store,c,state,domain,t["result_key"]) for t in selected]
+        parents=[h for _,h in inputs]
+        repo=self.root/"manual-octopus"
+        git(self.root,"clone","--no-hardlinks",str(self.store.artifacts/(inputs[0][0]+".bundle")),str(repo))
+        for index,(artifact,head) in enumerate(inputs[1:],1):
+            git(repo,"fetch",str(self.store.artifacts/(artifact+".bundle")),"HEAD:refs/heads/parent-"+str(index))
+        (repo/"shared.txt").write_bytes(b"all three reconciled\n")
+        git(repo,"add","shared.txt")
+        tree=git(repo,"write-tree").stdout.decode().strip()
+        def proposal(order,name):
+            args=[arg for parent in order for arg in ("-p",parent)]
+            head=git(repo,"commit-tree",tree,*args,"-m","Resolved octopus",env=self.env).stdout.decode().strip()
+            git(repo,"update-ref","HEAD",head)
+            bundle=self.root/name
+            git(repo,"bundle","create",str(bundle),"HEAD")
+            return bundle,head
+        wrong,_=proposal(list(reversed(parents)),"wrong-order.bundle")
+        with self.assertRaisesRegex(ValueError,"INTEGRATION_PARENT_VECTOR_MISMATCH"):
+            flow.resolve_integration(self.store,self.project,self.sprint,"join",wrong)
+        self.assertTrue(all(t["status"]=="available" for t in self.status()["tokens"]))
+        correct,head=proposal(parents,"exact-order.bundle")
+        self.assertTrue(flow.resolve_integration(self.store,self.project,self.sprint,"join",correct)["verification_required"])
+        self.assertTrue(self.step())
+        self.complete()
+        self.reviews()
+        self.assertTrue(self.step())
+        gate=self.gate()
+        self.assertEqual(gate["head"],head)
+        with bundle_repo(self.store.artifacts/(gate["artifact"]+".bundle"),head=head) as (repo,actual):
+            self.assertEqual(git(repo,"rev-list","--parents","-n","1",actual).stdout.decode().split()[1:],parents)
+
     def test_pending_legacy_apply_repair_octopus_restores_exact_record_ids(self):
         import hashlib
         from copy import deepcopy

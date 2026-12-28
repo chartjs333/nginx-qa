@@ -526,6 +526,10 @@ native effect commits, with exact occurrence/assignment/delivery-event or
 integration/workspace IDs (or a new divergence context/event). A divergent
 multi-parent merge preserves the complete ordered parent vector, including
 duplicate parents, and still requires independent verification and review.
+Octopus merge conflicts (including Git's nonzero octopus-strategy exit code)
+retain all input tokens for an operator-provided resolution. The supplied
+commit must have the exact complete ordered direct parent vector and still
+pass native verification and both reviews.
 Already committed legacy join adoption verifies the actual immutable commit's
 direct parent vector; older archives with missing objects require exact
 operator source staging before adoption.
