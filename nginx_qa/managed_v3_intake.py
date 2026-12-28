@@ -23,7 +23,7 @@ from .managed_import import (ManagedImportError, ManagedStartResult, ManagedPort
                              TransactionalSprintImporter, validate_start_request)
 from .managed_runtime_v3 import (canonical, digest, export_prepared_intake, _require)
 from .managed_v3_cluster_db import ClusterUnavailable
-from .managed_git_safety import HistoryBlocked
+from .managed_git_safety import HistoryBlocked, SecretPolicy, detect
 
 PHONE = re.compile(r"[0-9]{4}\Z")
 SHA = re.compile(r"[0-9a-f]{64}\Z")
@@ -46,6 +46,15 @@ def error(code, status=409, phase="VALIDATE"):
     return ManagedImportError(code,status,"cluster-intake-"+uuid4().hex,phase=phase)
 
 
+def safe_issues(exc):
+    # Keep stable validation discriminators, never local paths, evidence or
+    # user-provided strings. Return only codes already emitted by validation.
+    return [{"code":issue["code"],"path":"validation","message":"Managed sprint validation failed"}
+            for issue in exc.envelope["detail"].get("issues",[])
+            if isinstance(issue,dict) and isinstance(issue.get("code"),str)
+            and re.fullmatch(r"[A-Z][A-Z0-9_]{0,95}",issue["code"])][:32]
+
+
 def _validate_policy(config, *, allow_local_transport=False):
     if not isinstance(config,dict) or set(config)-{"projects","telegram"} or not isinstance(config.get("projects"),dict):
         raise ValueError("invalid cluster intake policy")
@@ -63,9 +72,11 @@ def _validate_policy(config, *, allow_local_transport=False):
                     isinstance(spec.get(key),str) and spec[key] for key in ("canonical_remote","transport_url")):
                 raise ValueError("invalid cluster intake repository")
             url=spec["transport_url"]
-            if not (allow_local_transport and Path(url).is_absolute()) and canonical_remote_from_address(url)!=spec["canonical_remote"]:
+            local=allow_local_transport and Path(url).is_absolute()
+            secure=url.lower().startswith(("https://","ssh://")) or ("://" not in url and re.fullmatch(r"(?:[^@\s/:]+@)?[A-Za-z0-9.-]+:[^\s]+",url))
+            if not local and (not secure or canonical_remote_from_address(url)!=spec["canonical_remote"]):
                 raise ValueError("intake repository transport identity mismatch")
-            if spec.get("credential_reference") is not None and not re.fullmatch(r"env:[A-Za-z_][A-Za-z0-9_]{0,127}",spec["credential_reference"]):
+            if spec.get("credential_reference") is not None and (not isinstance(spec["credential_reference"],str) or not re.fullmatch(r"env:[A-Za-z_][A-Za-z0-9_]{0,127}",spec["credential_reference"])):
                 raise ValueError("invalid intake credential reference")
             validate_start_request({"repository_id":alias,"ref":"refs/heads/main","manifest_path":"manifest.json","idempotency_key":"policy"},"intake-policy")
         senders=item.get("telegram_senders",[])
@@ -151,6 +162,12 @@ class Intake:
             raise error("INVALID_MANAGED_SPRINT_REQUEST",400)
         if any(hmac.compare_digest(hashlib.sha256(value.encode()).hexdigest(),cfg["operator_sha256"])
                for value in asdict(request).values()):
+            raise error("CLUSTER_INTAKE_CREDENTIAL_IN_REQUEST",400)
+        # A request descriptor is durable metadata, never a credential
+        # transport. Use built-in explicit patterns even if the repository
+        # scan policy allowlists the same credential.
+        if any(rule not in ("high-entropy","env-credential") for value in asdict(request).values()
+               for rule in detect(value.encode(),"blob",SecretPolicy())):
             raise error("CLUSTER_INTAKE_CREDENTIAL_IN_REQUEST",400)
         # Mode belongs to the transport contract and cannot be changed on a
         # Telegram replay. The Git request key has one identity across all paths.
@@ -238,11 +255,11 @@ class Intake:
         def path(name):
             return str(root/name)
         runtime=path("runtime")
-        return {"http_host":"127.0.0.1","http_port":8025,"service_root":path("service"),
+        return {"http_host":"127.0.0.1","http_port":18025,"service_root":path("service"),
             "protected_roots":[path("protected")],"runtime_root":runtime,"process_runtime_root":runtime+"/processes",
             "log_root":runtime+"/logs","pid_root":runtime+"/pids","lease_root":runtime+"/leases",
             "prompt_root":path("prompts"),"managed_root":path("managed"),"git_fetch_timeout_seconds":120,
-            "child_port_start":18000,"child_port_end":18099,"instance_id":"cluster-intake",
+            "child_port_start":18100,"child_port_end":18109,"instance_id":"cluster-intake",
             "disable_telegram":True,"disable_tunnel":True}
 
     def _prepare(self,root,project,ident,row,fence):
@@ -342,7 +359,7 @@ class Intake:
 
     def _fail(self,project,ident,fence,exc,*,terminal):
         # Never echo Git stderr, local paths, credentials or complete manifests.
-        sanitized=ManagedImportError(exc.code,exc.http_status,"cluster-intake",phase=exc.envelope["detail"].get("phase","VALIDATE"))
+        sanitized=ManagedImportError(exc.code,exc.http_status,"cluster-intake",phase=exc.envelope["detail"].get("phase","VALIDATE"),issues=safe_issues(exc))
         with self.store.connect() as c:
             current=self._row(c,project,ident)
             self._fenced(current,fence)

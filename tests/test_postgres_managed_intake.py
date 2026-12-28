@@ -22,7 +22,7 @@ from nginx_qa.managed_v3_agent_http import create_app as agent_app
 from nginx_qa.managed_v3_intake import Intake, _validate_policy
 from nginx_qa.managed_v3_intake_http import create_app, descriptor, Telegram
 from nginx_qa.managed_v3_cluster_db import Authority
-from nginx_qa.managed_import import ManagedImportError
+from nginx_qa.managed_import import ManagedImportError, managed_runtime_config_invariant_issues
 from nginx_qa.managed_v3_session import validate as validate_sessions
 
 DSN=os.environ.get("NGINX_QA_TEST_POSTGRES_DSN")
@@ -46,13 +46,18 @@ class IntakeContracts(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_sessions({"pool":{"project":"9002","sprint":"*","phones":["2864"],"token_sha256":sha(TOKEN)}},{},cluster=True)
 
+    def test_disposable_config_respects_legacy_runtime_invariants(self):
+        cfg=Intake._runtime_config(Path.cwd()/"private-intake")
+        self.assertEqual(managed_runtime_config_invariant_issues(cfg),())
+
     def test_repository_allowlist_refuses_untrusted_transport(self):
         good={"projects":{"9002":{"operator_sha256":sha(OPERATOR),"repositories":{"main":{
             "canonical_remote":"example.invalid/owner/repo","transport_url":"https://example.invalid/owner/repo.git"}}}}}
         self.assertEqual(_validate_policy(good),good)
-        good["projects"]["9002"]["repositories"]["main"]["transport_url"]="/private/untrusted"
-        with self.assertRaises(ValueError):
-            _validate_policy(good)
+        for bad in ("/private/untrusted","http://example.invalid/owner/repo.git","git://example.invalid/owner/repo.git"):
+            good["projects"]["9002"]["repositories"]["main"]["transport_url"]=bad
+            with self.assertRaises(ValueError):
+                _validate_policy(good)
 
 
 class FakeTelegram(Telegram):
@@ -185,6 +190,9 @@ class OnlineIntakeTests(unittest.TestCase):
         self.assertTrue(a.post(path,json=command,headers=headers).json()["deduplicated"])
         self.assertEqual(self.counts(),[1,1,1])
         self.assertEqual(len(telegram.sent),4)
+        different=self.stage(payload={**self.head,"idempotency_key":"other-telegram-start"})
+        altered={**command,"message":{**command["message"],"text":"/start_sprint 9002 "+different}}
+        self.assertEqual(a.post(path,json=altered,headers=headers).status_code,409)
         telegram.document=json.dumps({"project_id":"9003","request":self.head}).encode()
         self.assertEqual(a.post(path,json=update,headers=headers).status_code,409)
 
@@ -221,6 +229,46 @@ class OnlineIntakeTests(unittest.TestCase):
         self.assertEqual(result.json()["detail"]["error"],"CLUSTER_BRANCH_OR_SPRINT_LEASE_CONFLICT")
         self.assertEqual(self.counts(),[1,1,1])
         self.assertEqual(self.b_intake.detail("9003",b)["status"],"pending")
+
+    def test_parallel_entries_and_fixed_native_job_are_committed_together(self):
+        manifest=json.loads(json.dumps(self.f.manifest))
+        manifest["execution"].pop("start_node")
+        manifest["execution"].update(mode="parallel",start_nodes=["build","continuity"])
+        (self.f.source/self.f.manifest_path).write_text(json.dumps(manifest))
+        self.f.git("add",".",cwd=self.f.source)
+        self.f.git("commit","-m","parallel manifest",cwd=self.f.source)
+        self.f.git("push",str(self.f.remote),"main",cwd=self.f.source)
+        policy={"job":"cluster-probe","cpu_percent":50,"memory_bytes":128*1024**2,
+                "process_count":16,"wall_time_seconds":60,"max_attempts":2,"port":19090,
+                "health_path":"/health","startup_seconds":10,"backoff_seconds":1}
+        new_workflow={"nodes":{"build":policy},"outcomes":{"cluster-probe":"DONE"}}
+        self.store.cluster.reconfigure("workflow",digest(self.workflow),digest(new_workflow))
+        store=RuntimeStore(self.root/"replica-c",self.store.artifacts,cluster=self.store.cluster)
+        protocol=AgentProtocol(store,self.credentials,self.root/"unused",new_workflow["nodes"],sessions=self.sessions)
+        intake=Intake(store,self.policy,self.root/"work-c",new_workflow,protocol,allow_local_transport=True)
+        client=TestClient(create_app(intake))
+        result=client.post(self.base+"/sprints/start-from-git",json=self.head,headers=self.headers)
+        self.assertEqual(result.status_code,201,result.text)
+        self.assertEqual(len(result.json()["initial_assignment_ids"]),2)
+        with store.connect() as c:
+            entries=c.execute("SELECT phase,spec_json FROM attempts").fetchall()
+            self.assertEqual(len(entries),1)
+            self.assertEqual(entries[0]["phase"],"ready")
+            self.assertEqual(json.loads(entries[0]["spec_json"])["job"],"cluster-probe")
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM v3_workflow_due").fetchone()[0],1)
+
+    def test_secret_on_unrelated_git_branch_blocks_entire_admission(self):
+        self.f.git("checkout","-b","unrelated",cwd=self.f.source)
+        (self.f.source/"fixture-secret.txt").write_text("ghp_"+"A"*36)
+        self.f.git("add",".",cwd=self.f.source)
+        self.f.git("commit","-m","synthetic credential",cwd=self.f.source)
+        self.f.git("push",str(self.f.remote),"unrelated",cwd=self.f.source)
+        ident=self.stage()
+        result=self.activate(ident)
+        self.assertEqual(result.status_code,409,result.text)
+        self.assertEqual(result.json()["detail"]["error"],"CLUSTER_GIT_HISTORY_SECRET_BLOCKED")
+        self.assertNotIn("ghp_",result.text)
+        self.assertEqual(self.counts(),[0,0,0])
 
     def test_portable_snapshot_includes_pending_and_started_receipts(self):
         from nginx_qa.managed_v3_cluster_transfer import export_snapshot

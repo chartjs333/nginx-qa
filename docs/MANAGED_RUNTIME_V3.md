@@ -1222,7 +1222,7 @@ rejected rather than silently launching v2 on a controller.
 1. Copy `deploy/cluster/intake/intake.example.json` to a private directory
    as `intake.json`. Set a unique, strong random operator credential per
    project (only its SHA-256 is stored in this file); set the allowed
-   repository aliases and their trusted HTTPS/SSH transport addresses.
+   repository aliases and their trusted HTTPS/SSH transport addresses (no plaintext HTTP or git protocol).
    Each replica must use the same config. For private Git repositories
    set an `env:NAME` credential reference and supply the existing Git
    credential-provider JSON in that environment variable using a private
@@ -1244,7 +1244,9 @@ rejected rather than silently launching v2 on a controller.
    Open `http://127.0.0.1:8027/` locally, or expose it through your
    authenticated TLS operator reverse proxy / load balancer. Never
    publish the internal application port directly. Supply the project
-   phone and operator key, upload the JSON below, and click **Запустить**.
+   phone and operator key, upload the JSON below, and click **Запустить**, or use **Загрузить и запустить** to activate in
+   one confirmed request. If uploading the managed manifest itself, enter
+   its approved repository alias, ref, path and stable request key.
    Credentials are not saved in browser storage. Use a bounded private
    `intake-work` volume, resource limits, and the existing shared-artifact
    quota; the scratch free-space reserve is checked before preparation.

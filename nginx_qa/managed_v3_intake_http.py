@@ -21,7 +21,7 @@ from .managed_import import ManagedImportError, _strict_json_object
 from .managed_runtime_v3 import RuntimeStore, read_json, digest
 from .managed_v3_agent import AgentProtocol
 from .managed_v3_cluster_db import ClusterUnavailable
-from .managed_v3_intake import Intake, PHONE, REQUEST_ID, error
+from .managed_v3_intake import Intake, PHONE, REQUEST_ID, error, safe_issues
 
 MAX_BODY=1024*1024
 SECURITY={"Cache-Control":"no-store","X-Content-Type-Options":"nosniff",
@@ -171,8 +171,12 @@ def create_app(intake,telegram=None):
     async def managed_error(request,exc):
         # Transport public contract exposes stable codes only; the full v2
         # preflight envelope may contain private local paths.
-        return reply({"detail":{"error":exc.code,"correlation_id":exc.envelope["detail"]["correlation_id"],
-            "phase":exc.envelope["detail"].get("phase","VALIDATE")}},exc.http_status)
+        detail={"error":exc.code,"correlation_id":exc.envelope["detail"]["correlation_id"],
+                "phase":exc.envelope["detail"].get("phase","VALIDATE")}
+        issues=safe_issues(exc)
+        if issues:
+            detail["issues"]=issues
+        return reply({"detail":detail},exc.http_status)
 
     @app.exception_handler(ClusterUnavailable)
     @app.exception_handler(FileLockTimeout)
@@ -290,7 +294,7 @@ def create_app(intake,telegram=None):
     return app
 
 
-HTML='''<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>nginx-qa · Спринты кластера</title><link rel="stylesheet" href="/ui.css"><main><h1>Спринты кластера</h1><section><label>Телефон проекта<input id="project" required inputmode="numeric" maxlength="4" placeholder="9002"></label><label>Ключ оператора<input id="token" type="password" autocomplete="off"></label><button id="refresh">Обновить</button></section><section><h2>Загрузить спринт из Git</h2><label>JSON c repository_id, ref, manifest_path и idempotency_key<input id="file" type="file" accept=".json,application/json"></label><button id="upload">Загрузить</button><p id="status" role="status"></p></section><h2>Ожидающие спринты</h2><div id="pending"></div><h2>История кластера</h2><div id="history"></div></main><script src="/ui.js" defer></script></html>'''
+HTML='''<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>nginx-qa · Спринты кластера</title><link rel="stylesheet" href="/ui.css"><main><h1>Спринты кластера</h1><section><label>Телефон проекта<input id="project" required inputmode="numeric" maxlength="4" placeholder="9002"></label><label>Ключ оператора<input id="token" type="password" autocomplete="off"></label><button id="refresh">Обновить</button></section><section><h2>Загрузить спринт из Git</h2><label>JSON c repository_id, ref, manifest_path и idempotency_key<input id="file" type="file" accept=".json,application/json"></label><details><summary>Если файл — сам Git-манифест спринта</summary><label>Алиас репозитория<input id="repo" placeholder="main"></label><label>Git ref<input id="ref" placeholder="refs/heads/main"></label><label>Путь манифеста в Git<input id="manifest" placeholder="orchestration/sprint.json"></label><label>Уникальный ключ запроса (сохраните для повтора)<input id="key" maxlength="200"></label></details><button id="upload">Загрузить</button> <button id="uploadStart">Загрузить и запустить</button><p id="status" role="status"></p></section><h2>Ожидающие спринты</h2><div id="pending"></div><h2>История кластера</h2><div id="history"></div></main><script src="/ui.js" defer></script></html>'''
 CSS='''*{box-sizing:border-box}body{font:16px system-ui,sans-serif;background:#f3f5f9;color:#19212e;margin:0}main{max-width:920px;margin:3rem auto;padding:0 1.5rem}h1{font-size:2rem;margin:0 0 1.8rem}h2{font-size:1.15rem;margin:1.5rem 0 .8rem}section,.row{background:white;border:1px solid #dce1e9;padding:1.2rem;border-radius:10px;margin-bottom:.7rem}label{display:block;margin-bottom:1rem}input{display:block;width:100%;margin-top:.4rem;padding:.65rem;border:1px solid #a6afbc;border-radius:5px;font:inherit}button{background:#214b85;color:white;border:0;border-radius:5px;padding:.65rem 1rem;cursor:pointer;font:inherit}button:disabled{opacity:.5;cursor:default}.row{display:flex;justify-content:space-between;gap:1rem;align-items:center;overflow-wrap:anywhere}.row span{min-width:0}#status{min-height:1.5rem;color:#234d84}@media(max-width:560px){main{margin:1.2rem auto}.row{flex-direction:column;align-items:flex-start}}'''
 JS='''"use strict";
 const $=id=>document.getElementById(id);const status=t=>{$("status").textContent=t;};
@@ -299,7 +303,9 @@ async function api(path,method="GET",payload){const headers={"Authorization":"Be
 function row(parent,text,action){const div=document.createElement("div");div.className="row";const span=document.createElement("span");span.textContent=text;div.append(span);if(action){const b=document.createElement("button");b.textContent="Запустить";b.onclick=()=>run(async()=>{if(!confirm("Активировать спринт в кластере?"))return;b.disabled=true;await action();await refresh();});div.append(b);}parent.append(div);}
 async function refresh(){const base=route(),p=await api(base+"/pending-sprints"),h=await api(base+"/sprints");$("pending").replaceChildren();$("history").replaceChildren();for(const s of p.sprints){row($("pending"),s.manifest_path+" · "+s.ref+" · "+s.status+(s.error?" · "+s.error.body.detail.error:""),["pending","activating"].includes(s.status)?()=>api(base+"/pending-sprints/"+s.id+"/start","POST"):null);}for(const s of h.sprints)row($("history"),s.id+" · "+s.status);status("Список обновлён");}
 async function run(fn){try{await fn();}catch(e){status(e.message);}}
-$("refresh").onclick=()=>run(refresh);$("upload").onclick=()=>run(async()=>{const f=$("file").files[0];if(!f||f.size>1048576)throw Error("Выберите JSON до 1 МБ");const payload=JSON.parse(await f.text());await api(route()+"/pending-sprints","POST",payload);$("file").value="";await refresh();status("Спринт сохранён. Нажмите «Запустить».");});'''
+$("refresh").onclick=()=>run(refresh);
+async function upload(start){const f=$("file").files[0];if(!f||f.size>1048576)throw Error("Выберите JSON до 1 МБ");let payload=JSON.parse(await f.text());if(payload.sprint_type==="managed_workspace_v1"){const request={repository_id:$("repo").value,ref:$("ref").value,manifest_path:$("manifest").value,idempotency_key:$("key").value};if(Object.values(request).some(v=>!v))throw Error("Укажите Git-источник и ключ запроса");payload={request,manifest:payload};}if(start&&!confirm("Загрузить и активировать спринт?"))return;const value=await api(route()+(start?"/sprints/start-from-git":"/pending-sprints"),"POST",payload);$("file").value="";await refresh();status(start?"Спринт активирован: "+value.sprint_id:"Спринт сохранён. Нажмите «Запустить».");}
+$("upload").onclick=()=>run(()=>upload(false));$("uploadStart").onclick=()=>run(()=>upload(true));'''
 
 
 def main():
