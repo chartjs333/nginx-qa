@@ -20,13 +20,15 @@ from nginx_qa.managed_runtime_v3 import file_digest
 from nginx_qa.managed_v3_publication import publish, remote_env, remote_git, PublicationConflict
 
 
-def run(url, config, denied_config=None):
+def run(url, config, denied_config=None, *, peer=None):
     repository = canonical_remote_from_address(url)
     if not repository:
         raise ValueError("invalid staging repository URL")
     branch = "nginxqa-smoke/" + secrets.token_hex(12)
     ref = "refs/heads/" + branch
     config = {"url": url, "allow_create": True, **config}
+    if peer is not None and canonical_remote_from_address(peer.get("url")) != repository:
+        raise ValueError("peer transport must identify the same staging repository")
     with git_tempdir(prefix="v3-external-smoke-") as repo:
         git(repo, "init", "--initial-branch=fixture", "--template=")
         env = dict(git_env(), GIT_AUTHOR_NAME="QA smoke", GIT_AUTHOR_EMAIL="qa@example.invalid",
@@ -63,13 +65,17 @@ def run(url, config, denied_config=None):
         def remote(*args, conf=config):
             with remote_env(repository, conf) as (address, auth):
                 return remote_git(repo, *args, "--", address, ref, env=auth).stdout.decode().strip()
+        def observed(expected):
+            if remote("ls-remote", "--heads") != expected:
+                raise RuntimeError("remote commit mismatch")
+            if peer is not None and remote("ls-remote","--heads",conf=peer) != expected:
+                raise RuntimeError("cross-transport repository mismatch")
         # Do not attempt cleanup unless the initial absence of this unique
         # branch has been established. In particular, a failed authentication
         # or pre-existing ref must not be reinterpreted as our own creation.
         absent=False
         try:
-            if remote("ls-remote", "--heads"):
-                raise RuntimeError("generated smoke branch exists")
+            observed("")
             absent=True
             # An invalid/read-only credential must never succeed in publishing.
             if denied_config is not None:
@@ -83,8 +89,7 @@ def run(url, config, denied_config=None):
                     raise RuntimeError("negative credential unexpectedly could publish")
             publish(row,bundle,config)
             publish(row,bundle,config)   # accepted push / lost ACK retry
-            if remote("ls-remote", "--heads") != second + "\t" + ref:
-                raise RuntimeError("remote commit mismatch")
+            observed(second + "\t" + ref)
             third = commit("publication smoke third revision\n")
             bundle.unlink()
             git(repo,"bundle","create",str(bundle),"HEAD")
@@ -97,22 +102,20 @@ def run(url, config, denied_config=None):
                 raise RuntimeError("stale lease was not rejected")
             advanced = {**stale,"expected":second}
             publish(advanced,bundle,config)
-            if remote("ls-remote","--heads") != third + "\t" + ref:
-                raise RuntimeError("remote fast-forward mismatch")
+            observed(third + "\t" + ref)
             return {"transport":url.split(":",1)[0], "push":True, "retry":True,
                     "conflict":True, "fast_forward":True, "network_failure":True,"access_denial":denied_config is not None}
         finally:
-            observed = remote("ls-remote","--heads") if absent else ""
+            existing_ref = remote("ls-remote","--heads") if absent else ""
             # Never delete another writer's branch, even if our attempt failed.
-            if observed:
-                current = observed.split()[0]
+            if existing_ref:
+                current = existing_ref.split()[0]
                 if current not in {first,second,locals().get("third")}:
                     raise RuntimeError("smoke branch changed externally; manual cleanup required")
                 with remote_env(repository, config) as (address, auth):
                     remote_git(repo, "push", "--force-with-lease="+ref+":"+current,
                                "--", address, ":"+ref, env=auth)
-                if remote("ls-remote","--heads"):
-                    raise RuntimeError("smoke branch cleanup was not verified")
+                observed("")
 
 
 def main():

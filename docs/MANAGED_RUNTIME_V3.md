@@ -559,3 +559,29 @@ Release remains blocked until the current candidate has passed the complete
 matrix, Server Edition/Docker and staging transport qualification, all
 remaining legacy import/repair operations, full protocol compatibility and
 scope governance flows. No merge into main is implied by qualification.
+
+### Self-contained Docker staging
+
+When no external provider is configured, run:
+
+```sh
+bash tools/run_managed_publication_docker.sh
+```
+
+The command builds a disposable test image, creates a private internal Docker
+network, starts a dedicated Git Smart HTTPS/OpenSSH server in one container
+and runs the production publisher from a separate client container. The
+same bare Git repository is accessed via default HTTPS and SSH ports; each
+published revision and cleanup is checked through the other transport.
+A seeded main ref must remain byte-identical. A fresh test CA, server host
+key, write/read-only tokens and SSH keys are provisioned; server and client
+credential mounts are separate and read-only, no host ports are exposed.
+Invalid credentials and trust material are also rejected. The server,
+network, image and temporary credentials are discarded on exit. GitHub
+Actions runs the same script in **Managed v3 isolated Docker Git staging**.
+
+This is a real cross-container protocol test, not a provider-specific
+integration qualification. It does not certify the production Git provider's
+account permissions, branch protection, SSH policy, TLS trust chain, or
+external network route. The protected external workflow remains available
+for final deployment-specific qualification.

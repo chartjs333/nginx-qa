@@ -15,6 +15,8 @@ def audit(reports, required=("ubuntu-latest","windows-2022"), supplemental="post
     for report in reports:
         groups[report["environment"]].append(report)
     commits={report["commit"] for report in reports}
+    if set(groups)!=set((*required,supplemental)):
+        raise ValueError("unexpected or missing regression environments")
     if len(commits)!=1 or None in commits:
         raise ValueError("reports must identify the same exact commit")
     expected=None
@@ -27,6 +29,8 @@ def audit(reports, required=("ubuntu-latest","windows-2022"), supplemental="post
         shard_count=group[0]["shards"]
         if len(group)!=shard_count or {r["shard"] for r in group}!=set(range(shard_count)):
             raise ValueError(f"missing or duplicate shards: {environment}")
+        if any(r["shards"]!=shard_count or r["discovered"]!=group[0]["discovered"] for r in group):
+            raise ValueError(f"inconsistent shard metadata: {environment}")
         if len({r["discovery_sha256"] for r in group})!=1:
             raise ValueError(f"discovery changed among shards: {environment}")
         ids=Counter()
@@ -38,6 +42,8 @@ def audit(reports, required=("ubuntu-latest","windows-2022"), supplemental="post
             ids.update(selected)
             if r["tests_run"]!=len(selected):
                 raise ValueError(f"test execution count mismatch: {environment}/{r['shard']}")
+            if Counter(o["id"] for o in r["outcomes"])!=Counter(selected):
+                raise ValueError(f"test outcome inventory mismatch: {environment}/{r['shard']}")
             for outcome in r["outcomes"]:
                 if outcome["outcome"]=="passed":
                     passed[outcome["id"]]+=1
@@ -45,7 +51,8 @@ def audit(reports, required=("ubuntu-latest","windows-2022"), supplemental="post
                     skips.append({"environment":environment,**outcome})
                 else:
                     raise ValueError(f"non-passing outcome: {environment}/{outcome['id']}")
-        if sum(ids.values())!=group[0]["discovered"] or passed-ids:
+        if (sum(ids.values())!=group[0]["discovered"] or passed-ids
+                or sha(sorted(ids.elements()))!=group[0]["discovery_sha256"]):
             raise ValueError(f"discovery or results mismatch: {environment}")
         if environment in required:
             if expected is None:

@@ -33,3 +33,8 @@
 !native/managed_supervisor.cpp
 !native/managed_pool.cpp
 !native/managed_pool_protocol.hpp
+# Ephemeral Git staging fixture; only reviewed code, never credentials or data.
+!Dockerfile.publication-staging
+!tools/smoke_managed_publication_external.py
+!tools/smoke_managed_publication_local.py
+!tools/smoke_managed_publication_docker.py

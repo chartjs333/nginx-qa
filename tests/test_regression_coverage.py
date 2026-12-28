@@ -4,7 +4,7 @@ from tools.audit_regression_coverage import audit, sha
 
 def report(env,ids,outcomes):
     return {"commit":"fixture","environment":env,"shard":0,"shards":1,"selected":len(ids),
-            "discovered":len(ids),"selected_ids":ids,"discovery_sha256":sha(ids),"shard_sha256":sha(ids),
+            "discovered":len(ids),"selected_ids":ids,"discovery_sha256":sha(sorted(ids)),"shard_sha256":sha(ids),
             "success":True,"tests_run":len(ids),"outcomes":[{"id":t,"outcome":v} for t,v in zip(ids,outcomes)]}
 
 
@@ -31,3 +31,16 @@ class CoverageAuditTests(unittest.TestCase):
         reports[1]["shard_sha256"]="wrong"
         with self.assertRaises(ValueError):
             audit(reports)
+
+    def test_duplicate_missing_and_fabricated_skip_are_rejected(self):
+        ids=["a","b"]
+        a=report("ubuntu-latest",ids,["passed","passed"])
+        b=report("windows-2022",ids,["passed","passed"])
+        c=report("postgres-redis",["a"],["passed"])
+        a["outcomes"][0]["id"]="b"
+        with self.assertRaises(ValueError):
+            audit([a,b,c])
+        a=report("ubuntu-latest",ids,["passed","passed"])
+        a["discovery_sha256"]=sha(["a","a"])
+        with self.assertRaises(ValueError):
+            audit([a,b,c])

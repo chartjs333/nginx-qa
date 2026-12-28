@@ -93,6 +93,12 @@ class NativeProtocolTests(unittest.TestCase):
 
     def test_discovery_delivery_ack_nack_renew_and_restart(self):
         with self.client() as api:
+            alias=self.project
+            for identifier in (alias,"%20"+alias+"%20"):
+                for suffix in ("pending-sprints/proposal/start","agents/import","sprints/start-from-git"):
+                    self.assertEqual(api.post("/api/v1/projects/"+identifier+"/"+suffix).status_code,409)
+                self.assertEqual(api.post(self.whoami().replace("/"+alias+"/","/"+identifier+"/"),headers=self.headers()).status_code,200)
+            self.assertEqual(api.post("/api/v1/projects/unmanaged/pending-sprints/proposal/start").headers["x-nginx-qa-v3-unmanaged"],"1")
             self.assertEqual(api.post(self.url,json=self.discovery).status_code,403)
             self.assertEqual(api.post(self.url,json={**self.discovery,"project_id":"wrong"},headers=self.headers()).status_code,409)
             self.assertEqual(api.post(self.url,json=self.discovery,headers=self.headers("2891")).status_code,404)

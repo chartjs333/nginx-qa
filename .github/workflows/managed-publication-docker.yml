@@ -1,0 +1,27 @@
+name: Managed v3 isolated Docker Git staging
+on:
+  push:
+    branches: [codex/native-registry-read-index]
+    paths:
+      - "Dockerfile.publication-staging"
+      - ".dockerignore"
+      - "nginx_qa/managed_*"
+      - "tools/smoke_managed_publication*.py"
+      - "tools/run_managed_publication_docker.sh"
+      - ".github/workflows/managed-publication-docker.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  isolated-staging:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Qualify publication to a dedicated private Docker Git server
+        run: bash tools/run_managed_publication_docker.sh

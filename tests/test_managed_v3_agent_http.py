@@ -34,6 +34,14 @@ class AgentHTTPTests(legacy.ManagedImportFixture):
             self.assertNotIn("expected_root",identity.json()["workspace"])
             self.assertEqual(api.post(uri("2864","unknown")).headers["x-nginx-qa-v3-unmanaged"],"1")
             self.assertEqual(api.post("/api/v1/sprints/"+sprint+"/repair",json={}).status_code,409)
+            # The legacy project resolver trims and decodes its project path.
+            # Unsupported alternate activation routes must not fall through.
+            for project in (self.project_id, "%20"+self.project_id+"%20"):
+                self.assertEqual(api.post(f"/api/v1/projects/{project}/pending-sprints/proposal/start").status_code,409)
+                self.assertEqual(api.post(f"/api/v1/projects/{project}/agents/import").status_code,409)
+                self.assertEqual(api.post(f"/api/v1/projects/{project}/sprints/start-from-git").status_code,409)
+                self.assertEqual(api.post(uri("2864",project),headers=headers("2864")).status_code,200)
+            self.assertEqual(api.post("/api/v1/projects/unknown/pending-sprints/proposal/start").headers["x-nginx-qa-v3-unmanaged"],"1")
             self.assertEqual(api.get(f"/api/v1/projects/{self.project_id}/assignments/{aid}/effective-scope",headers=headers("2864")).status_code,404)
             self.assertEqual(api.post("/api/v1/agents/whoami/repository",json={"git_address":"https://"+self.canonical_remote+".git"}).status_code,403)
             self.assertEqual(api.post("/api/v1/agents/whoami/repository",json={"git_address":"https://example.invalid/unknown/repo.git"}).headers["x-nginx-qa-v3-unmanaged"],"1")

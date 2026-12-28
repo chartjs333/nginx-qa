@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import socket
+from urllib.parse import unquote
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -19,7 +20,7 @@ from .legacy_scope_control import LegacyScopeControlError
 
 ROUTE = "/api/v1/projects/{project}/agents/{phone}/whoami"
 MATCH = re.compile(r"/api/v1/projects/[^/]+/agents/[^/]+/whoami\Z")
-PROJECT_GUARD = re.compile(r"/api/v1/projects/([^/]+)/(?:assignments/[^/]+/(?:effective-scope(?:/ack)?|scope-request-context)|sprints/(?:start-from-git|[^/]+/(?:scope-amendments(?:/[^/]+)?|scope-requests(?:/[^/]+)*)))\Z")
+PROJECT_GUARD = re.compile(r"/api/v1/projects/([^/]+)/(?:pending-sprints/[^/]+/start|agents/import|assignments/[^/]+/(?:effective-scope(?:/ack)?|scope-request-context)|sprints/(?:start-from-git|[^/]+/(?:scope-amendments(?:/[^/]+)?|scope-requests(?:/[^/]+)*)))\Z")
 SPRINT_GUARD = re.compile(r"/api/v1/sprints/([^/]+)/repair\Z")
 REPOSITORY_ROUTE = "/api/v1/agents/whoami/repository"
 DELIVERY_ROUTE = "/api/v1/queue-deliveries/{action}"
@@ -39,7 +40,7 @@ def create_app(protocol):
                 return JSONResponse({"error":"MANAGED_FORWARD_BODY_TOO_LARGE"},413)
             raw.extend(chunk)
         try:
-            response=await asyncio.to_thread(protocol.submit,project,phone,bytes(raw),request.headers.get(ROLE_TOKEN_HEADER,""))
+            response=await asyncio.to_thread(protocol.submit,unquote(project).strip(),phone,bytes(raw),request.headers.get(ROLE_TOKEN_HEADER,""))
             if response is None:
                 return JSONResponse({},404,headers={NOT_MANAGED:"1"})
             return JSONResponse(response,headers={"Cache-Control":"private, no-store"})
@@ -78,7 +79,7 @@ def create_app(protocol):
                 return JSONResponse({"error":"SCOPE_ACK_TOO_LARGE"},413)
             raw.extend(chunk)
         try:
-            result=await asyncio.to_thread(protocol.scope,project,assignment,bytes(raw),
+            result=await asyncio.to_thread(protocol.scope,unquote(project).strip(),assignment,bytes(raw),
                 request.headers.get(ROLE_TOKEN_HEADER,""),acknowledge=request.method=="POST")
             if result is None:
                 return JSONResponse({},404,headers={NOT_MANAGED:"1"})
@@ -100,7 +101,7 @@ def create_app(protocol):
         known=False
         with protocol.store.connect() as c:
             if project:
-                known=bool(c.execute("SELECT 1 FROM sprints WHERE project=? LIMIT 1",(project[1],)).fetchone())
+                known=bool(c.execute("SELECT 1 FROM sprints WHERE project=? LIMIT 1",(unquote(project[1]).strip(),)).fetchone())
             elif sprint:
                 known=bool(c.execute("SELECT 1 FROM sprints WHERE sprint=? LIMIT 1",(sprint[1],)).fetchone())
         if known:

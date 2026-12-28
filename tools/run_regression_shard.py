@@ -93,7 +93,7 @@ def main() -> int:
         "shard": args.index,
         "shards": args.shards,
         "selected": selected.countTestCases(),
-        "discovery_sha256": hashlib.sha256("\n".join(ids).encode()).hexdigest(),
+        "discovery_sha256": hashlib.sha256("\n".join(sorted(ids)).encode()).hexdigest(),
         "shard_sha256": hashlib.sha256("\n".join(selected_ids).encode()).hexdigest(),
     }
     print(json.dumps(metadata),flush=True)
