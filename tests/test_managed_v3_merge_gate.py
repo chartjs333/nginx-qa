@@ -55,7 +55,7 @@ class MergeGateTests(unittest.TestCase):
         self.repo=self.root/"repo"
         self.repo.mkdir()
         git(self.repo,"init","--initial-branch=base","--template=")
-        (self.repo/"shared.txt").write_text("base\n")
+        (self.repo/"shared.txt").write_bytes(b"base\n")
         git(self.repo,"add",".")
         git(self.repo,"commit","-m","base",env=self.env)
         self.base=git(self.repo,"rev-parse","HEAD").stdout.decode().strip()
