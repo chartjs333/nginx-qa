@@ -747,7 +747,9 @@ The model may propose whole-file replacements, not shell commands, new or
 deleted paths, symlinks, submodules, file mode changes or arbitrary commits.
 Secret scanning, size/path validation, ancestry, immutable bundle installation
 and marker checks are enforced again by the controller. Only the controller
-creates a new **unverified** commit. A new independent native verification
+creates a new **unverified** merge commit with the original ordered parents;
+unresolved seeds and rejected candidates remain private archived artifacts,
+not ancestors of the accepted history. A new independent native verification
 and two fresh reviews are required after *every* proposed repair, even if
 an earlier candidate received one approval.
 

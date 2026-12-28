@@ -99,6 +99,12 @@ class AIGateTests(unittest.TestCase):
         self.assertFalse(list(self.outbox.glob("*.claim")))
         with bundle_repo(self.f.store.artifacts/(third["artifact"]+".bundle"),head=third["head"]) as (repo,_):
             self.assertEqual(git(repo,"show",third["head"]+":shared.txt").stdout,b"left and right, candidate round 2\n")
+            self.assertEqual(git(repo,"rev-list","--parents","-n","1",third["head"]).stdout.decode().split(),
+                             [third["head"],*gate["parents"]])
+            # Neither the unresolved seed nor an earlier rejected proposal
+            # becomes reachable from the final merge's Git history.
+            for rejected in (gate["head"],first["head"],second["head"]):
+                self.assertEqual(git(repo,"cat-file","-t",rejected,allowed=(0,128)).returncode,128)
             for parent in gate["parents"]:
                 git(repo,"merge-base","--is-ancestor",parent,third["head"])
 

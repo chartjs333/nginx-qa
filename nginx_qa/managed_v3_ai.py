@@ -215,13 +215,20 @@ def apply(store, gate, response):
         env=dict(git_env(),GIT_AUTHOR_NAME="nginx-qa AI proposal",GIT_AUTHOR_EMAIL="integration@nginxqa.invalid",
                  GIT_COMMITTER_NAME="nginx-qa AI proposal",GIT_COMMITTER_EMAIL="integration@nginxqa.invalid",
                  GIT_AUTHOR_DATE="2000-01-01T00:00:00+00:00",GIT_COMMITTER_DATE="2000-01-01T00:00:00+00:00")
-        commit=git(repo,"commit-tree",tree,"-p",head,"-m","Unverified AI merge proposal "+req["id"],env=env).stdout.decode().strip()
+        # The new candidate points directly to the original ordered Git
+        # parents. Unresolved seeds and rejected attempts are private artifacts,
+        # not ancestors of the eventually published integration.
+        _require(len(set(req["parents"]))==len(req["parents"]),"AI requires distinct integration parents")
+        parent_args=[arg for parent in req["parents"] for arg in ("-p",parent)]
+        commit=git(repo,"commit-tree",tree,*parent_args,"-m","Unverified AI merge proposal "+req["id"],env=env).stdout.decode().strip()
+        _require(git(repo,"rev-list","--parents","-n","1",commit).stdout.decode().split()==[commit,*req["parents"]],
+                 "AI proposal parent identity mismatch")
         git(repo,"update-ref","refs/heads/result",commit)
         git(repo,"symbolic-ref","HEAD","refs/heads/result")
         with tempfile.TemporaryDirectory(prefix="ai-proposal-",dir=store.scratch) as tmp:
             bundle=Path(tmp)/"proposal.bundle"
             git(repo,"bundle","create",str(bundle),"HEAD")
-            return install_bundle(store,bundle,source_commit=head)
+            return install_bundle(store,bundle,source_commit=req["parents"][0])
 
 
 class NoRedirect(HTTPRedirectHandler):

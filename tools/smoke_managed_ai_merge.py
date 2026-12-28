@@ -65,6 +65,15 @@ def main():
                 cli("submit-review",project,sprint,r["assignment_id"],r["reviewer_id"],"APPROVE")
             poll(lambda:status()["merge_gates"][0]["phase"]=="dispatched")
             assert all(t["status"]=="consumed" for t in status()["tokens"])
+            compose("exec","-T","managed-v3","python","-c",
+                "import sys; from pathlib import Path; from nginx_qa.managed_v3_publication import bundle_repo; "
+                "from nginx_qa.managed_git_safety import git; "
+                "artifact,head,*parents=sys.argv[1:]; "
+                "ctx=bundle_repo(Path('/managed-artifacts')/(artifact+'.bundle'),head=head); "
+                "repo,_=ctx.__enter__(); "
+                "assert git(repo,'rev-list','--parents','-n','1',head).stdout.decode().split()==[head,*parents]; "
+                "assert b'intermediate = x + 1' in git(repo,'show',head+':calculation.py').stdout; "
+                "ctx.__exit__(None,None,None)",final["artifact"],final["head"],*final["parents"])
             failed_gen=final["repair_history"][0]["failed_generation"]
             receipt=next(a for a in cli("status",project,sprint)["execution"] if a["generation"]==failed_gen)
             assert receipt["phase"]=="failed"
