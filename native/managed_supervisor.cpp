@@ -257,6 +257,19 @@ struct Service {
         require(incarnation.size()==32 && incarnation.find_first_not_of("0123456789abcdef")==std::string::npos,
                 "invalid executor identity");
     }
+    bool collected_generation(const std::string& generation) const {
+        const fs::path gate=env("NGINX_QA_MANAGED_RESULT_ROOT","/managed-results");
+        if (!identifier(generation)) return false;
+        Fd fd(open(gate.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC));
+        if(fd.fd<0)return false;
+        struct stat st{};
+        if(fstatat(fd.fd,(generation+".collected").c_str(),&st,AT_SYMLINK_NOFOLLOW)!=0)return false;
+        if(!S_ISREG(st.st_mode)||st.st_nlink!=1)return false;
+#ifndef SUPERVISOR_TEST
+        if(st.st_uid!=0||st.st_gid!=control_gid||(st.st_mode&0777)!=0640)return false;
+#endif
+        return true;
+    }
     void bind_work_volume() {
         if (!managed_only) return;
         const auto marker=work_dir/".executor-id";
@@ -284,8 +297,13 @@ struct Service {
         for(const auto& entry:fs::directory_iterator(work_dir)) {
             const auto path=entry.path();
             if(path==marker)continue;
-            require(identifier(path.filename().string())&&lstat(path.c_str(),&st)==0&&
-                S_ISDIR(st.st_mode)&&(st.st_mode&0777)==0700&&state.phase!="idle","orphan executor workspace");
+            const auto name=path.filename().string();
+            auto rc=lstat(path.c_str(),&st);
+            // A terminal archived generation may be removed concurrently
+            // by GC. Only an authoritative tombstone excuses disappearance.
+            if(rc!=0&&errno==ENOENT&&collected_generation(name))continue;
+            require(identifier(name)&&rc==0&&S_ISDIR(st.st_mode)&&
+                (st.st_mode&0777)==0700&&state.phase!="idle","orphan executor workspace");
 #ifndef SUPERVISOR_TEST
             if(st.st_uid==0&&st.st_gid==0) {
                 require(path.filename()==state.generation&&state.managed()&&fs::is_empty(path),

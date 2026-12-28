@@ -341,8 +341,12 @@ def main():
             cursor,count=collect_batch(root,artifacts,work,results,cursor,delay=delay)
             snapshot=quota_snapshot(root,work,results,stop=adapter.stop)
             snapshot["collected"]=count
-        except (OSError,sqlite3.Error,ValueError,RuntimeError):
-            snapshot={"at":time.time(),"ready":False,"error":"GC_OR_QUOTA_STATE_UNAVAILABLE"}
+        except (OSError,sqlite3.Error,ValueError,RuntimeError) as exc:
+            # Log only the exception class / SQLite error name, never paths,
+            # repository data or potential credentials.
+            name=getattr(exc,"sqlite_errorname",type(exc).__name__)
+            snapshot={"at":time.time(),"ready":False,"error":"GC_OR_QUOTA_STATE_UNAVAILABLE","kind":name}
+            print("GC admission suspended:",name,flush=True)
         temporary=out.with_suffix(".tmp")
         with temporary.open("w",encoding="utf-8") as f:
             json.dump(snapshot,f)

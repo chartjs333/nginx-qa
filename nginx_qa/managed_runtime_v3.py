@@ -949,22 +949,30 @@ def main():
     else:
         config = read_json(args.config) if args.config else {}
         last_gc=0.0
-        while True:
-            if args.command == "publish":
-                result = {"processed":publish_once(store,config)}
-            else:
-                result = {"reconciled":store.dispatch_once(),
-                          "workflow":workflow.reconcile(store,config,args.results)}
-                if time.monotonic()-last_gc>=60:
-                    from .managed_v3_storage import collect_orphans
-                    try:
-                        result["orphan_artifacts_collected"]=collect_orphans(store)
-                    except (OSError,ValueError,sqlite3.Error,RuntimeError):
-                        result["artifact_gc_error"]="ARTIFACT_GC_DEFERRED"
-                    last_gc=time.monotonic()
-            if not args.loop:
-                break
-            time.sleep(1)
+        # In WAL mode SQLite unlinks -wal/-shm when the final connection
+        # closes. A separate read-only mounted watchdog cannot recreate them.
+        # Keep an idle connection (no open read/write transaction) while the
+        # controller is live; GC still reads committed snapshots only.
+        from contextlib import nullcontext
+        with store.connect() if args.command=="dispatch" and args.loop else nullcontext() as anchor:
+            if anchor is not None:
+                anchor.execute("SELECT 1 FROM attempts LIMIT 1").fetchall()
+            while True:
+                if args.command == "publish":
+                    result = {"processed":publish_once(store,config)}
+                else:
+                    result = {"reconciled":store.dispatch_once(),
+                              "workflow":workflow.reconcile(store,config,args.results)}
+                    if time.monotonic()-last_gc>=60:
+                        from .managed_v3_storage import collect_orphans
+                        try:
+                            result["orphan_artifacts_collected"]=collect_orphans(store)
+                        except (OSError,ValueError,sqlite3.Error,RuntimeError):
+                            result["artifact_gc_error"]="ARTIFACT_GC_DEFERRED"
+                        last_gc=time.monotonic()
+                if not args.loop:
+                    break
+                time.sleep(1)
     print(json.dumps(result, ensure_ascii=False))
 
 

@@ -207,6 +207,8 @@ jobs:
       - name: Show logs on failure
         if: failure()
         run: |
+          docker compose exec -T managed-v3-gc cat /gc-state/quota.json || true
+          docker compose logs --no-color --tail=100 managed-v3 managed-v3-gc executor-a executor-b supervisor-pool || true
           docker compose logs --no-color --tail=100
           COMPOSE_PROJECT_NAME=nginxqa-restored-ci docker compose logs --no-color --tail=100
           COMPOSE_PROJECT_NAME=nginxqa-fresh-ci docker compose logs --no-color --tail=100

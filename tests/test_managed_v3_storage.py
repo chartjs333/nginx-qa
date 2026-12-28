@@ -1,4 +1,5 @@
 """Storage policies on real files and SQLite; no fake production quota."""
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -10,7 +11,7 @@ from unittest.mock import patch
 
 from nginx_qa.managed_runtime_v3 import RuntimeStore
 from nginx_qa.managed_v3_storage import (admission_allowed, artifact_budget, collect_orphans, usage,
-                                         quota_snapshot, MIB)
+                                         quota_snapshot, database, MIB)
 
 
 class StorageTests(unittest.TestCase):
@@ -35,6 +36,24 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(collect_orphans(self.store,now=time.time(),grace=3600),1)
         self.assertFalse(old.exists())
         self.assertTrue(all(p.exists() for p in (recent,corrupt,unknown)))
+
+    @unittest.skipUnless(os.name=="posix","Linux read-only SQLite WAL")
+    def test_idle_connection_keeps_readonly_wal_available(self):
+        # The sidecar volume is read-only in Compose. An idle live writer
+        # connection makes WAL/SHM available without granting write access.
+        with self.store.connect() as anchor:
+            anchor.execute("SELECT 1 FROM attempts LIMIT 1").fetchall()
+            self.assertTrue(Path(str(self.store.path)+"-wal").is_file())
+            self.assertTrue(Path(str(self.store.path)+"-shm").is_file())
+            self.store.root.chmod(0o555)
+            try:
+                with closing(database(self.store.root)) as read:
+                    self.assertEqual(read.execute("SELECT COUNT(*) FROM attempts").fetchone()[0],0)
+                    with self.assertRaises(Exception) as exc:
+                        read.execute("DELETE FROM attempts")
+                    self.assertIn("readonly",str(exc.exception))
+            finally:
+                self.store.root.chmod(0o700)
 
     def test_artifact_admission_limit(self):
         with patch.dict(os.environ,{"NGINX_QA_ARTIFACT_QUOTA_BYTES":str(16*MIB),"NGINX_QA_STORAGE_RESERVE_BYTES":"0"}):
