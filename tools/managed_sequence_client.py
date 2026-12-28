@@ -28,7 +28,7 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 class SequentialClient:
-    def __init__(self, origin, launcher_key, repository, project, *, lease_seconds=300):
+    def __init__(self, origin, launcher_key, repository=None, project=None, *, lease_seconds=300):
         url=urlsplit(origin)
         if (not url.hostname or url.username or url.password or url.path not in ("","/")
                 or url.query or url.fragment or (url.scheme!="https" and
@@ -39,8 +39,12 @@ class SequentialClient:
         self.origin=origin.rstrip("/")
         self._key=launcher_key
         self._opener=build_opener(ProxyHandler({}),NoRedirect())
+        if (repository is None)!=(project is None):
+            raise ValueError("repository and project must both be specified or both be automatic")
+        self.automatic=project is None
         self.discovery={"git_address":repository,"project_id":project,"lease_seconds":lease_seconds}
         self._claim=None
+        self._lease_lost=False
 
     def _request(self,path,credential,payload=None,*,method="POST"):
         request=Request(self.origin+path,headers={"Content-Type":"application/json",ROLE_TOKEN_HEADER:credential},
@@ -58,7 +62,12 @@ class SequentialClient:
         """Recover the same uncompleted assignment even after a process restart."""
         # Use a fixed route and origin, not a URL supplied by a worker or reply.
         start=self._request("/api/v1/agents/whoami",self._key,method="GET")
-        if start.get("project_id")!=self.discovery["project_id"]:
+        if self.automatic:
+            if (not isinstance(start.get("git_address"),str) or not isinstance(start.get("project_id"),str)
+                    or type(start.get("cluster_lease_seconds")) is not int):
+                raise ValueError("pooled cluster identity required")
+            self.discovery.update(git_address=start["git_address"],project_id=start["project_id"])
+        elif start.get("project_id")!=self.discovery["project_id"]:
             raise ValueError("sequence project mismatch")
         claim=self._request("/api/v1/agents/whoami/repository",self._key,self.discovery)
         seq=claim["sequence"]
@@ -66,7 +75,48 @@ class SequentialClient:
                 or seq["phone"]!=claim["agent"]["phone"]):
             raise ValueError("sequence assignment mismatch")
         self._claim=claim
+        self._lease_lost=False
         return self.public_identity()
+
+    def heartbeat(self):
+        """Renew the current pooled host lease without exposing the launcher key."""
+        if not self.automatic or self._claim is None:
+            raise ValueError("no pooled launcher assignment")
+        try:
+            reply=self._request("/api/v1/agents/whoami",self._key,method="GET")
+            if (reply.get("project_id")!=self._claim["project_id"]
+                    or reply.get("cluster_session")!=self._claim["sequence"]["session"]):
+                raise ValueError("pooled identity moved")
+        except (ProtocolError,OSError,ValueError):
+            self._lease_lost=True
+            raise
+
+    def keepalive(self):
+        """Use with a trusted launcher around a long external agent call.
+        A failed heartbeat fences local result submission; the server also
+        checks lease expiry independently."""
+        from contextlib import contextmanager
+        import threading
+        @contextmanager
+        def active():
+            if not self.automatic:
+                yield
+                return
+            stop=threading.Event()
+            def maintain():
+                while not stop.wait(20):
+                    try:
+                        self.heartbeat()
+                    except (ProtocolError,OSError,ValueError):
+                        return
+            thread=threading.Thread(target=maintain,daemon=True)
+            thread.start()
+            try:
+                yield
+            finally:
+                stop.set()
+                thread.join(timeout=5)
+        return active()
 
     def public_identity(self):
         """Return the card for an untrusted worker, never either credential."""
@@ -80,6 +130,8 @@ class SequentialClient:
         return obj
 
     def _current(self,assignment):
+        if self._lease_lost:
+            raise ValueError("pooled launcher lease was lost; discard in-flight result")
         if self._claim is None or self._claim["active_task"]["id"]!=assignment:
             raise ValueError("worker result is not for the current assignment")
         return self._claim,self._claim["sequence"]["capability"]

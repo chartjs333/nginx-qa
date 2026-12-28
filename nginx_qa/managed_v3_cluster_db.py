@@ -160,6 +160,7 @@ class Authority:
             raw.execute("""CREATE TABLE v3_cluster_authority(singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                         authority TEXT NOT NULL)""")
             raw.execute("INSERT INTO v3_cluster_authority VALUES(1,%s)", (self.identity,))
+            raw.execute("CREATE TABLE v3_cluster_policy(name TEXT PRIMARY KEY,digest TEXT NOT NULL)")
             for body in FUNCTIONS:
                 raw.execute(body)
             yield Connection(raw, self.schema)
@@ -172,6 +173,33 @@ class Authority:
             raw.execute("SELECT pg_advisory_xact_lock(%s)", (self.key("placement" if placement else "authority"),))
             self.check(raw)
             yield Connection(raw, self.schema)
+
+    def pin(self,name,digest):
+        """Replicas must agree on the configured authority/policy. A different
+        revision is not automatically adopted during mixed deployments."""
+        with self.connect() as c:
+            c.execute("INSERT OR IGNORE INTO v3_cluster_policy VALUES(?,?)",(name,digest))
+            actual=c.execute("SELECT digest FROM v3_cluster_policy WHERE name=?",(name,)).fetchone()
+            if actual[0]!=digest:
+                raise ValueError("MANAGED_CLUSTER_POLICY_MISMATCH")
+
+    def reconfigure(self,name,old,new):
+        if name not in ("workflow","agent-auth","secret-scan","publication") or any(
+                not re.fullmatch(r"[0-9a-f]{64}",x) for x in (old,new)):
+            raise ValueError("invalid cluster policy replacement")
+        with self.lock("dispatch"),self.lock("publication"),self.connect() as c:
+            c.raw.execute("SELECT pg_advisory_xact_lock(%s)",(self.key("placement"),))
+            if c.execute("SELECT 1 FROM v3_cluster_runs WHERE phase NOT IN ('completed','failed','stopped')").fetchone():
+                raise ValueError("drain cluster executions before reconfiguration")
+            row=c.execute("SELECT digest FROM v3_cluster_policy WHERE name=?",(name,)).fetchone()
+            if not row or row[0]!=old:
+                raise ValueError("cluster policy changed")
+            c.execute("UPDATE v3_cluster_policy SET digest=? WHERE name=?",(new,name))
+            # Revocation also covers outstanding grants on a stopped replica.
+            c.execute("DELETE FROM v3_sequence_hosts")
+            c.execute("DELETE FROM v3_sequence_grants")
+            c.execute("""UPDATE v3_agent_deliveries SET status='expired' WHERE status='leased'
+                          AND receipt_hash IN (SELECT receipt_hash FROM v3_sequence_deliveries)""")
 
     @contextmanager
     def lock(self, purpose):

@@ -205,3 +205,64 @@ class ClusterTests(unittest.TestCase):
         good=self.node("good-host")
         self.assertEqual(good.tick(),0)
         self.assertEqual(self.adapter.reconcile(self.spec.generation)["phase"],"stopped")
+
+    def test_pooled_phone_launcher_expiry_and_new_role_grant(self):
+        import secrets
+        f=self.fixture
+        stage_agent_result(self.store,self.project,self.sprint,self.aid,f.bundle)
+        keys={worker:"seq."+secrets.token_urlsafe(32) for worker in ("physical-a","physical-b")}
+        sessions={"session":{"project":self.project,"sprint":self.sprint,"phones":["2864","2891","2892"],
+                             "workers":{name:hashlib.sha256(token.encode()).hexdigest() for name,token in keys.items()}}}
+        a=TestClient(create_app(AgentProtocol(self.store,{},self.root/"unused",sessions=sessions)))
+        b=TestClient(create_app(AgentProtocol(self.other,{},self.root/"unused",sessions=sessions)))
+        ha={ROLE_TOKEN_HEADER:keys["physical-a"]}
+        hb={ROLE_TOKEN_HEADER:keys["physical-b"]}
+        self.assertEqual(a.get("/api/v1/agents/whoami",headers=ha).status_code,200)
+        self.assertEqual(b.get("/api/v1/agents/whoami",headers=hb).status_code,404)
+        claim=a.post(f.url,json=f.discovery,headers=ha)
+        self.assertEqual(claim.status_code,200,claim.text)
+        old=claim.json()
+        oldcap={ROLE_TOKEN_HEADER:old["sequence"]["capability"]}
+        receipt={"id":self.aid,"receipt":old["delivery"]["receipt"]}
+        self.assertEqual(a.post("/api/v1/queue-deliveries/ack",json=receipt,headers=oldcap).status_code,200)
+        with self.authority.connect() as c:
+            c.execute("UPDATE v3_sequence_hosts SET expires=?",(db_now(c)-1,))
+        self.assertEqual(a.post(f.whoami(),json=f.result,headers=oldcap).status_code,403)
+        first=b.get("/api/v1/agents/whoami",headers=hb)
+        self.assertEqual(first.status_code,200,first.text)
+        self.assertEqual(first.json()["cluster_session"],"session")
+        second=b.post(f.url,json=f.discovery,headers=hb)
+        self.assertEqual(second.status_code,200,second.text)
+        new=second.json()
+        self.assertNotEqual(new["sequence"]["capability"],old["sequence"]["capability"])
+        self.assertTrue(new["execution_authorized"])
+        self.assertEqual(a.post(f.whoami(),json=f.result,headers=oldcap).status_code,403)
+        hc={ROLE_TOKEN_HEADER:new["sequence"]["capability"]}
+        self.assertEqual(b.post(f.whoami(),json=f.result,headers=hc).status_code,200)
+        next_claim=b.post(f.url,json=f.discovery,headers=hb)
+        self.assertEqual(next_claim.status_code,200,next_claim.text)
+        self.assertEqual(next_claim.json()["agent"]["phone"],"2891")
+        self.assertEqual(a.get("/api/v1/agents/whoami",headers=ha).status_code,404)
+        with self.assertRaises(ValueError):
+            AgentProtocol(self.other,{},self.root/"unused",sessions={})
+
+    def test_portable_cluster_snapshot_transfer(self):
+        from nginx_qa.managed_v3_cluster_transfer import export_snapshot,import_snapshot
+        stage_agent_result(self.store,self.project,self.sprint,self.aid,self.fixture.bundle)
+        target=self.root/"portable"
+        self.assertTrue(export_snapshot(self.store,target,writers_stopped=True)["exported"])
+        second_schema="v3test_"+uuid.uuid4().hex
+        second=Authority({"schema":second_schema,"authority":str(uuid.uuid4()),"dsn_file":str(self.root/"dsn")})
+        def cleanup():
+            import psycopg
+            from psycopg import sql
+            with psycopg.connect(DSN,autocommit=True) as c:
+                c.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(second_schema)))
+        self.addCleanup(cleanup)
+        dst=RuntimeStore(self.root/"restored",self.root/"restored-artifacts",cluster=second,initialize_cluster=True)
+        self.assertTrue(import_snapshot(dst,target,writers_stopped=True)["imported"])
+        self.assertEqual(dst.state(self.project,self.sprint)["state"],self.state)
+        with dst.connect() as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM v3_agent_staged").fetchone()[0],1)
+        with self.assertRaises(ValueError):
+            import_snapshot(dst,target,writers_stopped=True)

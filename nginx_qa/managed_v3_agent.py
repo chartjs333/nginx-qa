@@ -77,7 +77,9 @@ class AgentProtocol:
                 or not isinstance(sha,str) or not re.fullmatch(r"[0-9a-f]{64}",sha)
                 for phone,sha in credentials.items()) or len(set(credentials.values()))!=len(credentials)):
             raise ValueError("invalid v3 agent credential file")
-        self.sessions=seq.validate({} if sessions is None else sessions,credentials)
+        self.sessions=seq.validate({} if sessions is None else sessions,credentials,cluster=bool(store.cluster))
+        if store.cluster:
+            store.pin("agent-auth",digest([credentials,self.sessions]))
         self.integration=integration or {}
 
     def _bindings(self,c,project):
@@ -137,6 +139,18 @@ class AgentProtocol:
         return phone in self.credentials or seq.configured(self,project,sprint,phone)
 
     def start_identity(self,token):
+        if self.store.cluster:
+            with self.store.connect() as c:
+                session,cfg=seq.launcher(self,token,c)
+                result={"answer":"С каким Git-репозиторием ты работаешь?",
+                        "reply_url":"/api/v1/agents/whoami/repository",
+                        "project_id":cfg["project"],"lease_seconds":300}
+                if "workers" in cfg:
+                    row=c.execute("SELECT archive_json FROM sprints WHERE project=? AND sprint=?",
+                                  (cfg["project"],cfg["sprint"])).fetchone()
+                    result.update(git_address="https://"+json.loads(row[0])["repository"]["canonical_remote"]+".git",
+                                  cluster_lease_seconds=seq.HOST_TTL,cluster_session=session)
+                return result
         _,cfg=seq.launcher(self,token)
         return {"answer":"С каким Git-репозиторием ты работаешь?",
                 "reply_url":"/api/v1/agents/whoami/repository",
@@ -308,15 +322,15 @@ class AgentProtocol:
         explicit=payload.get("project_id") or payload.get("project_phone")
         requested_context=payload.get("git_context_key")
         session=cfg=None
-        if token.startswith(seq.SESSION_PREFIX):
-            session,cfg=seq.launcher(self,token)
-            if explicit is not None and explicit!=cfg["project"]:
-                self._error("SEQUENTIAL_PROJECT_MISMATCH",403)
-            explicit=cfg["project"]
-        elif token.startswith(seq.CAP_PREFIX):
+        if token.startswith(seq.CAP_PREFIX):
             self._error("SEQUENTIAL_LAUNCHER_REQUIRED",403)
         with self.store.connect() as c:
             c.execute("BEGIN IMMEDIATE")
+            if token.startswith(seq.SESSION_PREFIX):
+                session,cfg=seq.launcher(self,token,c)
+                if explicit is not None and explicit!=cfg["project"]:
+                    self._error("SEQUENTIAL_PROJECT_MISMATCH",403)
+                explicit=cfg["project"]
             rows=c.execute("""SELECT project,sprint,archive_json FROM sprints
                 WHERE json_extract(archive_json,'$.repository.canonical_remote')=? OR project=?
                 ORDER BY project,sprint""",(repository,explicit if isinstance(explicit,str) else None)).fetchall()

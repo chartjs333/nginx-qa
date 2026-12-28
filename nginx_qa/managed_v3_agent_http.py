@@ -14,7 +14,8 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from .managed_continuity import ManagedContinuityError, ManagedContinuityRuntime
-from .managed_runtime_v3 import RuntimeStore, read_json
+from .managed_runtime_v3 import RuntimeStore, read_json, digest
+from .managed_v3_cluster_db import ClusterUnavailable
 from .managed_v3_agent import AgentProtocol, ROLE_TOKEN_HEADER
 from .legacy_scope_control import LegacyScopeControlError
 from . import managed_v3_session as seq
@@ -38,10 +39,12 @@ def create_app(protocol):
     @app.api_route(IDENTITY_ROUTE,methods=["GET","POST"])
     async def sequential_identity(request: Request):
         try:
-            return JSONResponse(protocol.start_identity(request.headers.get(ROLE_TOKEN_HEADER,"")),
+            return JSONResponse(await asyncio.to_thread(protocol.start_identity,request.headers.get(ROLE_TOKEN_HEADER,"")),
                                 headers={"Cache-Control":"private, no-store"})
         except ManagedContinuityError as exc:
             return JSONResponse(exc.envelope,exc.http_status)
+        except ClusterUnavailable:
+            return JSONResponse({"detail":{"error":"MANAGED_CLUSTER_UNAVAILABLE"}},503)
     @app.post(ROUTE)
     async def whoami(project: str, phone: str, request: Request):
         raw=bytearray()
@@ -56,6 +59,8 @@ def create_app(protocol):
             return JSONResponse(response,headers={"Cache-Control":"private, no-store"})
         except ManagedContinuityError as exc:
             return JSONResponse(exc.envelope,exc.http_status)
+        except ClusterUnavailable:
+            return JSONResponse({"detail":{"error":"MANAGED_CLUSTER_UNAVAILABLE"}},503)
         except Exception:
             # Avoid displaying archived host paths, secrets or SQLite errors.
             return JSONResponse({"detail":{"error":"CONTINUITY_RUNTIME_FAILED","correlation_id":"v3-agent-runtime"}},500)
@@ -78,6 +83,8 @@ def create_app(protocol):
             return JSONResponse(result,headers={"Cache-Control":"private, no-store"})
         except ManagedContinuityError as exc:
             return JSONResponse(exc.envelope,exc.http_status,headers={"Cache-Control":"private, no-store"})
+        except ClusterUnavailable:
+            return JSONResponse({"detail":{"error":"MANAGED_CLUSTER_UNAVAILABLE"}},503)
         except Exception:
             return JSONResponse({"detail":{"error":"CONTINUITY_RUNTIME_FAILED","correlation_id":"v3-agent-runtime"}},500)
     @app.get("/api/v1/projects/{project}/assignments/{assignment}/effective-scope")
@@ -98,6 +105,8 @@ def create_app(protocol):
             return JSONResponse({"detail":{"error":exc.code}},exc.status_code)
         except ManagedContinuityError as exc:
             return JSONResponse(exc.envelope,exc.http_status)
+        except ClusterUnavailable:
+            return JSONResponse({"detail":{"error":"MANAGED_CLUSTER_UNAVAILABLE"}},503)
         except Exception:
             return JSONResponse({"detail":{"error":"CONTINUITY_RUNTIME_FAILED","correlation_id":"v3-agent-runtime"}},500)
     @app.get("/api/v1/projects/{project}/assignments/{assignment}/scope-request-context")
@@ -119,6 +128,8 @@ def create_app(protocol):
             return JSONResponse({"detail":{"error":exc.code}},exc.status_code)
         except ManagedContinuityError as exc:
             return JSONResponse(exc.envelope,exc.http_status)
+        except ClusterUnavailable:
+            return JSONResponse({"detail":{"error":"MANAGED_CLUSTER_UNAVAILABLE"}},503)
         except Exception:
             return JSONResponse({"detail":{"error":"CONTINUITY_RUNTIME_FAILED","correlation_id":"v3-scope"}},500)
 
@@ -411,7 +422,10 @@ def main():
     credentials=read_json(Path("/agent-auth/roles.json"))
     sessions_file=Path("/agent-auth/sessions.json")
     sessions=read_json(sessions_file) if sessions_file.exists() else {}
-    protocol=AgentProtocol(RuntimeStore("/managed-v3","/managed-artifacts"),credentials,"/managed-results",config.get("nodes",{}),
+    store=RuntimeStore("/managed-v3","/managed-artifacts")
+    if store.cluster:
+        store.pin("workflow",digest(config))
+    protocol=AgentProtocol(store,credentials,"/managed-results",config.get("nodes",{}),
                            sessions=sessions,integration=config.get("integration",{}))
     uvicorn.run(create_app(protocol),uds=str(path),access_log=False,log_level="warning")
 

@@ -93,9 +93,16 @@ def snapshot(c, row):
 
 def expire(c, current):
     """Revoke the old epoch before any replacement becomes claimable."""
-    rows=c.execute("""SELECT * FROM v3_cluster_runs WHERE node IS NOT NULL
-        AND phase NOT IN ('completed','failed','stopped') AND lease_until<=?""",(current,)).fetchall()
+    rows=c.execute("""SELECT x.*,p.started FROM v3_cluster_runs x
+        JOIN v3_cluster_placements p ON x.physical=p.physical WHERE x.node IS NOT NULL
+        AND x.phase NOT IN ('completed','failed','stopped')""").fetchall()
     for row in rows:
+        spec=ManagedAttempt(**json.loads(row["spec"]))
+        # A heartbeating but hung local native pool may not extend a placement
+        # forever. Allow the declared native retry budget plus one lease grace.
+        deadline=row["started"]+spec.max_attempts*(spec.wall_time_seconds+spec.startup_seconds+spec.backoff_seconds)+LEASE_SECONDS
+        if row["lease_until"]>current and deadline>current:
+            continue
         gen=row["generation"]
         c.execute("UPDATE v3_cluster_placements SET ended=?,disposition='lost' WHERE physical=?",(current,row["physical"]))
         terminal = "stopped" if row["desired"]=="stop" else ("failed" if row["epoch"]>=MAX_PLACEMENTS else None)
@@ -228,7 +235,9 @@ class Node:
                 for row in due:
                     spec=ManagedAttempt(**json.loads(row["spec"]))
                     candidate=next((s for s in free if fits(spec,s)),None)
-                    if spec.job not in self.jobs or candidate is None:
+                    if spec.job not in self.jobs or candidate is None or c.execute(
+                        "SELECT 1 FROM v3_cluster_placements WHERE generation=? AND node=? AND disposition='incompatible'",
+                        (row["generation"],self.node)).fetchone():
                         continue
                     free.remove(candidate)
                     epoch=row["epoch"]+1
@@ -397,7 +406,21 @@ class Node:
                     elif snap["phase"] in TERMINAL:
                         self.known.discard(spec.generation)
                 except SupervisorRejected as exc:
-                    if str(exc) not in ("no_capacity","no_compatible_executor","assignment_busy"):
+                    if str(exc)=="no_compatible_executor":
+                        self.stop_known({spec.generation})
+                        with self.authority.connect(placement=True) as c:
+                            value=run(c,row["generation"])
+                            if value["physical"]==spec.generation and value["phase"] not in TERMINAL:
+                                c.execute("UPDATE v3_cluster_placements SET disposition='incompatible',ended=? WHERE physical=?",
+                                          (db_now(c),spec.generation))
+                                event(c,row["generation"],"NODE_INCOMPATIBLE",epoch=row["epoch"],node=self.node)
+                                if row["epoch"]>=MAX_PLACEMENTS:
+                                    c.execute("UPDATE v3_cluster_runs SET phase='failed',snapshot=? WHERE generation=?",
+                                              (canonical({"reason":"CLUSTER_NO_COMPATIBLE_EXECUTOR"}),row["generation"]))
+                                else:
+                                    c.execute("""UPDATE v3_cluster_runs SET phase='pending',node=NULL,incarnation=NULL,
+                                        physical=NULL,lease_until=NULL,snapshot=NULL WHERE generation=?""",(row["generation"],))
+                    elif str(exc) not in ("no_capacity","assignment_busy"):
                         raise
             return len(rows)
         except (ClusterUnavailable,SupervisorUnavailable):
@@ -405,10 +428,15 @@ class Node:
             return 0
 
 
-def result_bundle(store,snapshot):
+def result_bundle(store,c,snapshot):
     """Controller accepts only a registered current physical receipt."""
     meta=snapshot.get("cluster") or {}
     physical=_id(meta.get("physical"))
+    current=run(c,snapshot["generation"])
+    receipt=json.loads(current["snapshot"] or "{}")
+    _require(current["phase"]=="completed" and current["physical"]==physical and
+             current["epoch"]==meta.get("epoch") and current["node"]==meta.get("node") and
+             receipt.get("result_sha256")==snapshot.get("result_sha256"),"stale cluster result")
     p=store.artifacts/"cluster-results"/(physical+".bundle")
     digest=snapshot.get("result_sha256")
     _require(p.is_file() and not p.is_symlink() and isinstance(digest,str) and file_digest(p)==digest,
@@ -421,7 +449,9 @@ def main():
     from .git_provider import ManagedFileLock
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--node",required=True)
-    parser.add_argument("--job",action="append",required=True)
+    jobs=parser.add_mutually_exclusive_group(required=True)
+    jobs.add_argument("--job",action="append")
+    jobs.add_argument("--jobs",help="Comma-separated exact allowed native job names")
     parser.add_argument("--artifacts",type=Path,default=Path("/managed-artifacts"))
     parser.add_argument("--results",type=Path,default=Path("/managed-results"))
     parser.add_argument("--state",type=Path,default=Path("/cluster-node"))
@@ -431,7 +461,7 @@ def main():
     _require(bool(os.environ.get("NGINX_QA_MANAGED_QUOTA_STATUS")),"cluster node requires live quota watchdog")
     args.state.mkdir(mode=0o700,parents=True,exist_ok=True)
     with ManagedFileLock(args.state/".node.lock",timeout=2):
-        node=Node(authority,args.node,args.artifacts,args.results,args.job,quota_check=admission_allowed)
+        node=Node(authority,args.node,args.artifacts,args.results,args.job or args.jobs.split(","),quota_check=admission_allowed)
         try:
             while True:
                 node.tick()

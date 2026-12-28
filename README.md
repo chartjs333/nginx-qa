@@ -505,3 +505,13 @@ The experimental branch supports offline migration of the authoritative SQLite
 v4 partitioned registry and ACK runtime to PostgreSQL, plus an optional Redis
 Streams wakeup relay. SQLite remains the default. See
 [deployment, data guarantees and measured tradeoffs](docs/POSTGRES_REDIS.md).
+
+### Distributed Managed Runtime v3 (P0, opt-in)
+
+The normal Server Edition Compose stack remains single-host. For distributed
+native workers and phone launchers, see the
+[cluster setup, migration, fencing, and qualification requirements](docs/MANAGED_RUNTIME_V3.md#p0--distributed-managed-runtime-v3-opt-in-cluster-authority).
+Use `compose.cluster.control.yaml` and `compose.cluster.node.yaml` only
+with the same dedicated PostgreSQL authority and correctly mounted shared
+artifact storage. Do not start multiple local SQLite authorities for the same
+sprint.

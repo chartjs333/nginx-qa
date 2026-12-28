@@ -1,0 +1,160 @@
+# One trusted node stack per physical Linux host. Never mount DB configuration
+# or cluster credentials in an executor. The external network is host-local.
+x-executor: &executor
+  image: nginxqa-supervisor:local
+  init: false
+  user: "0:0"
+  restart: unless-stopped
+  read_only: true
+  network_mode: none
+  cgroup: private
+  cap_drop: [ALL]
+  cap_add: [SETUID, SETGID, KILL, CHOWN]
+  security_opt: [no-new-privileges:true]
+  tmpfs: ["/tmp:size=16777216,mode=1777"]
+  healthcheck:
+    test: ["CMD", "/usr/local/bin/managed-supervisor", "--ctl", "status"]
+    interval: 5s
+    timeout: 3s
+    retries: 12
+  stop_grace_period: 10s
+x-control: &control
+  image: nginxqa-server:local
+  init: true
+  restart: unless-stopped
+  read_only: true
+  tmpfs: ["/tmp"]
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+services:
+  executor-a:
+    <<: *executor
+    cpus: "${NGINX_QA_POOL_A_CPUS:-0.5}"
+    mem_limit: "${NGINX_QA_POOL_A_MEMORY_BYTES:-268435456}"
+    memswap_limit: "${NGINX_QA_POOL_A_MEMORY_BYTES:-268435456}"
+    pids_limit: ${NGINX_QA_POOL_A_PIDS:-32}
+    environment:
+      NGINX_QA_SUPERVISOR_SLOT: slot-a
+      NGINX_QA_SUPERVISOR_MANAGED_ONLY: "1"
+      NGINX_QA_SUPERVISOR_CPUS: "${NGINX_QA_POOL_A_CPUS:-0.5}"
+      NGINX_QA_SUPERVISOR_MEMORY_BYTES: "${NGINX_QA_POOL_A_MEMORY_BYTES:-268435456}"
+      NGINX_QA_SUPERVISOR_PIDS: "${NGINX_QA_POOL_A_PIDS:-32}"
+      NGINX_QA_EXECUTOR_FILE_BYTES: "${NGINX_QA_EXECUTOR_FILE_BYTES:-2147483648}"
+    volumes:
+      - a-state:/state
+      - a-control:/control
+      - a-work:/poolwork
+      - a-results:/managed-results
+      - cluster-artifacts:/managed-artifacts:ro
+      - ${NGINX_QA_CLUSTER_JOBS_DIR:-./deploy/server/supervisor}/jobs.tsv:/config/jobs.tsv:ro
+      - ${NGINX_QA_CLUSTER_JOBS_DIR:-./deploy/server/supervisor}/jobs:/jobs:ro
+  executor-b:
+    <<: *executor
+    cpus: "${NGINX_QA_POOL_B_CPUS:-1.0}"
+    mem_limit: "${NGINX_QA_POOL_B_MEMORY_BYTES:-536870912}"
+    memswap_limit: "${NGINX_QA_POOL_B_MEMORY_BYTES:-536870912}"
+    pids_limit: ${NGINX_QA_POOL_B_PIDS:-64}
+    environment:
+      NGINX_QA_SUPERVISOR_SLOT: slot-b
+      NGINX_QA_SUPERVISOR_MANAGED_ONLY: "1"
+      NGINX_QA_SUPERVISOR_CPUS: "${NGINX_QA_POOL_B_CPUS:-1.0}"
+      NGINX_QA_SUPERVISOR_MEMORY_BYTES: "${NGINX_QA_POOL_B_MEMORY_BYTES:-536870912}"
+      NGINX_QA_SUPERVISOR_PIDS: "${NGINX_QA_POOL_B_PIDS:-64}"
+      NGINX_QA_EXECUTOR_FILE_BYTES: "${NGINX_QA_EXECUTOR_FILE_BYTES:-2147483648}"
+    volumes:
+      - b-state:/state
+      - b-control:/control
+      - b-work:/poolwork
+      - b-results:/managed-results
+      - cluster-artifacts:/managed-artifacts:ro
+      - ${NGINX_QA_CLUSTER_JOBS_DIR:-./deploy/server/supervisor}/jobs.tsv:/config/jobs.tsv:ro
+      - ${NGINX_QA_CLUSTER_JOBS_DIR:-./deploy/server/supervisor}/jobs:/jobs:ro
+  pool:
+    <<: *control
+    image: nginxqa-supervisor:local
+    entrypoint: ["/usr/local/bin/managed-pool"]
+    user: "10001:10001"
+    network_mode: none
+    environment:
+      NGINX_QA_POOL_SLOTS: slot-a,slot-b
+    volumes:
+      - pool-state:/pool-state
+      - pool-control:/pool-control
+      - a-control:/executors/slot-a:ro
+      - b-control:/executors/slot-b:ro
+    depends_on: [executor-a, executor-b]
+    cpus: 0.5
+    mem_limit: 128m
+    pids_limit: 32
+  gc:
+    <<: *control
+    user: "0:0"
+    cap_add: [DAC_OVERRIDE, CHOWN, FOWNER]
+    entrypoint: ["python","-m","nginx_qa.managed_v3_storage"]
+    command: ["--loop"]
+    environment:
+      NGINX_QA_MANAGED_CLUSTER_CONFIG: /cluster-config/authority.json
+      NGINX_QA_CLUSTER_NODE: "${NGINX_QA_CLUSTER_NODE:?unique physical node name required}"
+      NGINX_QA_WORKSPACE_QUOTA_BYTES: "${NGINX_QA_WORKSPACE_QUOTA_BYTES:-2147483648}"
+      NGINX_QA_EXECUTOR_QUOTA_BYTES: "${NGINX_QA_EXECUTOR_QUOTA_BYTES:-8589934592}"
+      NGINX_QA_STORAGE_RESERVE_BYTES: "${NGINX_QA_STORAGE_RESERVE_BYTES:-268435456}"
+      NGINX_QA_REQUIRE_BOUNDED_FILESYSTEM: "${NGINX_QA_REQUIRE_BOUNDED_FILESYSTEM:-0}"
+      NGINX_QA_WORKSPACE_GC_DELAY_SECONDS: "${NGINX_QA_WORKSPACE_GC_DELAY_SECONDS:-600}"
+    volumes:
+      - ${NGINX_QA_CLUSTER_CONFIG_DIR:?private cluster config required}:/cluster-config:ro
+      - cluster-artifacts:/managed-artifacts:ro
+      - a-work:/gc-work/slot-a
+      - b-work:/gc-work/slot-b
+      - a-results:/gc-results/slot-a
+      - b-results:/gc-results/slot-b
+      - pool-control:/pool-control:ro
+      - gc-state:/gc-state
+    depends_on: [pool]
+    cpus: 0.25
+    mem_limit: 128m
+    pids_limit: 16
+  node:
+    <<: *control
+    user: "10001:10001"
+    entrypoint: ["python","-m","nginx_qa.managed_v3_cluster"]
+    command: ["--node","${NGINX_QA_CLUSTER_NODE:?unique physical node name required}","--jobs","${NGINX_QA_CLUSTER_JOBS:?explicit local native job allowlist required}"]
+    environment:
+      NGINX_QA_MANAGED_CLUSTER_CONFIG: /cluster-config/authority.json
+      NGINX_QA_MANAGED_QUOTA_STATUS: /gc-state/quota.json
+      NGINX_QA_ARTIFACT_QUOTA_BYTES: "${NGINX_QA_ARTIFACT_QUOTA_BYTES:-34359738368}"
+      NGINX_QA_STORAGE_RESERVE_BYTES: "${NGINX_QA_STORAGE_RESERVE_BYTES:-268435456}"
+    volumes:
+      - ${NGINX_QA_CLUSTER_CONFIG_DIR:?private cluster config required}:/cluster-config:ro
+      - cluster-artifacts:/managed-artifacts
+      - pool-control:/pool-control:ro
+      - a-results:/managed-results/slot-a:ro
+      - b-results:/managed-results/slot-b:ro
+      - gc-state:/gc-state:ro
+      - node-state:/cluster-node
+    depends_on: [pool,gc]
+    cpus: 0.5
+    mem_limit: 256m
+    pids_limit: 32
+networks:
+  default:
+    external: true
+    name: "${NGINX_QA_CLUSTER_NETWORK:?precreated trusted node network}"
+volumes:
+  cluster-artifacts:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: "${NGINX_QA_CLUSTER_ARTIFACT_DIR:?pre-mounted shared HA artifact directory}"
+  a-state:
+  a-control:
+  a-work:
+  a-results:
+  b-state:
+  b-control:
+  b-work:
+  b-results:
+  pool-state:
+  pool-control:
+  gc-state:
+  node-state:

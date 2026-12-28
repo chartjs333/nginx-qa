@@ -1009,3 +1009,193 @@ The `Managed security audit` workflow uploads full Bandit findings and
 pip-audit dependency reports. It gates high-severity/high-confidence SAST
 findings and unresolved SCA findings. Successful CI is not a proof of
 absence of vulnerabilities.
+
+## P0 — distributed Managed Runtime v3 (opt-in cluster authority)
+
+The default Compose deployment described above remains single-host. Do not
+start several copies of that SQLite authority on separate computers. The
+cluster variant uses the same v3 graph, Scope Control, branch leases,
+review/repair and publication logic over a separate **PostgreSQL authority**.
+A native run's logical generation remains stable; its physical execution
+can be replaced on another trusted Linux host.
+
+### Topology and infrastructure contract
+
+- Every **control host** runs `compose.cluster.control.yaml` (controller,
+  private agent API and loopback agent-only gateway, optional publisher).
+  Two or more may reconcile simultaneously. They share one dedicated
+  PostgreSQL schema, the exact same authority UUID, workflow/role/session
+  configuration, and a mounted shared artifact directory.
+- Every **execution host** runs `compose.cluster.node.yaml` once, with a
+  globally unique `NGINX_QA_CLUSTER_NODE` and explicit
+  `NGINX_QA_CLUSTER_JOBS` (comma-separated reviewed native job IDs). A
+  trusted host-side daemon polls the PostgreSQL queue, selects work fitting
+  advertised free C++ slots and CPU/RAM/PID limits, and renews its placement.
+  Each host has its own pool, local state/work/result volumes and GC/quota
+  watchdog. Native workers have no network, cluster credentials, database
+  access, shared writable Git repository or remote publication credentials.
+- This is not a new database replication or storage consensus engine. In
+  production **provide a fenced, synchronously replicated PostgreSQL primary
+  with a stable read-write endpoint and an HA POSIX artifact filesystem**
+  with durable fsync, atomic link/rename and the same bytes on all hosts.
+  Asynchronous loss of committed transactions, dual primaries, lost shared
+  volume, or malicious trusted host administrators are outside the supported
+  failure model. A plain single PostgreSQL container/shared local disk is
+  sufficient only for disposable qualification, not production HA. Use
+  `sslmode=verify-full`, private networks and appropriately scoped DB
+  credentials. The trusted daemons (not the native jobs or external model)
+  are part of the control-plane trust boundary.
+- On every host use a private config directory with `authority.json`:
+  `{"schema":"managed_cluster","authority":"UUID","dsn_file":"/cluster-config/dsn"}`.
+  Generate the UUID once and keep it unchanged. The DSN is a separate
+  private file; do not put real credentials in Git, images or logs.
+  Provision/mount the shared artifact directory on every member with the
+  native gate's existing ownership/mode (root:10001, 0770). Create the
+  local trusted Docker network named by `NGINX_QA_CLUSTER_NETWORK`, with
+  connectivity to the secured PostgreSQL endpoint. Set
+  `NGINX_QA_CLUSTER_CONFIG_DIR` and `NGINX_QA_CLUSTER_ARTIFACT_DIR` to
+  the absolute paths. Docker bind mount is just the mountpoint; it does not
+  create a distributed storage system.
+- Use the host-local HTTPS reverse proxy/load balancer in front of the
+  loopback agent gateway. The gateway allowlists agent protocol routes,
+  strips the private operator header, rejects internal/operator paths, and
+  never retries mutating requests. Full legacy UI/admin/Scope operator
+  actions must still go via the authenticated Server Edition application
+  and its local private agent socket, not the restricted agent gateway.
+  This Compose file does not provision a cross-host legacy UI/registry or
+  an Internet-facing load balancer.
+
+### Bring-up and migration
+
+Build the exact same reviewed images on every node:
+`docker build -f Dockerfile.server -t nginxqa-server:local .` and
+`docker build -f Dockerfile.supervisor -t nginxqa-supervisor:local .`.
+Use a dedicated DB schema and empty shared artifact authority. **Exactly
+once**, on one control host, run:
+
+```sh
+docker compose -f compose.cluster.control.yaml run --rm --no-deps controller cluster-init
+```
+
+Then, for a fenced legacy cutover, use the existing `import --source`
+with the private migration package mounted read-only. For a current v3
+installation, drain/settle native work and broker/phone AI requests, take an
+offline portable v3 backup (the directory containing the v3 SQLite database
+and `artifacts/`), stop/fence all source writers and use
+`cluster-import-snapshot --snapshot /private/backup --writers-stopped`
+against an empty cluster. Existing terminal Git objects, graph history,
+branch leases and delivery records are copied; temporary launcher grants are
+revoked. A new cluster never adopts a local SQLite database in place, changes
+the original backup or repeats the migration into a nonempty authority.
+Mount the private snapshot with the appropriate volume flag. Use
+`cluster-export-snapshot --snapshot /private/new-backup --writers-stopped`
+after draining and stopping all writers for a portable logical backup.
+Cluster physical placement history is separately retained in PostgreSQL;
+perform coordinated PostgreSQL and HA-filesystem backups as well. The
+old SQLite-only server backup path refuses to report a cluster backup.
+
+Start controllers on separate hosts with
+`docker compose -f compose.cluster.control.yaml up -d`, and start the
+node stack on each execution host with
+`docker compose -f compose.cluster.node.yaml up -d`. Configure max native
+job wall time, local filesystem quotas and reserve as for Server Edition.
+The node daemon will not admit new work without a fresh quota watchdog
+status. A physical placement never copies live PIDs, dirty workspace state,
+or private source host paths. The controller verifies the same committed
+input bundle and exact sealed result on acceptance.
+
+### Fencing, recovery and audits
+
+Database advisory transaction locks serialize compound graph mutations;
+shared unique branch leases and the existing remote-head CAS remain
+mandatory. Policy hashes (workflow, agent auth, secret scan and publication)
+are pinned in the database; mixed controller revisions fail closed. A
+planned configuration change requires drained executions, stopped writers,
+and `cluster-reconfigure --policy NAME --expect OLD_SHA256 --replace NEW_SHA256 --writers-stopped`
+with exact hashes (workflow/publication hash = canonical JSON digest;
+agent-auth = digest of `[roles,sessions]`; secret-scan = SecretPolicy digest).
+It revokes outstanding temporary role/host grants. Recreate replicas with
+the identical new config before resuming.
+
+Native placement uses a **45-second database-clock lease**, up to three
+physical placements per logical intent, and a distinct generation and
+process ID for every epoch. Each physical run still has its configured
+native retry/time/resource limits; the infrastructure replacement budget
+is separate and bounded. Lease expiration or a hung native pool beyond the
+finite execution deadline fences the previous placement; a new compatible host
+starts from the immutable input, not a dirty remote directory. A partitioned
+job may run locally until stopped or its wall deadline; its old receipt cannot
+advance the workflow or publish. Returning host daemons stop revoked native
+generations. Native receipts and checkpoint records retain physical epoch and
+node identity. Sealed result files are physical-generation-specific,
+non-overwriting, size-limited and fsynced before committing the receipt.
+The controller independently hashes/scans the result, checks lineage, and
+requires the same merge verifier/review gates as before.
+
+Local GC verifies archived artifacts before collecting accepted native
+workspaces. Shared result exchange files are counted in the artifact quota;
+only archived or proven reaped/fenced result copies age out. Dirty abandoned
+authoring work from a lost epoch is retained for investigation rather than
+silently deleted, and local quota admission prevents unlimited use; a host
+operator must review/remove abandoned work or replace its isolated volume.
+Hard quotas still require separately bounded host filesystems.
+
+### Automatic placement of external phone agents
+
+The previous fixed `token_sha256` session configuration is supported.
+For automatic distribution among independent trusted launcher computers in
+cluster mode, define a session with `workers` instead of
+`token_sha256`:
+
+```json
+{
+  "build-review": {
+    "project": "1234",
+    "sprint": "EXACT_IMPORTED_SPRINT_ID",
+    "phones": ["2864", "2891", "2892", "2990"],
+    "workers": {
+      "computer-a": "SHA256_OF_COMPUTER_A_SEQ_KEY",
+      "computer-b": "SHA256_OF_COMPUTER_B_SEQ_KEY"
+    }
+  }
+}
+```
+
+Each computer has its own private random `seq.` key; a worker can be
+eligible for multiple sessions with the same identity and credential.
+Different sessions in one sprint must reserve disjoint phone sets. The
+cluster chooses a live eligible session automatically when the launcher
+asks “Кто я?”. A unique worker lease (90 seconds, database clock) keeps
+one physical launcher on one session while other computers can pick
+different sessions. A new host receives a fresh assignment-bound capability
+on takeover; the old host's grant and unacknowledged receipts are revoked.
+An already-authorized task can be safely rediscovered with the new
+capability, but old results are rejected. Physical AI worker processes do
+not receive the launcher key. Use `SequentialClient(origin, launcher_key)`
+without repository/project for automatic placement; call `whoami()`,
+acknowledge the assignment/scope and run the external worker within
+`with client.keepalive(): ...`, then submit. The trusted launcher periodically
+renews the lease, and discards submissions on loss. Without a live AI runtime
+on the computers no actual AI is created by the scheduler. Two reviewer
+phones played by one physical model are not independent judgment; keep their
+worker pools disjoint when independent review is required.
+
+Phone AI resolution (`integration.ai.phone`) is the supported key-free
+cluster resolver. Direct paid model broker mode is explicitly rejected in
+the cluster controller; it remains available in the single-host variant.
+
+### Qualification boundary
+
+The real PostgreSQL service regression covers cross-replica agent delivery,
+concurrent placement, controller replacement, loss and stale receipts,
+cancellation, pooled launcher takeover, and portable state transfer. The
+separate `Managed v3 distributed cluster qualification` workflow exercises
+two independent Compose control stacks and two independent C++ native node
+stacks, including abrupt loss of one controller/node and verified recovery
+on the second. These are distinct containers/volumes on one CI runner, not
+independent physical machines. Production release still requires a
+multi-machine acceptance run with the actual synchronously replicated DB,
+storage fencing, network partition and TLS/load-balancer configuration,
+hard per-node quotas, operator UI authentication and chosen real external
+agent runtime. A healthy cluster does not by itself waive earlier legacy
+compatibility/production provider gates.

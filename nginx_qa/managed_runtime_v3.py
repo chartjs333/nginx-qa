@@ -607,6 +607,7 @@ class RuntimeStore:
         self.path = self.root / DB_NAME
         from .managed_v3_cluster_db import Authority
         self.cluster = cluster if cluster is not None else Authority.configured()
+        self.cluster_pins={}
         if self.cluster:
             _require(not self.path.exists(), "local v3 database present; offline cluster migration required")
             marker = self.artifacts / ".cluster-authority"
@@ -629,6 +630,8 @@ class RuntimeStore:
                 # Verify authority and schema; never recreate missing data.
                 with self.connect() as c:
                     c.execute("SELECT generation FROM v3_cluster_runs LIMIT 0")
+            from .managed_git_safety import SecretPolicy
+            self.pin("secret-scan",SecretPolicy.configured().digest)
             return
         _require(not (self.artifacts/".cluster-authority").exists(), "cluster artifacts cannot be used by a local authority")
         with self.connect() as c:
@@ -670,10 +673,20 @@ class RuntimeStore:
         from .managed_v3_agent import init_tables as init_agent
         init_agent(c)
 
+    def pin(self,name,value):
+        if self.cluster:
+            self.cluster.pin(name,value)
+            self.cluster_pins[name]=value
+
     @contextmanager
     def connect(self):
         if self.cluster:
             with self.cluster.connect() as c:
+                from .managed_git_safety import SecretPolicy
+                for name,value in self.cluster_pins.items():
+                    row=c.execute("SELECT digest FROM v3_cluster_policy WHERE name=?",(name,)).fetchone()
+                    _require(row and row[0]==value and (name!="secret-scan" or SecretPolicy.configured().digest==value),
+                             "MANAGED_CLUSTER_POLICY_MISMATCH")
                 yield c
             return
         with closing(sqlite3.connect(self.path, timeout=30)) as c:
@@ -994,12 +1007,17 @@ def main():
     preflight = stages.add_parser("preflight")
     preflight.add_argument("--database", type=Path, required=True)
     preflight.add_argument("--stop-service", action="append", default=[])
-    for name in ("cluster-init", "cluster-import-snapshot", "cluster-export-snapshot", "import", "dispatch", "status", "enqueue", "checkpoints", "workflow-status", "submit-result", "submit-review", "publish", "retry-publication", "resolve-integration", "retry-integration", "stage-agent-result", "stage-source", "stage-import-plan"):
+    for name in ("cluster-init", "cluster-reconfigure", "cluster-import-snapshot", "cluster-export-snapshot", "import", "dispatch", "status", "enqueue", "checkpoints", "workflow-status", "submit-result", "submit-review", "publish", "retry-publication", "resolve-integration", "retry-integration", "stage-agent-result", "stage-source", "stage-import-plan"):
         cmd = stages.add_parser(name)
         cmd.add_argument("--root", type=Path, default=Path("/managed-v3"))
         cmd.add_argument("--artifacts", type=Path, default=Path("/managed-artifacts"))
         if name == "cluster-init":
             pass
+        elif name=="cluster-reconfigure":
+            cmd.add_argument("--policy",choices=("workflow","agent-auth","secret-scan","publication"),required=True)
+            cmd.add_argument("--expect",required=True)
+            cmd.add_argument("--replace",required=True)
+            cmd.add_argument("--writers-stopped",action="store_true",required=True)
         elif name in ("cluster-import-snapshot","cluster-export-snapshot"):
             cmd.add_argument("--snapshot",type=Path,required=True)
             cmd.add_argument("--writers-stopped",action="store_true",required=True)
@@ -1061,6 +1079,13 @@ def main():
         RuntimeStore(args.root,args.artifacts,cluster=authority,initialize_cluster=True)
         print(json.dumps({"authority":authority.identity,"initialized":True}))
         return
+    if args.command=="cluster-reconfigure":
+        from .managed_v3_cluster_db import Authority
+        authority=Authority.configured()
+        _require(authority is not None,"explicit cluster configuration required")
+        authority.reconfigure(args.policy,args.expect,args.replace)
+        print(json.dumps({"policy":args.policy,"reconfigured":True}))
+        return
     store = RuntimeStore(args.root, args.artifacts)
     from . import managed_v3_workflow as workflow
     from .managed_v3_publication import publish_once, retry_publication
@@ -1105,6 +1130,13 @@ def main():
         result = workflow.review(store,args.project,args.sprint,args.review,args.reviewer,args.decision,feedback,policies=config.get("nodes",{}))
     else:
         config = read_json(args.config) if args.config else {}
+        if store.cluster:
+            if args.command=="dispatch":
+                _require("model" not in ((config.get("integration") or {}).get("ai") or {}),
+                         "cluster mode requires phone-addressed AI resolver")
+                store.pin("workflow",digest(config))
+            else:
+                store.pin("publication",digest(config))
         last_gc=0.0
         # In WAL mode SQLite unlinks -wal/-shm when the final connection
         # closes. A separate read-only mounted watchdog cannot recreate them.

@@ -18,6 +18,7 @@ from .managed_runtime_v3 import digest
 SESSION_PREFIX = "seq."
 CAP_PREFIX = "v3cap."
 CAP_TTL = 3600
+HOST_TTL = 90
 TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 PHONE = re.compile(r"[0-9]{1,32}\Z")
 SHA = re.compile(r"[0-9a-f]{64}\Z")
@@ -35,26 +36,42 @@ def valid_token(token, prefix):
     return token.startswith(prefix) and TOKEN_PATTERN.fullmatch(token[len(prefix):]) is not None
 
 
-def validate(sessions, roles):
+def validate(sessions, roles, *, cluster=False):
     if not isinstance(sessions, dict) or len(sessions) > 128:
         raise ValueError("invalid sequential session configuration")
-    scopes, hashes = set(), set(roles.values())
+    scopes, hashes, workers, worker_hashes = {}, set(roles.values()), {}, {}
     for key, item in sessions.items():
         if (not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", key)
                 or not isinstance(item, dict)
-                or set(item) != {"project", "sprint", "phones", "token_sha256"}
+                or set(item) not in ({"project", "sprint", "phones", "token_sha256"},
+                                     {"project", "sprint", "phones", "workers"})
                 or any(not isinstance(item[k], str) or not 1 <= len(item[k]) <= 2048
                        for k in ("project", "sprint"))
                 or not isinstance(item["phones"], list) or not 1 <= len(item["phones"]) <= 128
                 or any(not isinstance(p, str) or not PHONE.fullmatch(p) for p in item["phones"])
-                or len(set(item["phones"])) != len(item["phones"])
-                or not isinstance(item["token_sha256"], str) or not SHA.fullmatch(item["token_sha256"])):
+                or len(set(item["phones"])) != len(item["phones"])):
             raise ValueError("invalid sequential session configuration")
-        scope = item["project"], item["sprint"]
-        if scope in scopes or item["token_sha256"] in hashes:
-            raise ValueError("duplicate sequential session scope or credential")
-        scopes.add(scope)
-        hashes.add(item["token_sha256"])
+        scope=item["project"],item["sprint"]
+        occupied=scopes.setdefault(scope,set())
+        if occupied and (not cluster or occupied.intersection(item["phones"])):
+            raise ValueError("duplicate sequential session phone reservation")
+        occupied.update(item["phones"])
+        if "workers" in item:
+            if not cluster or not isinstance(item["workers"],dict) or not 1<=len(item["workers"])<=128:
+                raise ValueError("pooled launchers require a PostgreSQL cluster")
+            for worker,sha in item["workers"].items():
+                if (not isinstance(worker,str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,96}",worker)
+                        or not isinstance(sha,str) or not SHA.fullmatch(sha)
+                        or sha in hashes or (worker in workers and workers[worker]!=sha)
+                        or (sha in worker_hashes and worker_hashes[sha]!=worker)):
+                    raise ValueError("invalid or conflicting cluster launcher credential")
+                workers[worker]=sha
+                worker_hashes[sha]=worker
+        else:
+            sha=item["token_sha256"]
+            if not isinstance(sha,str) or not SHA.fullmatch(sha) or sha in hashes or sha in worker_hashes:
+                raise ValueError("duplicate sequential session credential")
+            hashes.add(sha)
     return sessions
 
 
@@ -68,16 +85,62 @@ def init_tables(c):
     c.execute("""CREATE TABLE IF NOT EXISTS v3_sequence_deliveries(
         receipt_hash TEXT PRIMARY KEY, session TEXT NOT NULL,
         FOREIGN KEY(receipt_hash) REFERENCES v3_agent_deliveries(receipt_hash))""")
+    if getattr(c,"postgres",False):
+        c.execute("""CREATE TABLE IF NOT EXISTS v3_sequence_hosts(
+            session TEXT PRIMARY KEY,worker TEXT NOT NULL UNIQUE,config_hash TEXT NOT NULL,
+            expires DOUBLE PRECISION NOT NULL)""")
 
 
-def launcher(protocol, token):
+def launcher(protocol, token, c=None):
     if not valid_token(token, SESSION_PREFIX):
         protocol._error("SEQUENTIAL_SESSION_FORBIDDEN", 403)
-    matches = [(key, cfg) for key, cfg in protocol.sessions.items()
-               if hmac.compare_digest(cfg["token_sha256"], fingerprint(token))]
-    if len(matches) != 1:
+    sha=fingerprint(token)
+    matches=[(key,cfg) for key,cfg in protocol.sessions.items()
+             if "token_sha256" in cfg and hmac.compare_digest(cfg["token_sha256"],sha)]
+    if len(matches)==1:
+        return matches[0]
+    eligible=[(key,cfg,worker) for key,cfg in protocol.sessions.items()
+              for worker,key_hash in cfg.get("workers",{}).items()
+              if hmac.compare_digest(key_hash,sha)]
+    if not eligible or c is None or not protocol.store.cluster:
         protocol._error("SEQUENTIAL_SESSION_FORBIDDEN", 403)
-    return matches[0]
+    from .managed_v3_cluster import db_now
+    from .managed_v3_workflow import unresolved_for_assignment
+    current=db_now(c)
+    # A physical launcher owns at most one session at a time. A new token may
+    # adopt an expired session, never a live one. PostgreSQL authority lock
+    # serializes concurrent launchers and capability submission.
+    worker=eligible[0][2]
+    old=c.execute("SELECT session FROM v3_sequence_hosts WHERE worker=? AND expires>?",(worker,current)).fetchone()
+    eligible.sort(key=lambda item:(item[0]!=old[0] if old else False,item[0]))
+    for session,cfg,_ in eligible:
+        host=c.execute("SELECT * FROM v3_sequence_hosts WHERE session=?",(session,)).fetchone()
+        if host and host["expires"]>current and host["worker"]!=worker:
+            continue
+        live=any(entry[0]["sprint_id"]==cfg["sprint"] and entry[5] in cfg["phones"]
+                 and protocol._live(entry[0],entry[3],entry[4]) and
+                 (entry[3] in ("coordinator","resolver") or not unresolved_for_assignment(
+                     entry[1],entry[2],entry[4].get("source_assignment_id",entry[4]["assignment_id"])))
+                 for entry in protocol._bindings(c,cfg["project"]))
+        if not live:
+            if host and host["worker"]==worker:
+                c.execute("DELETE FROM v3_sequence_hosts WHERE session=?",(session,))
+                c.execute("DELETE FROM v3_sequence_grants WHERE session=?",(session,))
+            continue
+        same=(host and host["worker"]==worker and host["expires"]>current
+              and host["config_hash"]==digest(cfg))
+        if not same:
+            c.execute("DELETE FROM v3_sequence_grants WHERE session=?",(session,))
+            c.execute("""UPDATE v3_agent_deliveries SET status='expired'
+                WHERE status='leased' AND receipt_hash IN
+                    (SELECT receipt_hash FROM v3_sequence_deliveries WHERE session=?)""",(session,))
+        # Remove the worker's expired previous session before attaching it.
+        c.execute("DELETE FROM v3_sequence_hosts WHERE worker=? AND session!=?",(worker,session))
+        c.execute("""INSERT INTO v3_sequence_hosts(session,worker,config_hash,expires) VALUES(?,?,?,?)
+            ON CONFLICT(session) DO UPDATE SET worker=excluded.worker,config_hash=excluded.config_hash,expires=excluded.expires""",
+            (session,worker,digest(cfg),current+HOST_TTL))
+        return session,cfg
+    protocol._error("CLUSTER_NO_AVAILABLE_SESSION",404)
 
 
 def configured(protocol, project, sprint, phone):
@@ -94,6 +157,11 @@ def capability(protocol, c, token):
             or (cfg["project"], cfg["sprint"]) != (row["project"], row["sprint"])
             or row["phone"] not in cfg["phones"]):
         protocol._error("SEQUENTIAL_CAPABILITY_EXPIRED", 403)
+    if "workers" in cfg:
+        from .managed_v3_cluster import db_now
+        host=c.execute("SELECT config_hash,expires FROM v3_sequence_hosts WHERE session=?",(row["session"],)).fetchone()
+        if not host or host[0]!=digest(cfg) or host[1]<=db_now(c):
+            protocol._error("CLUSTER_LAUNCHER_LEASE_EXPIRED",403)
     return row
 
 

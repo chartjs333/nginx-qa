@@ -89,7 +89,7 @@ def capture_result(store, c, state, archive, assignment, *, bundle=None, result_
                  "terminal supervisor receipt has no valid slot identity")
         if store.cluster:
             from .managed_v3_cluster import result_bundle
-            bundle=result_bundle(store,snapshot)
+            bundle=result_bundle(store,c,snapshot)
         else:
             bundle = Path(result_root) / slot / (attempt[0] + ".bundle")
     else:

@@ -1,0 +1,80 @@
+# Deploy one or more identical stacks on independent physical hosts. The same
+# HA PostgreSQL endpoint and HA-mounted artifact filesystem are required.
+x-control: &control
+  image: nginxqa-server:local
+  user: "10001:10001"
+  init: true
+  restart: unless-stopped
+  read_only: true
+  tmpfs: ["/tmp"]
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  environment: &env
+    NGINX_QA_MANAGED_CLUSTER_CONFIG: /cluster-config/authority.json
+    NGINX_QA_MANAGED_SECRET_POLICY: /secret-policy/policy.json
+    NGINX_QA_ARTIFACT_QUOTA_BYTES: "${NGINX_QA_ARTIFACT_QUOTA_BYTES:-34359738368}"
+    NGINX_QA_STORAGE_RESERVE_BYTES: "${NGINX_QA_STORAGE_RESERVE_BYTES:-268435456}"
+  volumes: &volumes
+    - ${NGINX_QA_CLUSTER_CONFIG_DIR:?private cluster config required}:/cluster-config:ro
+    - ${NGINX_QA_MANAGED_WORKFLOW_DIR:-./deploy/server/managed-workflow}:/workflow:ro
+    - ${NGINX_QA_MANAGED_SECRET_POLICY_DIR:-./deploy/server/managed-secret-policy}:/secret-policy:ro
+    - control-scratch:/managed-v3
+    - cluster-artifacts:/managed-artifacts
+  cpus: 1
+  mem_limit: 512m
+  pids_limit: 48
+services:
+  controller:
+    <<: *control
+    entrypoint: ["python","-m","nginx_qa.managed_runtime_v3"]
+    command: ["dispatch","--loop","--config","/workflow/workflow.json"]
+  agent-api:
+    <<: *control
+    entrypoint: ["python","-m","nginx_qa.managed_v3_agent_http"]
+    volumes:
+      - ${NGINX_QA_CLUSTER_CONFIG_DIR:?private cluster config required}:/cluster-config:ro
+      - ${NGINX_QA_MANAGED_WORKFLOW_DIR:-./deploy/server/managed-workflow}:/workflow:ro
+      - ${NGINX_QA_MANAGED_SECRET_POLICY_DIR:-./deploy/server/managed-secret-policy}:/secret-policy:ro
+      - ${NGINX_QA_MANAGED_AGENT_AUTH_DIR:-./deploy/server/managed-agent-auth}:/agent-auth:ro
+      - control-scratch:/managed-v3
+      - cluster-artifacts:/managed-artifacts
+      - agent-control:/agent-control
+  gateway:
+    image: nginx:1.28-alpine
+    user: "10001:10001"
+    entrypoint: ["nginx","-g","daemon off;"]
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${NGINX_QA_CLUSTER_HTTP_PORT:-8025}:8080"
+    volumes:
+      - ./deploy/cluster/nginx.conf:/etc/nginx/nginx.conf:ro
+      - agent-control:/agent-control:ro
+    depends_on: [agent-api]
+  publisher:
+    <<: *control
+    profiles: ["publish"]
+    entrypoint: ["python","-m","nginx_qa.managed_runtime_v3"]
+    command: ["publish","--loop","--config","/publication/targets.json"]
+    volumes:
+      - ${NGINX_QA_CLUSTER_CONFIG_DIR:?private cluster config required}:/cluster-config:ro
+      - ${NGINX_QA_MANAGED_SECRET_POLICY_DIR:-./deploy/server/managed-secret-policy}:/secret-policy:ro
+      - ${NGINX_QA_MANAGED_PUBLICATION_DIR:-./deploy/server/managed-publication}:/publication:ro
+      - control-scratch:/managed-v3
+      - cluster-artifacts:/managed-artifacts:ro
+networks:
+  default:
+    external: true
+    name: "${NGINX_QA_CLUSTER_NETWORK:?precreated trusted controller network}"
+volumes:
+  cluster-artifacts:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: "${NGINX_QA_CLUSTER_ARTIFACT_DIR:?pre-mounted shared HA artifact directory}"
+  control-scratch:
+  agent-control:

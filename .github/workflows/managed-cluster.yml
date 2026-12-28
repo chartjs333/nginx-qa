@@ -1,0 +1,106 @@
+name: Managed v3 distributed cluster qualification
+on:
+  push:
+    branches: [codex/native-registry-read-index]
+    paths:
+      - nginx_qa/**
+      - native/**
+      - compose.cluster.*.yaml
+      - deploy/cluster/**
+      - Dockerfile.server
+      - Dockerfile.supervisor
+      - tools/smoke_managed_cluster.py
+      - tests/native_cluster_probe.py
+      - tests/test_postgres_managed_cluster.py
+      - .github/workflows/managed-cluster.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  cross-stack-failover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Prepare disposable infrastructure and private credentials
+        run: |
+          python -m pip install -r requirements-dev.txt -r requirements-postgres.txt
+          export CLUSTER_TEST_ROOT="$RUNNER_TEMP/qa-cluster"
+          mkdir -p "$CLUSTER_TEST_ROOT"/{config,workflow,auth,jobs/jobs,artifacts}
+          chmod 0755 "$CLUSTER_TEST_ROOT"
+          sudo chown root:10001 "$CLUSTER_TEST_ROOT/artifacts"
+          sudo chmod 0770 "$CLUSTER_TEST_ROOT/artifacts"
+          cp tests/native_cluster_probe.py "$CLUSTER_TEST_ROOT/jobs/jobs/probe.py"
+          chmod 0755 "$CLUSTER_TEST_ROOT/jobs/jobs/probe.py"
+          printf 'cluster-probe\t3\t/jobs/probe.py\n' > "$CLUSTER_TEST_ROOT/jobs/jobs.tsv"
+          docker network create qa-cluster-ci
+          python - <<'PYCI'
+          import hashlib,json,os,secrets,subprocess,uuid
+          from pathlib import Path
+          root=Path(os.environ["CLUSTER_TEST_ROOT"])
+          password=secrets.token_hex(24)
+          print("::add-mask::"+password)
+          subprocess.run(["docker","run","-d","--name","qa-cluster-db","--network","qa-cluster-ci",
+                          "-p","127.0.0.1:15432:5432","-e","POSTGRES_PASSWORD="+password,"postgres:16"],check=True)
+          authority=str(uuid.uuid4())
+          for sub,host,port in (("host","127.0.0.1",15432),("node","qa-cluster-db",5432)):
+              file=root/("host-dsn" if sub=="host" else "config/dsn")
+              file.write_text(f"postgresql://postgres:{password}@{host}:{port}/postgres")
+              filename=root/"host-authority.json" if sub=="host" else root/"config/authority.json"
+              filename.write_text(json.dumps({"authority":authority,"schema":"cluster_qualification",
+                                             "dsn_file":str(file) if sub=="host" else "/cluster-config/dsn"}))
+          (root/"workflow/workflow.json").write_text(json.dumps({"nodes":{},"outcomes":{"cluster-probe":"DONE"}}))
+          (root/"auth/roles.json").write_text("{}")
+          PYCI
+          sudo chown -R root:10001 "$CLUSTER_TEST_ROOT/config"
+          sudo chmod 0750 "$CLUSTER_TEST_ROOT/config"
+          sudo chmod 0640 "$CLUSTER_TEST_ROOT/config/"*
+          chmod 0600 "$CLUSTER_TEST_ROOT/host-dsn"
+          cat >> "$GITHUB_ENV" <<EOF
+          CLUSTER_TEST_ROOT=$CLUSTER_TEST_ROOT
+          NGINX_QA_CLUSTER_CONFIG_DIR=$CLUSTER_TEST_ROOT/config
+          NGINX_QA_CLUSTER_ARTIFACT_DIR=$CLUSTER_TEST_ROOT/artifacts
+          NGINX_QA_MANAGED_WORKFLOW_DIR=$CLUSTER_TEST_ROOT/workflow
+          NGINX_QA_MANAGED_AGENT_AUTH_DIR=$CLUSTER_TEST_ROOT/auth
+          NGINX_QA_CLUSTER_JOBS_DIR=$CLUSTER_TEST_ROOT/jobs
+          NGINX_QA_CLUSTER_JOBS=cluster-probe
+          NGINX_QA_CLUSTER_NETWORK=qa-cluster-ci
+          NGINX_QA_CLUSTER_NODE=cleanup
+          NGINX_QA_WORKSPACE_GC_DELAY_SECONDS=0
+          EOF
+          for i in $(seq 1 60); do docker exec qa-cluster-db pg_isready -U postgres && break; sleep 1; done
+      - name: Build and qualify real controllers and C++ nodes
+        run: |
+          docker build -f Dockerfile.server -t nginxqa-server:local .
+          docker build -f Dockerfile.supervisor -t nginxqa-supervisor:local .
+          docker compose -f compose.cluster.control.yaml config --quiet
+          docker compose -f compose.cluster.node.yaml config --quiet
+          set -o pipefail
+          sudo -E "$(command -v python)" -m tools.smoke_managed_cluster | tee cluster-report.jsonl
+      - name: Diagnostics
+        if: failure()
+        run: |
+          for kind in control node; do for tag in a b; do
+            docker compose -f "compose.cluster.$kind.yaml" -p "qa-cluster-$kind-$tag" ps || true
+            docker compose -f "compose.cluster.$kind.yaml" -p "qa-cluster-$kind-$tag" logs --tail=100 || true
+          done; done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: managed-cluster-qualification
+          path: cluster-report.jsonl
+          if-no-files-found: ignore
+      - name: Destroy disposable stacks and credentials
+        if: always()
+        run: |
+          for kind in control node; do for tag in a b; do
+            docker compose -f "compose.cluster.$kind.yaml" -p "qa-cluster-$kind-$tag" down -v --remove-orphans || true
+          done; done
+          docker rm -f qa-cluster-db || true
+          docker network rm qa-cluster-ci || true
+          if [ -n "$CLUSTER_TEST_ROOT" ]; then sudo rm -rf -- "$CLUSTER_TEST_ROOT"; fi
