@@ -1,5 +1,6 @@
 """Cutover of a real interrupted legacy integration, not host-side replay."""
 import json
+import unittest
 from pathlib import Path
 
 from nginx_qa.managed_continuity import ManagedContinuityRuntime
@@ -244,6 +245,7 @@ class LegacyRecoveryTests(legacy.ManagedImportFixture):
         replay=submit_coordinator(reopened,self.project_id,sprint,context["context_id"],"coordinator",payload,{})
         self.assertTrue(replay["deduplicated"])
         self.assertEqual(replay["produced_record_ids"],response["produced_record_ids"])
+        self.assertTrue(reconcile_one(reopened,self.project_id,sprint,{}))
         state=reopened.state(self.project_id,sprint)["state"]
         self.assertEqual(state["legacy_status"],"active")
         self.assertEqual(len(state["assignments"]),1)
@@ -255,6 +257,44 @@ class LegacyRecoveryTests(legacy.ManagedImportFixture):
         changed={**payload,"parameters":{**payload["parameters"],"recovery_idempotency_key":"different"}}
         with self.assertRaises(ValueError):
             submit_coordinator(reopened,self.project_id,sprint,context["context_id"],"coordinator",changed,{})
+
+    def test_migrates_import_child_already_accepted_on_legacy(self):
+        from datetime import datetime,timezone
+        from nginx_qa.managed_import import ManagedImportError
+        from nginx_qa.sprint_types import recovery_request_fingerprint
+        from nginx_qa.managed_v3_workflow import submit_coordinator
+        def fail(point,_):
+            if point=="after_validate":
+                raise RuntimeError("inject failure after frozen plan")
+        importer=self.importer(fault_injector=fail)
+        with self.assertRaises(ManagedImportError):
+            importer.start(self.project_id,self.request)
+        parent=importer.store.lookup(self.project_id,self.request.idempotency_key)
+        sprint=parent["sprint_id"]
+        ctx=importer.store.runtime_state(self.project_id,sprint)["coordinator_contexts"][0]
+        params={"failed_attempt_id":parent["attempt_id"],"recovery_idempotency_key":"legacy-child-key"}
+        fingerprint=recovery_request_fingerprint(ctx["context_id"],ctx["graph_revision"],"RETRY_IMPORT",parent["attempt_id"],None,params)
+        def pending(state,_):
+            state["recovery_records"].append({"recovery_id":"fixture-import-recovery","coordinator_id":"coordinator",
+                "context_id":ctx["context_id"],"graph_revision":ctx["graph_revision"],"idempotency_key":"fixture-recovery-key",
+                "request_fingerprint":fingerprint,"action":"RETRY_IMPORT","parameters":params,"import_attempt_id":parent["attempt_id"],
+                "assignment_id":None,"join_target":None,"produced_record_ids":[],"response":None,"normalized_error":None,
+                "evidence":{},"status":"pending","created_at":"2026-10-03T10:00:00+00:00","completed_at":None})
+        importer.store.mutate_runtime_state(self.project_id,sprint,pending,require_active=False)
+        importer.store.begin_retry_import(self.project_id,sprint,"fixture-import-recovery",
+            attempt_id_factory=lambda:"fixture-running-child",clock=lambda:datetime(2026,10,3,10,1,tzinfo=timezone.utc))
+        package=self.base/"running-retry-package"
+        export_legacy(importer.store.database_path,package,{},**APPROVAL)
+        store=RuntimeStore(self.base/"v3",self.base/"v3-artifacts")
+        store.import_package(package)
+        self.assertTrue(reconcile_one(store,self.project_id,sprint,{}))
+        self.assertFalse(reconcile_one(RuntimeStore(store.root,store.artifacts),self.project_id,sprint,{}))
+        with store.connect() as c:
+            state,archive,domain=load(c,self.project_id,sprint)
+            self.assertEqual(state["legacy_status"],"active")
+            self.assertEqual(domain["import_attempts"][-1]["attempt_id"],"fixture-running-child")
+            self.assertEqual(domain["import_attempts"][-1]["status"],"succeeded")
+            self.assertEqual(archive["import_attempts"][-1]["status"],"running")
 
     def test_native_graph_repair_checks_commit_replays_and_preserves_archive(self):
         import hashlib
@@ -278,3 +318,93 @@ class LegacyRecoveryTests(legacy.ManagedImportFixture):
             self.assertEqual(archive["graph_revision"],1)
             self.assertEqual(domain["graph_revision"],2)
             self.assertEqual(len(domain["repairs"]),1)
+
+
+class NativeImportRecoveryTests(unittest.TestCase):
+    """Pinned native recovery uses real Git/SQLite independently of legacy
+    workspace root setup, which is covered by LegacyRecoveryTests."""
+    def test_retry_and_repair_atomicity_on_verified_bundles(self):
+        import hashlib
+        import tempfile
+        from nginx_qa.managed_git_safety import git,git_env
+        from nginx_qa.managed_runtime_v3 import canonical,digest,validate_state
+        from nginx_qa.managed_v3_publication import install_bundle
+        from nginx_qa.managed_v3_workflow import submit_coordinator
+        from nginx_qa.managed_v3_repair import repair
+        from nginx_qa.managed_continuity import ManagedContinuityError
+        from nginx_qa.sprint_types import canonical_json_sha256
+        with tempfile.TemporaryDirectory() as name:
+            root=Path(name);repo=root/"repo";repo.mkdir()
+            git(repo,"init","--initial-branch=base","--template=")
+            service=b"print('managed')\n"
+            (repo/"service.py").write_bytes(service)
+            manifest=legacy.ManagedImportFixture.manifest_fixture(hashlib.sha256(service).hexdigest())
+            raw=json.dumps(manifest).encode()
+            (repo/"manifest.json").write_bytes(raw)
+            git(repo,"add",".")
+            git(repo,"commit","-m","fixture",env=dict(git_env(),GIT_AUTHOR_NAME="QA",GIT_AUTHOR_EMAIL="qa@example.invalid",
+                GIT_COMMITTER_NAME="QA",GIT_COMMITTER_EMAIL="qa@example.invalid"))
+            bundle=root/"source.bundle"
+            git(repo,"bundle","create",str(bundle),"HEAD")
+            store=RuntimeStore(root/"store",root/"artifacts")
+            artifact,head=install_bundle(store,bundle)
+            identity={"project_id":"project","repository_id":"main","commit":head,"manifest_path":"manifest.json",
+                "manifest_sha256":hashlib.sha256(raw).hexdigest()}
+            context={"context_id":"retry-context","graph_revision":1,"reason_code":"SPRINT_PREPARE_FAILED",
+                     "failure_scope":"prepare","import_attempt_id":"parent"}
+            archive={"schema_version":2,"sprint_type":"managed_workspace_v1","sprint_id":"sprint","identity":identity,
+                "workspace_source_commit":head,"status":"failed","graph_revision":1,
+                "graph_revisions":[{"revision":1,"definition":manifest,"definition_sha256":canonical_json_sha256(manifest)}],
+                "workflow":None,"result_receipts":[],"review_assignments":[],"reviews":[],"assignments":[],"repairs":[],
+                "port_leases":[],"coordinator_contexts":[context],
+                "import_attempts":[{"attempt_id":"parent","idempotency_key":"initial","identity":identity,"status":"failed"}],
+                "repository":{"canonical_remote":"example.invalid/acme/repository","mirror_storage_key":"mirror-"+"a"*64}}
+            state=validate_state({"schema_version":3,"runtime_kind":"native-isolated-pool","project_id":"project",
+                "sprint_id":"sprint","legacy_status":"failed","legacy_state_sha256":digest(archive),"archive_sha256":digest(archive),
+                "checkpoint_count":0,"checkpoints_sha256":digest([]),"active_assignment_ids":[],"assignments":[],"workspaces":[],
+                "integration_workspaces":[],"branch_leases":[],"native_attempts":[],"source_artifacts":[{"artifact":artifact,"head":head}],
+                "import_recovery":[{"attempt_id":"parent","generation":0,"source_commit":head,
+                                    "plans":[{"node_id":"build","initial_head_commit":head}]}]})
+            with store.connect() as c:
+                c.execute("INSERT INTO packages VALUES(?)",("fixture",))
+                c.execute("INSERT INTO sprints VALUES(?,?,?,?,?)",("project","sprint",canonical(state),canonical(archive),"fixture"))
+            request={"action":"RETRY_IMPORT","idempotency_key":"retry-one",
+                     "parameters":{"failed_attempt_id":"parent","recovery_idempotency_key":"child-one"}}
+            wrong={**request,"parameters":{**request["parameters"],"failed_attempt_id":"unknown"}}
+            with self.assertRaises(ValueError):
+                submit_coordinator(store,"project","sprint","retry-context","coordinator",wrong,{})
+            self.assertEqual(store.state("project","sprint")["state"],state)
+            result=submit_coordinator(store,"project","sprint","retry-context","coordinator",request,{})
+            self.assertEqual(result["status"],"RECOVERY_COMPLETED")
+            self.assertTrue(submit_coordinator(store,"project","sprint","retry-context","coordinator",request,{})["deduplicated"])
+            # A crash/restart between the child receipt and activation is a
+            # normal recovery state. Inject unavailable artifact during the
+            # first activation and restore it before retrying the child.
+            self.assertEqual(store.state("project","sprint")["state"]["legacy_status"],"failed")
+            source=store.artifacts/(artifact+".bundle")
+            unavailable=root/"unavailable.bundle"
+            source.rename(unavailable)
+            self.assertTrue(reconcile_one(RuntimeStore(store.root,store.artifacts),"project","sprint",{}))
+            self.assertEqual(store.state("project","sprint")["state"]["assignments"],[])
+            unavailable.rename(source)
+            with store.connect() as c:
+                _,_,failed_domain=load(c,"project","sprint")
+                self.assertEqual(failed_domain["import_attempts"][-1]["status"],"failed")
+                retry_context=failed_domain["coordinator_contexts"][-1]
+            second={"action":"RETRY_IMPORT","idempotency_key":"retry-two",
+                    "parameters":{"failed_attempt_id":result["produced_record_ids"][0],"recovery_idempotency_key":"child-two"}}
+            self.assertEqual(submit_coordinator(store,"project","sprint",retry_context["context_id"],"coordinator",second,{})["status"],"RECOVERY_COMPLETED")
+            self.assertTrue(reconcile_one(RuntimeStore(store.root,store.artifacts),"project","sprint",{}))
+            request={"expected_revision":1,"repair_source_commit":head,"idempotency_key":"repair-one",
+                     "patch":{"checksum_metadata":manifest["files"]}}
+            self.assertEqual(repair(store,"sprint",request)["graph_revision"],2)
+            self.assertTrue(repair(store,"sprint",request)["deduplicated"])
+            with self.assertRaises(ManagedContinuityError):
+                repair(store,"sprint",{**request,"idempotency_key":"stale"})
+            with store.connect() as c:
+                current,old,domain=load(c,"project","sprint")
+                self.assertEqual(old,archive)
+                self.assertEqual(current["legacy_status"],"active")
+                self.assertEqual(domain["graph_revision"],2)
+                self.assertEqual(len(current["branch_leases"]),1)
+                self.assertEqual(len(domain["import_attempts"]),3)

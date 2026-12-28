@@ -127,6 +127,7 @@ def load(c, project, sprint):
         domain["scope_control"]=deepcopy(archive["scope_control"])
         domain["scope_execution_revision"]=int(archive.get("execution_revision") or 0)
     domain.setdefault("scope_execution_revision",int(archive.get("execution_revision") or 0))
+    domain["historically_settled_contexts"]=[ctx["context_id"] for ctx in archive.get("coordinator_contexts",[]) if _is_rework_limit_context(ctx) or any(r.get("context_id")==ctx["context_id"] and _recovery_settles_context(archive,r) for r in archive.get("recovery_records",[]))]
     bind_scope(state,domain)
     return state,archive,domain
 
@@ -147,6 +148,7 @@ def scope_projection(state,domain):
     reviews=[r for r in domain["review_assignments"] if r["source_assignment_id"] in ids]
     contexts=domain.get("coordinator_contexts",[])
     settled=[{"context_id":r["context"],"status":"completed"} for r in domain.get("legacy_recoveries",[]) if r["status"]!="pending"]
+    settled.extend({"context_id":ctx,"status":"completed"} for ctx in domain.get("historically_settled_contexts",[]))
     projection={"sprint_type":"managed_workspace_v1","status":state["legacy_status"],
                 "sprint_id":state["sprint_id"],"execution_revision":domain.get("scope_execution_revision",0),
                 "graph_revision":domain["graph_revision"],"graph_revisions":domain["graph_revisions"],
@@ -207,7 +209,7 @@ def save(c,state,domain,event=None):
     c.execute("UPDATE sprints SET state_json=? WHERE project=? AND sprint=?",(canonical(state),project,sprint))
     c.execute("""INSERT INTO v3_workflows VALUES(?,?,?) ON CONFLICT(project,sprint)
                 DO UPDATE SET body=excluded.body""",(project,sprint,canonical(domain)))
-    if state["legacy_status"] != "active":
+    if state["legacy_status"] != "active" and not any(a["status"]=="running" for a in domain.get("import_attempts",[])):
         c.execute("DELETE FROM v3_workflow_due WHERE project=? AND sprint=?",(project,sprint))
     else:
         c.execute("INSERT INTO v3_workflow_due(project,sprint,next_at) VALUES(?,?,0) ON CONFLICT(project,sprint) DO UPDATE SET next_at=0",(project,sprint))
@@ -642,6 +644,8 @@ def resume_legacy_coordinator(store,c,state,archive,domain,policies,*,only_conte
             fingerprint=recovery_request_fingerprint(context["context_id"],legacy["graph_revision"],action,legacy.get("import_attempt_id"),legacy.get("assignment_id"),legacy["parameters"],legacy.get("join_target"))
             _require(fingerprint==legacy["request_fingerprint"],"legacy recovery fingerprint mismatch")
             if action=="APPLY_REPAIR":
+                _require(sum(context.get(k) is not None for k in ("import_attempt_id","failed_assignment_id","join_target"))==1,
+                         "repair context must have exactly one target")
                 from .managed_v3_repair import apply_repair
                 _,rid=apply_repair(store,c,state,archive,domain,legacy["parameters"]["request"],context)
                 produced=[rid]
@@ -814,6 +818,10 @@ def reconcile_one(store,project,sprint,policies,integration=None):
         state,archive,domain=load(c,project,sprint)
         if state["legacy_status"] not in ("active","failed"):
             return False
+        if state["legacy_status"]=="failed":
+            from .managed_v3_import_recovery import reconcile_import
+            if reconcile_import(store,c,state,archive,domain,policies):
+                return True
         if resume_legacy_coordinator(store,c,state,archive,domain,policies):
             return True
         if state["legacy_status"]!="active":

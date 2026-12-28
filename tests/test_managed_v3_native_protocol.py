@@ -179,6 +179,10 @@ class NativeProtocolTests(unittest.TestCase):
         operator={OPERATOR_HEADER:"credentialed_operator"}
         with self.client() as api:
             self.assertEqual(api.get(context_path,headers=self.headers("2891")).status_code,403)
+            amendments=prefix+f"/sprints/{self.sprint}/scope-amendments"
+            self.assertEqual(api.get(amendments+"/preflight").status_code,401)
+            self.assertEqual(api.get(amendments+"/preflight",headers=operator).json()["versioned_apply_mechanism"],"human_scope_workflow")
+            self.assertEqual(api.post(amendments,json={},headers=operator).json()["detail"]["error"],"SCOPE_HUMAN_DECISION_REQUIRED")
             context=api.get(context_path,headers=self.headers()).json()
             cas={k:context[k] for k in ("expected_execution_revision","expected_scope_revision")}
             payload={**cas,"assignment_id":self.aid,"reason":"Additional checks",

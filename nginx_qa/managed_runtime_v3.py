@@ -344,15 +344,31 @@ def _legacy_recovery_sources(state,control,mirror,artifacts):
     pending=[r for r in state.get("recovery_records",[]) if r.get("status")=="pending" and r.get("action")=="APPLY_REPAIR"]
     commits.update(r["parameters"]["request"]["repair_source_commit"] for r in pending)
     if state["status"]=="failed" and state.get("workflow") is None:
-        known=set(a["attempt_id"] for a in state.get("import_attempts",[]) if a["status"]=="failed")
+        known={a["attempt_id"]:a["status"] for a in state.get("import_attempts",[])}
         records=control.get("start_idempotency_records",[])
+        by_id={r["attempt_id"]:r for r in records}
         for parent in records:
             aid=parent.get("attempt_id")
-            if aid not in known or parent.get("status")!="FAILED" or any(r.get("recovery_of_attempt_id")==aid for r in records):
+            if known.get(aid) not in ("failed","running") or any(r.get("recovery_of_attempt_id")==aid for r in records):
+                continue
+            if known[aid]=="failed" and parent.get("status")!="FAILED":
+                continue
+            if known[aid]=="running" and parent.get("status") not in ("VALIDATING","PREPARING","ACTIVATING"):
                 continue
             source=parent.get("workspace_source_commit")
+            # The legacy retry child may have committed its receipt but not
+            # yet copied its frozen plans. Walk the validated lineage only.
             evidence=parent.get("evidence") or {}
             plans=evidence.get("plans")
+            ancestor=parent
+            visited={aid}
+            while not plans and ancestor.get("recovery_of_attempt_id"):
+                ancestor=by_id.get(ancestor["recovery_of_attempt_id"],{})
+                prior=ancestor.get("attempt_id")
+                if not prior or prior in visited or ancestor.get("workspace_source_commit")!=source or ancestor.get("pinned_identity")!=state["identity"]:
+                    break
+                visited.add(prior)
+                plans=(ancestor.get("evidence") or {}).get("plans")
             if (not source or source!=state.get("workspace_source_commit") or parent.get("pinned_identity")!=state["identity"]
                     or not isinstance(plans,list) or not plans or not isinstance(parent.get("recovery_generation"),int)):
                 continue

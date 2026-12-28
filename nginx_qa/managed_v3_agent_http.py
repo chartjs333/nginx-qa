@@ -132,6 +132,35 @@ def create_app(protocol):
         return await scope_dispatch(control,protocol,unquote(project).strip(),sprint,action,request_id,
                                     bytes(raw),request.headers.get(ROLE_TOKEN_HEADER,""),actor)
 
+    @app.get("/api/v1/projects/{project}/sprints/{sprint}/scope-amendments/preflight")
+    @app.post("/api/v1/projects/{project}/sprints/{sprint}/scope-amendments")
+    async def scope_amendment_preflight(project: str,sprint: str,request: Request):
+        from .managed_v3_workflow import load,scope_projection
+        from .scope_workflow import scope_revision,execution_revision
+        project=unquote(project).strip()
+        with protocol.store.connect() as c:
+            if not c.execute("SELECT 1 FROM sprints WHERE project=?",(project,)).fetchone():
+                return JSONResponse({},404,headers={NOT_MANAGED:"1"})
+            if not re.fullmatch(r"credentialed_operator|operator-[0-9a-f]{16}",request.headers.get(OPERATOR_HEADER,"")):
+                return JSONResponse({"detail":{"error":"OPERATOR_SESSION_REQUIRED"}},401)
+            if not c.execute("SELECT 1 FROM sprints WHERE project=? AND sprint=?",(project,sprint)).fetchone():
+                return JSONResponse({"detail":{"error":"SCOPE_SPRINT_CONFLICT"}},409)
+            state,archive,domain=load(c,project,sprint)
+            # The legacy one-shot endpoint applies only to its old sequential
+            # conditional graph. Managed native execution uses the versioned
+            # human ledger and never bypasses its validation or ACK.
+            if request.method=="POST":
+                return JSONResponse({"detail":{"error":"SCOPE_HUMAN_DECISION_REQUIRED"}},409)
+            projection=scope_projection(state,domain)
+            return JSONResponse({"schema_version":1,"runtime_type":"managed_workspace_v1","applicable":False,
+                "project_id":project,"sprint_id":sprint,"execution_revision":execution_revision(projection),
+                "effective_scope_revision":scope_revision(projection),"amendment_mode":"versioned_v2",
+                "accepts_new_amendment":state["legacy_status"]=="active",
+                "versioned_apply_mechanism":"human_scope_workflow",
+                "scope_request_endpoint":f"/api/v1/projects/{project}/sprints/{sprint}/scope-requests","mutated":False,
+                "source_repository":{"repository_key":archive["repository"]["canonical_remote"],"resolution":"verified_bundle"}},
+                headers={"Cache-Control":"private, no-store"})
+
     @app.post("/api/v1/sprints/{sprint}/repair")
     async def graph_repair(sprint: str,request: Request):
         from .managed_v3_repair import repair
@@ -246,8 +275,9 @@ class AgentProxy:
         actor=""
         # Only the trusted host authenticates this private marker. Never copy
         # the caller's private header, even if it is present.
-        if self.operator and method=="POST" and (SPRINT_GUARD.fullmatch(path) or
-                re.search(r"/scope-requests/[^/]+/(validate|decisions)$",path)):
+        if self.operator and ((method=="POST" and (SPRINT_GUARD.fullmatch(path) or
+                re.search(r"/scope-requests/[^/]+/(validate|decisions)$",path))) or
+                re.search(r"/scope-amendments(?:/preflight)?$",path)):
             from fastapi import HTTPException
             try:
                 actor=self.operator(Request(scope))

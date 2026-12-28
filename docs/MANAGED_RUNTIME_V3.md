@@ -464,8 +464,10 @@ Operator decisions are authenticated by the existing server-side operator
 session/CSRF or admin credential before forwarding over the private Unix
 socket. Role credentials can create requests, not approve them. The source
 must be an exact verified Git document in a project-bound artifact. The
-legacy one-shot amendments, email notification delivery, arbitrary remote
-source fetching and scope-governed merge authorization remain release gates;
+legacy one-shot sequential amendment does not apply to native managed state;
+its preflight points to the human workflow and direct apply is rejected.
+Email notification delivery, arbitrary remote source fetching and
+scope-governed merge authorization remain release gates;
 this is not yet universal Scope Control parity.
 
 The controller can retry frozen PREPARED legacy merges with the original
@@ -487,10 +489,13 @@ terminal or scope-governed recovery cases remain fail-closed. A failed
 pre-activation import with a fully pinned legacy activation plan can now
 retry directly in native SQLite from verified source and initial-head
 bundles exported before the legacy fence. The old import attempt remains
-immutable; the child receipt and native entry assignments commit together.
-Earlier packages without these pinned plans, legacy running retry children,
-and failure paths without a complete frozen plan require further migration
-qualification. APPLY_REPAIR and operator graph repair share the legacy
+immutable; the accepted child receipt commits first, and the reconciler
+activates native entry assignments in a separate atomic transaction. On
+failed activation it rolls back all assignment/lease changes, records the
+failed child and makes a new Coordinator context available for a bounded
+retry. A legacy running retry child can carry its ancestor’s frozen plan.
+Earlier packages without pinned plans and failed imports lacking a complete
+frozen plan still require further migration qualification. APPLY_REPAIR and operator graph repair share the legacy
 patch, graph schema and historical immutability rules; exact source
 checksums, active assignment targets and join token vectors are checked.
 A repaired divergent join must still pass the native merge gate. Pending

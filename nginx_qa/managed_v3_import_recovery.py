@@ -1,11 +1,12 @@
 """Retry a fully pinned failed import with native, not legacy, ownership."""
 from copy import deepcopy
 import hashlib
+import sqlite3
 
 from .managed_continuity import _stable_id, _graph_revision
 from .managed_import import managed_schema_errors
 from .managed_runtime_v3 import _require
-from .managed_v3_workflow import create_assignment, now, record, _bundle_at_commit
+from .managed_v3_workflow import create_assignment, now, record, _bundle_at_commit, save
 from .managed_v3_scope import read_source
 from .managed_v3_publication import bundle_repo
 from .managed_git_safety import git
@@ -24,10 +25,23 @@ def retry_import(store,c,state,archive,domain,context,request,policies):
     attempts=domain["import_attempts"]
     parent=record(attempts,"attempt_id",parent_id)
     _require(parent["status"]=="failed" and not any(a["idempotency_key"]==key for a in attempts),"retry import conflict")
-    pinned=record(state.get("import_recovery",[]),"attempt_id",parent_id)
+    pinned=record(state.get("import_recovery",[])+domain.get("native_import_plans",[]),"attempt_id",parent_id)
     source=pinned["source_commit"]
     _require(pinned["generation"]<100 and source==archive["workspace_source_commit"]
              and parent["identity"]==archive["identity"],"retry import provenance conflict")
+    _require(not any(a["status"]=="running" for a in attempts),"another import retry is running")
+    child_id=_stable_id("attempt",state["sprint_id"],parent_id,key,compact=True)
+    # Match the legacy acceptance contract: a durable child and its completed
+    # recovery receipt precede potentially expensive Git materialization.
+    attempts.append({**deepcopy(parent),"attempt_id":child_id,"idempotency_key":key,"status":"running",
+        "phase":"VALIDATE","recovery_of_attempt_id":parent_id,"recovery_generation":pinned["generation"]+1,
+        "prepared_artifact_ids":[],"activation_response":None,"created_at":now(),"updated_at":now()})
+    domain.setdefault("native_import_plans",[]).append({**deepcopy(pinned),"attempt_id":child_id,"generation":pinned["generation"]+1})
+    return [child_id]
+
+
+def _activate(store,c,state,archive,domain,child,pinned,policies):
+    source=pinned["source_commit"]
     graph_revision=_graph_revision(domain,1)
     definition=graph_revision["definition"]
     _require(graph_revision["definition_sha256"]==canonical_json_sha256(definition)
@@ -44,7 +58,6 @@ def retry_import(store,c,state,archive,domain,context,request,policies):
     execution=definition["execution"]
     entries=[execution["start_node"]] if execution["mode"]=="sequential" else execution["start_nodes"]
     _require(len(pinned["plans"])==len(entries) and {p["node_id"] for p in pinned["plans"]}==set(entries),"import entry plan mismatch")
-    child=_stable_id("attempt",state["sprint_id"],parent_id,key,compact=True)
     workflow=domain["workflow"]
     _require(not workflow["occurrences"] and not workflow["transition_tokens"],"failed import has native workflow")
     state["legacy_status"]="active"
@@ -71,9 +84,39 @@ def retry_import(store,c,state,archive,domain,context,request,policies):
             "generation":1,"activation_policy":"entry","trigger_token_ids":[],"state":"active",
             "assignment_ids":[aid],"created_at":now(),"completed_at":None})
         assignments.append(aid)
-    attempts.append({**deepcopy(parent),"attempt_id":child,"idempotency_key":key,"status":"succeeded",
-        "phase":"ACTIVATE","recovery_of_attempt_id":parent_id,"recovery_generation":pinned["generation"]+1,
-        "prepared_artifact_ids":[a["workspace_id"] for a in state["assignments"]],
-        "activation_response":{"sprint_id":state["sprint_id"],"assignment_ids":assignments,"runtime_kind":"native-isolated-pool"},
-        "created_at":now(),"updated_at":now()})
-    return [child]
+    child.update(status="succeeded",phase="ACTIVATE",
+        prepared_artifact_ids=[a["workspace_id"] for a in state["assignments"]],
+        activation_response={"sprint_id":state["sprint_id"],"assignment_ids":assignments,"runtime_kind":"native-isolated-pool"},
+        updated_at=now())
+
+
+def reconcile_import(store,c,state,archive,domain,policies):
+    """Resume one durable running child; failed effects are rolled back atomically."""
+    attempts=domain.get("import_attempts",[])
+    children=[a for a in attempts if a["status"]=="running"]
+    if not children:
+        return False
+    _require(len(children)==1 and state["legacy_status"]=="failed","ambiguous import retry")
+    child=children[0]
+    pinned=record(state.get("import_recovery",[])+domain.get("native_import_plans",[]),"attempt_id",child["attempt_id"])
+    candidate,changed=deepcopy(state),deepcopy(domain)
+    c.execute("SAVEPOINT native_import_activation")
+    try:
+        _activate(store,c,candidate,archive,changed,record(changed["import_attempts"],"attempt_id",child["attempt_id"]),pinned,policies)
+        save(c,candidate,changed,{"kind":"IMPORT_RETRY_ACTIVATED","attempt":child["attempt_id"]})
+    except (ValueError, OSError, sqlite3.IntegrityError):
+        c.execute("ROLLBACK TO native_import_activation")
+        c.execute("RELEASE native_import_activation")
+        child.update(status="failed",phase="PREPARE",updated_at=now())
+        context_id=_stable_id("context-import",state["sprint_id"],child["attempt_id"],compact=True)
+        context={"context_id":context_id,"graph_revision":domain["graph_revision"],"failure_scope":"prepare",
+                 "reason_code":"SPRINT_PREPARE_FAILED","import_attempt_id":child["attempt_id"],
+                 "failed_assignment_id":None,"join_target":None,"source_commit":None,"result_commit":None,
+                 "normalized_error":{"code":"SPRINT_PREPARE_FAILED","http_status":409,"phase":"PREPARE","issue_codes":[]}}
+        domain.setdefault("coordinator_contexts",[]).append(context)
+        domain["legacy_recoveries"].append({"context":context_id,"pending":[],"status":"pending"})
+        domain["blockers"].append({"reason":"LEGACY_COORDINATOR_REQUIRES_RECOVERY","context":context_id})
+        save(c,state,domain,{"kind":"IMPORT_RETRY_FAILED","attempt":child["attempt_id"],"context":context_id})
+    else:
+        c.execute("RELEASE native_import_activation")
+    return True
