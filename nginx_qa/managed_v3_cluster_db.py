@@ -210,3 +210,16 @@ class Authority:
                 yield
             finally:
                 raw.execute("SELECT pg_advisory_unlock(%s)", (self.key(purpose),))
+
+    @contextmanager
+    def try_lock(self, purpose):
+        """Non-waiting session lock for reconciliation, with the same fence key."""
+        with self.raw() as raw:
+            self.check(raw)
+            key=self.key(purpose)
+            acquired=raw.execute("SELECT pg_try_advisory_lock(%s)",(key,)).fetchone()[0]
+            try:
+                yield acquired
+            finally:
+                if acquired:
+                    raw.execute("SELECT pg_advisory_unlock(%s)",(key,))

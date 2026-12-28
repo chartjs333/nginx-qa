@@ -207,6 +207,30 @@ class OnlineIntakeTests(unittest.TestCase):
         self.assertEqual(self.activate(wrong).json()["detail"]["error"],"CLUSTER_SPRINT_MODE_CONFLICT")
         self.assertEqual(self.counts(),[0,0,0])
 
+    def test_abrupt_controller_loss_is_recovered_without_reupload(self):
+        pending=self.stage(payload={**self.head,"idempotency_key":"not-started"})
+        ident=self.stage()
+        with patch("nginx_qa.managed_v3_intake.export_prepared_intake",side_effect=SystemExit("simulated abrupt termination")):
+            with self.assertRaises(SystemExit):
+                self.a_intake.activate("9002",ident)
+        self.assertEqual(self.b_intake.detail("9002",ident)["status"],"activating")
+        self.assertEqual(self.counts(),[0,0,0])
+        # A live activation is never stolen.
+        with self.store.lock("intake-9002"):
+            self.assertEqual(self.b_intake.recover_once(),0)
+        self.assertEqual(self.b_intake.recover_once(),1)
+        self.assertEqual(self.b_intake.detail("9002",pending)["status"],"pending")
+        self.assertEqual(self.activate(ident).status_code,200)
+        self.assertEqual(self.counts(),[1,1,1])
+        self.assertEqual(self.b_intake.recover_once(),0)
+
+    def test_malformed_descriptor_and_credential_metadata_are_rejected(self):
+        for invalid in ("\ud800","test\x00key",OPERATOR,TOKEN):
+            result=self.a.post(self.base+"/pending-sprints",content=json.dumps({**self.head,"idempotency_key":invalid}),headers={**self.headers,"Content-Type":"application/json"})
+            self.assertEqual(result.status_code,400,result.text)
+        self.assertEqual(self.a.get(self.base+"/pending-sprints",headers=self.headers).json()["sprints"],[])
+        self.assertEqual(self.counts(),[0,0,0])
+
     def test_git_pin_survives_precommit_failure(self):
         ident=self.stage()
         with patch("nginx_qa.managed_v3_intake.export_prepared_intake",side_effect=OSError("test crash before export")):

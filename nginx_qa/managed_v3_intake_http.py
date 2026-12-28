@@ -4,6 +4,7 @@ This service is deliberately not mounted in the agent-only NGINX gateway.
 A separate loopback port must be exposed through the operator's TLS proxy.
 """
 import asyncio
+from contextlib import asynccontextmanager
 import hashlib
 import hmac
 import http.client
@@ -42,8 +43,10 @@ async def body(request):
             raise error("CLUSTER_INTAKE_BODY_TOO_LARGE",413)
         raw.extend(chunk)
     try:
-        return _strict_json_object(bytes(raw))
-    except ValueError:
+        result=_strict_json_object(bytes(raw))
+        json.dumps(result,ensure_ascii=False).encode("utf-8",errors="strict")
+        return result
+    except (ValueError,RecursionError):
         raise error("INVALID_MANAGED_SPRINT_REQUEST",400) from None
 
 
@@ -82,7 +85,10 @@ def descriptor(intake,payload,project=None):
     if manifest is not None:
         if not isinstance(manifest,dict) or manifest.get("sprint_type")!="managed_workspace_v1":
             raise error("MANAGED_GIT_START_REQUIRED",400)
-        manifest_hash=digest(manifest)
+        try:
+            manifest_hash=digest(manifest)
+        except (ValueError,RecursionError):
+            raise error("INVALID_MANAGED_SPRINT_REQUEST",400) from None
     if set(value)=={"request"}:
         value=value["request"]
     elif set(value)=={"kind","request"} and value["kind"]=="managed_git":
@@ -164,7 +170,28 @@ class Telegram:
 
 
 def create_app(intake,telegram=None):
-    app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None)
+    @asynccontextmanager
+    async def lifespan(app):
+        stop=asyncio.Event()
+        async def reconcile():
+            while not stop.is_set():
+                try:
+                    await asyncio.to_thread(intake.recover_once)
+                except (ClusterUnavailable,FileLockTimeout,ValueError,RuntimeError,OSError):
+                    # No local fallback or credential-bearing traceback.
+                    # Health and the durable receipt expose authority state.
+                    pass
+                try:
+                    await asyncio.wait_for(stop.wait(),timeout=5)
+                except TimeoutError:
+                    pass
+        task=asyncio.create_task(reconcile())
+        try:
+            yield
+        finally:
+            stop.set()
+            await task
+    app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None,lifespan=lifespan)
     telegram=telegram or Telegram(intake.policy.get("telegram"))
 
     @app.exception_handler(ManagedImportError)

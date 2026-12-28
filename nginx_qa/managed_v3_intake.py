@@ -18,7 +18,7 @@ import sqlite3
 import tempfile
 from uuid import uuid4
 
-from .git_provider import RepositorySpec, canonical_remote_from_address, ManagedFileLock
+from .git_provider import RepositorySpec, canonical_remote_from_address, ManagedFileLock, FileLockTimeout
 from .managed_import import (ManagedImportError, ManagedStartResult, ManagedPortReservationRegistry,
                              TransactionalSprintImporter, validate_start_request)
 from .managed_runtime_v3 import (canonical, digest, export_prepared_intake, _require)
@@ -160,6 +160,13 @@ class Intake:
             raise error("INVALID_MANAGED_SPRINT_REQUEST",400)
         if manifest_hash is not None and (not isinstance(manifest_hash,str) or not SHA.fullmatch(manifest_hash)):
             raise error("INVALID_MANAGED_SPRINT_REQUEST",400)
+        try:
+            for value in asdict(request).values():
+                value.encode("utf-8",errors="strict")
+            if any(ord(ch)<32 or ord(ch)==127 for ch in request.idempotency_key):
+                raise ValueError
+        except (UnicodeError,ValueError):
+            raise error("INVALID_MANAGED_SPRINT_REQUEST",400) from None
         if any(hmac.compare_digest(hashlib.sha256(value.encode()).hexdigest(),cfg["operator_sha256"])
                for value in asdict(request).values()):
             raise error("CLUSTER_INTAKE_CREDENTIAL_IN_REQUEST",400)
@@ -210,7 +217,7 @@ class Intake:
     def list(self,project):
         self.project(project)
         with self.store.connect() as c:
-            return [self._view(r) for r in c.execute("SELECT * FROM v3_intake_requests WHERE project=? ORDER BY id LIMIT 512",(project,))]
+            return [self._view(r) for r in c.execute("SELECT * FROM v3_intake_requests WHERE project=? ORDER BY CASE WHEN status IN ('pending','activating') THEN 0 ELSE 1 END,id LIMIT 512",(project,))]
 
     def detail(self,project,ident):
         self.project(project)
@@ -237,6 +244,14 @@ class Intake:
                 raise error("CLUSTER_AGENT_ROLE_NOT_CONFIGURED",409)
         for reviewer in manifest["execution"]["reviewers"]:
             if not self.protocol.role_configured(project,provenance.stable_sprint_id(),reviewer["phone"]):
+                raise error("CLUSTER_AGENT_ROLE_NOT_CONFIGURED",409)
+        from .managed_v3_ai import policy_for
+        resolver=policy_for(self.workflow.get("integration"),{"repository":{
+            "canonical_remote":self.project(project)["repositories"][provenance.repository_id]["canonical_remote"]}})
+        if resolver:
+            if "phone" not in resolver:
+                raise error("CLUSTER_PHONE_AI_REQUIRED",409)
+            if not self.protocol.role_configured(project,provenance.stable_sprint_id(),resolver["phone"]):
                 raise error("CLUSTER_AGENT_ROLE_NOT_CONFIGURED",409)
         binding=canonical({"provenance":asdict(provenance),"source_commit":source,"mode":manifest["execution"]["mode"]})
         with self.store.connect() as c:
@@ -285,7 +300,45 @@ class Intake:
         # Durable fence survives loss of a PostgreSQL session advisory lock.
         # Local lock serializes disk-heavy preparation on one machine and
         # permits cleanup of *only* disposable directories from dead owners.
-        with self.store.lock("intake-"+project), ManagedFileLock(self.work/".prepare.lock",timeout=15):
+        with self.store.lock("intake-"+project):
+            return self._activate_locked(project,ident)
+
+    def recover_once(self):
+        """Resume only orphaned, previously authorized starts, not uploads.
+
+        The non-waiting database session lock skips live HTTP activations.
+        Taking it after loss of a replica does not grant its old generation
+        authority: _activate_locked issues a fresh durable fence.
+        """
+        with self.store.connect() as c:
+            rows=c.execute("""SELECT project,id FROM v3_intake_requests r
+                WHERE status='activating' AND NOT EXISTS(SELECT 1 FROM sprints s
+                WHERE s.project=r.project AND json_extract(s.state_json,'$.legacy_status')='active')
+                ORDER BY project,id LIMIT 128""").fetchall()
+        recovered=0
+        for project,ident in rows:
+            if project not in self.policy["projects"]:
+                continue
+            try:
+                with self.store.cluster.try_lock("intake-"+project) as acquired:
+                    if not acquired:
+                        continue
+                    with self.store.connect() as c:
+                        # A request may have failed/reverted between the scan
+                        # and the lock acquisition. Never auto-start pending.
+                        if self._row(c,project,ident)["status"]!="activating":
+                            continue
+                    self._activate_locked(project,ident)
+                    recovered+=1
+            except (ManagedImportError,ClusterUnavailable,FileLockTimeout):
+                # The original receipt independently records terminal /
+                # retryable failures. A healthy next iteration can resume
+                # an unknown-commit outcome without making a second sprint.
+                continue
+        return recovered
+
+    def _activate_locked(self,project,ident):
+        with ManagedFileLock(self.work/".prepare.lock",timeout=15):
             with self.store.connect() as c:
                 row=self._row(c,project,ident)
                 if row["status"]=="activated":

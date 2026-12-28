@@ -1298,8 +1298,11 @@ and history secret scan. It never runs a live v2 supervisor or exposes a
 v2 queue. The shared PostgreSQL fenced activation atomically commits the
 sealed sprint/package, initial assignment and branch leases, approved
 native entry jobs and exact response. A competing activation of the same
-project cannot create a second active sprint. A transient outage leaves a
-retryable receipt; a changed Git ref after source pinning is blocked, not
+project cannot create a second active sprint. An interrupted controller leaves an activating receipt; every intake
+replica checks orphaned starts with a non-waiting PostgreSQL advisory lock
+and a new durable generation, without stealing a live activation or
+starting a merely uploaded sprint. A recoverable preparation error leaves
+a retryable pending receipt for explicit replay; a changed Git ref after source pinning is blocked, not
 silently imported. Unreferenced immutable bundles after a rolled-back
 transaction are handled by the existing artifact GC. Local scratch is
 removed after the attempt or on the next preparation by that replica.
