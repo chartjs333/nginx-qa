@@ -36,6 +36,7 @@ jobs:
           STAGING_KNOWN_HOSTS: ${{ secrets.STAGING_KNOWN_HOSTS }}
           STAGING_DENIED_TOKEN: ${{ secrets.STAGING_DENIED_TOKEN }}
           STAGING_DENIED_SSH_KEY: ${{ secrets.STAGING_DENIED_SSH_KEY }}
+          STAGING_HTTPS_CA: ${{ secrets.STAGING_HTTPS_CA }}
         run: |
           set -eu
           umask 077
@@ -49,8 +50,13 @@ jobs:
           printf '%s\n' "$STAGING_KNOWN_HOSTS" > "$dir/known_hosts"
           printf '%s\n' "$STAGING_DENIED_TOKEN" > "$dir/denied-token"
           printf '%s\n' "$STAGING_DENIED_SSH_KEY" > "$dir/denied-key"
-          unset STAGING_TOKEN STAGING_SSH_KEY STAGING_KNOWN_HOSTS STAGING_DENIED_TOKEN STAGING_DENIED_SSH_KEY
+          tls=()
+          if [ -n "${STAGING_HTTPS_CA:-}" ]; then
+            printf '%s\n' "$STAGING_HTTPS_CA" > "$dir/ca.pem"
+            tls=(--ca-file "$dir/ca.pem")
+          fi
+          unset STAGING_TOKEN STAGING_SSH_KEY STAGING_KNOWN_HOSTS STAGING_DENIED_TOKEN STAGING_DENIED_SSH_KEY STAGING_HTTPS_CA
           python -m tools.smoke_managed_publication_external --confirm-staging \
             --https-url "$STAGING_HTTPS_URL" --ssh-url "$STAGING_SSH_URL" \
             --token-file "$dir/token" --ssh-key "$dir/key" --known-hosts "$dir/known_hosts" \
-            --denied-token-file "$dir/denied-token" --denied-ssh-key "$dir/denied-key"
+            --denied-token-file "$dir/denied-token" --denied-ssh-key "$dir/denied-key" "${tls[@]}"

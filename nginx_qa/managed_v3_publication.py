@@ -111,19 +111,25 @@ def capture_result(store, c, state, archive, assignment, *, bundle=None, result_
 @contextmanager
 def remote_env(repository, config, *, allow_local=False):
     """Only operator configuration determines transport and credentials."""
-    _require(isinstance(config, dict) and set(config) <= {"url","allow_create","token_file","ssh_key","known_hosts"},
+    _require(isinstance(config, dict) and set(config) <= {"url","allow_create","token_file","ssh_key","known_hosts","ca_file"},
              "invalid publication target configuration")
-    url = config["url"]
+    url = config.get("url")
+    _require(isinstance(url, str) and bool(url) and url == url.strip(), "missing or invalid publication target URL")
+    _require("allow_create" not in config or type(config["allow_create"]) is bool, "invalid publication creation policy")
+    for field in ("token_file", "ssh_key", "known_hosts", "ca_file"):
+        _require(field not in config or isinstance(config[field], str) and bool(config[field]),
+                 "invalid publication credential path")
     local = allow_local and Path(url).is_absolute()
     _require(local or (canonical_remote_from_address(url) == repository and
                         (url.startswith("https://") or url.startswith("ssh://"))), "remote identity mismatch")
     if not local:
         _require((url.startswith("https://") and "token_file" in config and
                   not ({"ssh_key", "known_hosts"} & set(config))) or
-                 (url.startswith("ssh://") and {"ssh_key", "known_hosts"} <= set(config) and "token_file" not in config),
+                 (url.startswith("ssh://") and {"ssh_key", "known_hosts"} <= set(config) and
+                  not ({"token_file", "ca_file"} & set(config))),
                  "explicit transport credentials required")
     env = git_env()
-    env["GIT_ALLOW_PROTOCOL"] = "file" if local else "https:ssh"
+    env["GIT_ALLOW_PROTOCOL"] = "file" if local else url.split(":", 1)[0]
     with tempfile.TemporaryDirectory(prefix="v3-auth-") as name:
         if "token_file" in config:
             _require(url.startswith("https://") and "ssh_key" not in config, "invalid token transport")
@@ -133,18 +139,32 @@ def remote_env(repository, config, *, allow_local=False):
             script.write_text('#!/bin/sh\ncase "$1" in *Username*) printf "%s\\n" x-access-token;; *) cat "$V3_TOKEN_FILE";; esac\n')
             script.chmod(0o700)
             env.update(GIT_ASKPASS=str(script), V3_TOKEN_FILE=str(token))
+        if "ca_file" in config:
+            _require(not local and url.startswith("https://"), "CA file requires HTTPS transport")
+            ca = Path(config["ca_file"]).absolute()
+            _require(ca.is_file() and not ca.is_symlink(), "missing trusted CA file")
+            env["GIT_SSL_CAINFO"] = str(ca)
         if url.startswith("ssh://"):
             key, hosts = (Path(config[k]).absolute() for k in ("ssh_key","known_hosts"))
             _require(key.is_file() and hosts.is_file() and not key.is_symlink() and not hosts.is_symlink(),
                      "SSH key and known_hosts are required")
-            env["GIT_SSH_COMMAND"] = shlex.join(["ssh","-F","/dev/null","-o","BatchMode=yes",
-                "-o","IdentitiesOnly=yes","-o","StrictHostKeyChecking=yes","-o","UserKnownHostsFile="+str(hosts),
+            env["GIT_SSH_COMMAND"] = shlex.join(["ssh","-F",os.devnull,"-o","BatchMode=yes",
+                "-o","IdentitiesOnly=yes","-o","IdentityAgent=none","-o","PreferredAuthentications=publickey",
+                "-o","StrictHostKeyChecking=yes","-o","UserKnownHostsFile="+str(hosts),
+                "-o","GlobalKnownHostsFile="+os.devnull,"-o","UpdateHostKeys=no",
+                "-o","ForwardAgent=no","-o","ClearAllForwardings=yes","-o","ConnectTimeout=15",
                 "-i",str(key)])
         yield url, env
 
 
 class PublicationConflict(ValueError):
     pass
+
+
+def remote_git(repo, *args, env):
+    """Apply identical transport trust and redirect policy to every remote request."""
+    return git(repo, "-c", "credential.helper=", "-c", "http.followRedirects=false",
+               "-c", "http.sslVerify=true", *args, env=env, timeout=90)
 
 
 def publish(row, bundle, config, *, allow_local=False, scratch=None):
@@ -158,8 +178,7 @@ def publish(row, bundle, config, *, allow_local=False, scratch=None):
         git(repo, "check-ref-format", ref)
         with remote_env(row["repository"], config, allow_local=allow_local) as (url, env):
             def remote(*args):
-                return git(repo, "-c", "credential.helper=", "-c", "http.followRedirects=false",
-                           *args, env=env, timeout=90).stdout.decode("ascii").strip()
+                return remote_git(repo, *args, env=env).stdout.decode("ascii").strip()
             observed = remote("ls-remote", "--heads", "--", url, ref)
             fields = observed.split()
             _require(not fields or (len(fields)==2 and OID.fullmatch(fields[0]) and fields[1]==ref),
@@ -197,7 +216,7 @@ def publish_once(store, configs, *, limit=8, allow_local=False):
             except HistoryBlocked:
                 status,error = "blocked","SECRET_SCAN_BLOCKED"
             except GitOperationFailed as exc:
-                status,error = ("blocked" if exc.category == "GIT_AUTH_OR_ACCESS_DENIED" else "retry"),exc.category
+                status,error = ("blocked" if exc.category in ("GIT_AUTH_OR_ACCESS_DENIED", "GIT_TRANSPORT_TRUST_FAILED") else "retry"),exc.category
             except (ValueError,OSError,TimeoutError):
                 status,error = "retry","GIT_OPERATION_FAILED"
             except Exception as exc:

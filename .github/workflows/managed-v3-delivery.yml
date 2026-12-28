@@ -7,6 +7,7 @@ on:
       - nginx_qa/native_managed_pool.py
       - "native/**"
       - "tests/test_managed_v3*.py"
+      - "tools/smoke_managed_publication*.py"
       - tests/native_v3_workspace_probe.cpp
       - "schemas/managed-runtime-state-v3.schema.json"
       - .github/workflows/managed-v3-delivery.yml
@@ -33,4 +34,25 @@ jobs:
       - name: Install runtime test dependencies
         run: python -m pip install psutil httpx -r requirements.txt
       - name: Review, publication, backup, process and history checks
-        run: python -m unittest tests.test_managed_v3_delivery tests.test_managed_runtime_v3 tests.test_native_managed_pool tests.test_managed_v3_secret_policy tests.test_managed_v3_agent_http tests.test_managed_v3_recovery -v
+        run: python -m unittest tests.test_managed_v3_delivery tests.test_managed_runtime_v3 tests.test_native_managed_pool tests.test_managed_v3_secret_policy tests.test_managed_v3_agent_http tests.test_managed_v3_recovery tests.test_managed_v3_publication_transport -v
+  publication-transports:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Prepare loopback TLS and OpenSSH test tools
+        run: |
+          if [ ! -x /usr/sbin/sshd ]; then
+            sudo apt-get update
+            sudo apt-get install -y openssh-server
+          fi
+          sudo install -d -m 0755 /run/sshd
+      - name: Install runtime dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Real Smart HTTPS and SSH publication, trust and access checks
+        run: python -m tools.smoke_managed_publication_local

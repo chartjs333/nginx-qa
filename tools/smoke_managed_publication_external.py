@@ -17,7 +17,7 @@ import subprocess
 from nginx_qa.git_provider import canonical_remote_from_address
 from nginx_qa.managed_git_safety import git, git_env, git_tempdir, GitOperationFailed
 from nginx_qa.managed_runtime_v3 import file_digest
-from nginx_qa.managed_v3_publication import publish, remote_env, PublicationConflict
+from nginx_qa.managed_v3_publication import publish, remote_env, remote_git, PublicationConflict
 
 
 def run(url, config, denied_config=None):
@@ -62,8 +62,7 @@ def run(url, config, denied_config=None):
                 fake.unlink(missing_ok=True)
         def remote(*args, conf=config):
             with remote_env(repository, conf) as (address, auth):
-                return git(repo, "-c", "credential.helper=", "-c", "http.followRedirects=false",
-                           *args, "--", address, ref, env=auth, timeout=90).stdout.decode().strip()
+                return remote_git(repo, *args, "--", address, ref, env=auth).stdout.decode().strip()
         try:
             if remote("ls-remote", "--heads"):
                 raise RuntimeError("generated smoke branch exists")
@@ -105,8 +104,8 @@ def run(url, config, denied_config=None):
                 if current not in {first,second,locals().get("third")}:
                     raise RuntimeError("smoke branch changed externally; manual cleanup required")
                 with remote_env(repository, config) as (address, auth):
-                    git(repo, "-c", "credential.helper=", "push", "--force-with-lease="+ref+":"+current,
-                        "--", address, ":"+ref, env=auth, timeout=90)
+                    remote_git(repo, "push", "--force-with-lease="+ref+":"+current,
+                               "--", address, ":"+ref, env=auth)
                 if remote("ls-remote","--heads"):
                     raise RuntimeError("smoke branch cleanup was not verified")
 
@@ -117,6 +116,7 @@ def main():
     parser.add_argument("--https-url", required=True)
     parser.add_argument("--ssh-url", required=True)
     parser.add_argument("--token-file", required=True)
+    parser.add_argument("--ca-file", help="optional independently trusted HTTPS CA bundle")
     parser.add_argument("--ssh-key", required=True)
     parser.add_argument("--known-hosts", required=True)
     parser.add_argument("--denied-token-file", required=True)
@@ -125,8 +125,9 @@ def main():
     if canonical_remote_from_address(args.https_url) != canonical_remote_from_address(args.ssh_url):
         parser.error("HTTPS and SSH must target the same staging repository")
     try:
-        print(json.dumps(run(args.https_url,{"token_file":args.token_file},
-                             {"token_file":args.denied_token_file})))
+        tls = {"ca_file": args.ca_file} if args.ca_file else {}
+        print(json.dumps(run(args.https_url,{"token_file":args.token_file, **tls},
+                             {"token_file":args.denied_token_file, **tls})))
         print(json.dumps(run(args.ssh_url,{"ssh_key":args.ssh_key,"known_hosts":args.known_hosts},
                              {"ssh_key":args.denied_ssh_key,"known_hosts":args.known_hosts})))
     except (ValueError,OSError,RuntimeError,subprocess.TimeoutExpired):

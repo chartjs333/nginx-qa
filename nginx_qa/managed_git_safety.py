@@ -151,11 +151,15 @@ class GitOperationFailed(ValueError):
     def __init__(self, operation, stderr):
         super().__init__("Git operation failed: " + operation)
         message = stderr.lower()
-        if any(x in message for x in (b"authentication failed", b"permission denied", b"access denied",
+        if any(x in message for x in (b"certificate verification failed", b"ssl certificate problem",
+                                     b"certificate verify failed", b"certificate subject name",
+                                     b"certificate subject name does not match", b"certificate does not match",
+                                     b"host key verification failed", b"remote host identification has changed")):
+            self.category = "GIT_TRANSPORT_TRUST_FAILED"
+        elif any(x in message for x in (b"authentication failed", b"permission denied", b"access denied",
                                      b"not authorized", b"write access", b"returned error: 401",
                                      b"returned error: 403", b"could not read username",
-                                     b"invalid username or token", b"repository not found",
-                                     b"host key verification failed")):
+                                     b"invalid username or token", b"repository not found")):
             self.category = "GIT_AUTH_OR_ACCESS_DENIED"
         elif any(x in message for x in (b"could not resolve", b"failed to connect", b"connection refused",
                                        b"connection timed out", b"connection reset", b"network is unreachable")):
