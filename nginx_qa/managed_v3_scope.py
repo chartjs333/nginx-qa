@@ -135,10 +135,13 @@ def request_context(protocol,project,assignment,token):
 
 
 def stage_source(store,project,sprint,bundle):
-    """Operator-controlled staging of a descendant of the frozen project source.
+    """Stage a verified project-source descendant or exact archived recovery pin.
 
-    No arbitrary network fetch from an executor request; GC and backup retain
-    the verified source in the same native transaction as its reference.
+    Older imports may need an independent manifest or require-exact-head
+    object. A pending historical repair may need its exact source or committed
+    integration object. Neither exception authorizes an arbitrary unrelated
+    commit. No arbitrary network fetch from an executor request; GC and backup
+    retain the verified source in the same native transaction as its reference.
     """
     from .managed_v3_publication import install_bundle
     from .managed_runtime_v3 import _require
