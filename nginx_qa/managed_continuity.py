@@ -8260,8 +8260,8 @@ class ManagedContinuityRuntime:
         self._resume_after_durable_ack(project_id, sprint_id, reconcile=True)
         return ManagedContinuityResult(stored_response)
 
+    @staticmethod
     def _existing_repaired_join_effect(
-        self,
         project_id: str,
         sprint_id: str,
         state: Mapping[str, Any],
@@ -8340,8 +8340,8 @@ class ManagedContinuityRuntime:
             != "all_parents"
             or not isinstance(old_order, list)
             or new_order != old_order
-            or self._inbound_parent_ids(old_definition, target_node_id)
-            != self._inbound_parent_ids(new_definition, target_node_id)
+            or ManagedContinuityRuntime._inbound_parent_ids(old_definition, target_node_id)
+            != ManagedContinuityRuntime._inbound_parent_ids(new_definition, target_node_id)
         ):
             raise ManagedContinuityError(
                 CONTINUITY_RUNTIME_FAILED, 503, correlation
@@ -8400,7 +8400,7 @@ class ManagedContinuityRuntime:
         )
         ready_ids = tuple(
             str(item["token_id"])
-            for item in self._ready_tokens(state, target_node_id)
+            for item in ManagedContinuityRuntime._ready_tokens(state, target_node_id)
         )
         expected_trigger_ids = tuple(trigger_token_ids)
 

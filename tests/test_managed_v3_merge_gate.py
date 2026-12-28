@@ -60,10 +60,10 @@ class MergeGateTests(unittest.TestCase):
         git(self.repo,"commit","-m","base",env=self.env)
         self.base=git(self.repo,"rev-parse","HEAD").stdout.decode().strip()
 
-    def seed(self,conflict):
+    def seed(self,conflict,parents=("left","right")):
         assignments=[];workspaces=[];receipts=[];occurrences=[];tokens=[]
         nodes=[]
-        for index,name in enumerate(("left","right")):
+        for index,name in enumerate(parents):
             git(self.repo,"checkout","-B",name,self.base)
             (self.repo/("shared.txt" if conflict else name+".txt")).write_text(name+"\n")
             git(self.repo,"add",".")
@@ -87,9 +87,9 @@ class MergeGateTests(unittest.TestCase):
             tokens.append({"token_id":"t-"+name,"source_occurrence_id":occ,"source_node_id":name,
                 "source_graph_revision":1,"result_key":key,"target_node_id":"join","target_graph_revision":None,
                 "status":"available","consumed_by_occurrence_id":None,"created_at":"2026-01-01T00:00:00Z"})
-        nodes.extend([{"id":"join","agent":{"id":"join","phone":"2866","name":"Join","profile":"join"},
+        nodes.extend([{"id":"join","agent":{"id":"join","phone":"2870","name":"Join","profile":"join"},
                "workspace":{"access":"read","join_strategy":"merge_no_ff"},"tasks":[],
-               "activation_policy":"all_parents","join_parent_order":["left","right"],"transitions":{"DONE":"done"}},
+               "activation_policy":"all_parents","join_parent_order":list(parents),"transitions":{"DONE":"done"}},
                {"id":"done","type":"terminal","status":"COMPLETED"}])
         archive={"schema_version":2,"sprint_type":"managed_workspace_v1","sprint_id":self.sprint,
             "identity":{"project_id":self.project},"status":"active","graph_revision":1,
@@ -153,6 +153,147 @@ class MergeGateTests(unittest.TestCase):
             if index==0:
                 self.assertEqual(self.gate()["phase"],"reviews_pending")
                 self.assertFalse(self.step())
+
+    def scope_amendment(self):
+        from nginx_qa.scope_runtime_adapters import apply_scope_revision
+        with self.store.connect() as c:
+            c.execute("BEGIN IMMEDIATE")
+            state,archive,domain=flow.load(c,self.project,self.sprint)
+            projection=flow.scope_projection(state,domain)
+            # The approved amendment was issued while a parent was active.
+            projection["assignments"][0]["status"]="active"
+            changed,_=apply_scope_revision(projection,[],assignment_id=projection["assignments"][0]["assignment_id"],
+                amendment_id="scope-merge",proposal={"instructions":"Check combined code","retained_restrictions":["No deploy"],
+                    "node_ids":["left","join"],"reviewer_ids":["review-a","review-b"]},
+                source={"repository_key":"example.invalid/org/repo","commit":self.base,"path":"shared.txt","sha256":"a"*64},
+                authorization={"actor":"operator"},expected_scope_revision=0,applied_at="2026-01-01T00:00:00Z")
+            domain["scope_control"]=changed["scope_control"]
+            flow.save(c,state,domain)
+
+    def test_scope_merge_review_ack_and_dispatch(self):
+        from nginx_qa.scope_runtime_adapters import acknowledge_scope
+        from nginx_qa.legacy_scope_control import LegacyScopeControlError
+        self.seed(False)
+        self.scope_amendment()
+        self.assertTrue(self.step({}))
+        self.assertEqual(self.gate()["scope_authorization"]["amendment_id"],"scope-merge")
+        self.assertTrue(self.step())
+        self.complete()
+        for r in self.status()["active_reviews"]:
+            with self.store.connect() as c:
+                c.execute("BEGIN IMMEDIATE")
+                state,archive,domain=flow.load(c,self.project,self.sprint)
+                context=flow.scope_binding(domain,r["assignment_id"])["scope_context"]
+                with self.assertRaises(LegacyScopeControlError):
+                    flow.require_scope(domain,r["assignment_id"],context)
+                changed,_=acknowledge_scope(flow.scope_projection(state,domain),r["assignment_id"],context,flow.now())
+                domain["scope_control"]=changed["scope_control"]
+                flow.save(c,state,domain)
+            flow.review(self.store,self.project,self.sprint,r["assignment_id"],r["reviewer_id"],"APPROVE",scope_context=context)
+        self.assertTrue(self.step())
+        self.assertEqual(self.gate()["phase"],"dispatched")
+        with self.store.connect() as c:
+            state,_,domain=flow.load(c,self.project,self.sprint)
+            join=next(a for a in state["assignments"] if a["node_id"]=="join" and a["status"]=="active")
+            self.assertIsNotNone(flow.scope_binding(domain,join["assignment_id"]))
+
+    def test_scope_revocation_prevents_dispatch_and_preserves_tokens(self):
+        self.seed(False)
+        self.scope_amendment()
+        self.step({})
+        self.step()
+        self.complete()
+        with self.store.connect() as c:
+            c.execute("BEGIN IMMEDIATE")
+            state,_,domain=flow.load(c,self.project,self.sprint)
+            # Model revocation at the authorization boundary; old approvals
+            # cannot dispatch even if scope is now absent.
+            domain["scope_control"]=None
+            flow.save(c,state,domain)
+        self.assertTrue(self.step())
+        self.assertEqual(self.gate()["error"],"INTEGRATION_SCOPE_AUTHORIZATION_REQUIRED")
+        self.assertTrue(all(t["status"]=="available" for t in self.status()["tokens"]))
+        self.assertEqual(self.status()["active_reviews"],[])
+
+    def test_octopus_parent_vector_is_exact_after_restart(self):
+        from nginx_qa.managed_v3_publication import bundle_repo
+        self.seed(False,parents=("left","right","third"))
+        self.assertTrue(self.step({}))
+        parents=self.gate()["parents"]
+        self.store=RuntimeStore(self.store.root,self.store.artifacts)
+        self.assertTrue(self.step())
+        self.complete()
+        self.reviews()
+        self.assertTrue(self.step())
+        gate=self.gate()
+        with bundle_repo(self.store.artifacts/(gate["artifact"]+".bundle"),head=gate["head"]) as (repo,head):
+            self.assertEqual(git(repo,"rev-list","--parents","-n","1",head).stdout.decode().split()[1:],parents)
+        self.assertFalse(self.step())
+        self.assertTrue(all(t["status"]=="consumed" for t in self.status()["tokens"]))
+
+    def test_pending_legacy_apply_repair_octopus_restores_exact_record_ids(self):
+        import hashlib
+        from copy import deepcopy
+        from tests.test_managed_import import ManagedImportFixture
+        from nginx_qa.sprint_types import canonical_json_sha256,recovery_request_fingerprint,managed_integration_id,managed_integration_workspace_id
+        from nginx_qa.managed_v3_publication import bundle_repo
+        self.seed(False,parents=("left","right","third"))
+        with self.store.connect() as c:
+            raw=c.execute("SELECT archive_json FROM sprints").fetchone()[0]
+            archive=json.loads(raw)
+            graph=ManagedImportFixture.manifest_fixture(hashlib.sha256(b"base\n").hexdigest())
+            graph["files"][0]["path"]="shared.txt"
+            graph["execution"].pop("start_node")
+            graph["execution"].update(mode="parallel",start_nodes=["left","right","third"])
+            nodes=deepcopy(archive["graph_revisions"][0]["definition"]["nodes"][:-1])
+            for node in nodes:
+                node["tasks"]=[{"task_id":"TASK-"+node["id"],"queue":"worker-all","message":"Check source"}]
+                node["agent"].pop("profile",None)
+            target=nodes[-1]
+            target["transitions"]={"DONE":"completed"}
+            target["workspace"]["join_strategy"]="require_same_commit"
+            graph["nodes"]=nodes+graph["nodes"][1:]
+            graph["nodes"][-2]["transitions"]["RESUME"]="left"
+            archive["graph_revisions"]=[{"revision":1,"definition":graph,"definition_sha256":canonical_json_sha256(graph)}]
+            ids=[t["token_id"] for t in archive["workflow"]["transition_tokens"]]
+            join={"target_graph_revision":1,"target_node_id":"join","trigger_token_ids":ids,"integration_id":None}
+            context={"context_id":"repair-context","graph_revision":1,"failure_scope":"integration","join_target":join,"reason_code":"JOIN_SOURCE_DIVERGED"}
+            changed=deepcopy(target)
+            changed["workspace"]["join_strategy"]="merge_no_ff"
+            request={"expected_revision":1,"repair_source_commit":self.base,"idempotency_key":"graph-repair","patch":{"future_nodes":[changed]}}
+            params={"request":request}
+            fingerprint=recovery_request_fingerprint("repair-context",1,"APPLY_REPAIR",None,None,params,join)
+            archive["coordinator_contexts"]=[context]
+            archive["recovery_records"]=[{"recovery_id":"legacy-repair","context_id":"repair-context","status":"pending",
+                "action":"APPLY_REPAIR","graph_revision":1,"parameters":params,"request_fingerprint":fingerprint,
+                "join_target":join,"idempotency_key":"apply-repair","coordinator_id":"coordinator"}]
+            c.execute("UPDATE sprints SET archive_json=?",(canonical(archive),))
+        self.assertTrue(self.step({}))
+        recovery=self.status()["legacy_recoveries"][0]
+        self.assertEqual(recovery["status"],"pending")
+        rid=recovery["produced_record_ids"][0]
+        self.assertTrue(self.step({}))
+        parents=self.gate()["parents"]
+        self.assertTrue(self.step())
+        self.complete()
+        self.reviews()
+        self.assertTrue(self.step())
+        restarted=RuntimeStore(self.store.root,self.store.artifacts)
+        with restarted.connect() as c:
+            state,old,domain=flow.load(c,self.project,self.sprint)
+            self.assertEqual(old,archive)
+            self.assertEqual(domain["graph_revision"],2)
+            recovery=domain["legacy_recoveries"][0]
+            self.assertEqual(recovery["status"],"completed")
+            iid=managed_integration_id(self.sprint,2,"join",ids)
+            wid=managed_integration_workspace_id(self.sprint,2,"join",ids)
+            self.assertEqual(recovery["produced_record_ids"],[rid,iid,wid])
+            self.assertEqual(state["integration_workspaces"][0]["workspace_artifact_id"],wid)
+            gate=domain["merge_gates"][0]
+            with bundle_repo(restarted.artifacts/(gate["artifact"]+".bundle"),head=gate["head"]) as (repo,head):
+                self.assertEqual(git(repo,"rev-list","--parents","-n","1",head).stdout.decode().split()[1:],parents)
+        self.assertFalse(flow.reconcile_one(restarted,self.project,self.sprint,{}))
+        self.assertEqual(flow.status(restarted,self.project,self.sprint)["legacy_recoveries"][0],recovery)
 
     def test_clean_merge_requires_independent_job_and_two_reviews(self):
         self.seed(False)

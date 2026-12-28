@@ -260,6 +260,66 @@ def register_scope_api(host):
                     host.write_git_config_file(config)
                 return response
 
+    def native_call(method,project,sprint=None,suffix="",payload=None,token="",actor="",bundle=None):
+        socket_path=getattr(host,"managed_v3_scope_socket",None)
+        if not socket_path:
+            return None
+        import json
+        import http.client
+        from urllib.parse import quote
+        from .managed_v3_agent_http import proxy_request,proxy_bundle
+        route="/internal/v3/scope/"+quote(project,safe="")
+        if sprint is not None:
+            route+="/"+quote(sprint,safe="")
+        route+=suffix
+        try:
+            status,raw,unmanaged=(proxy_bundle(socket_path,route,bundle,token) if bundle is not None else
+                proxy_request(socket_path,method,route,json.dumps(payload or {}).encode(),token,actor))
+            response=json.loads(raw)
+        except (OSError,ValueError,http.client.HTTPException):
+            raise HTTPException(503,{"error":"MANAGED_RUNTIME_UNAVAILABLE"}) from None
+        if unmanaged and status==404:
+            return None
+        return status,response
+
+    def native_snapshot(project,sprint=None):
+        found=native_call("GET",project,sprint)
+        if found is None:
+            return None
+        status,response=found
+        if status!=200:
+            raise HTTPException(status,response.get("detail",response))
+        return response
+
+    def native_mutation(project,sprint,action,payload,request_id,token,actor,notification):
+        args={"action":action,"request_id":request_id,"payload":payload,"notification":notification}
+        found=native_call("POST",project,sprint,"/decision",args,token,actor)
+        # The native operation checks role/identity before attempting Git.
+        # Only that explicit failure permits canonical checkout acquisition.
+        if found and action=="create" and found[1].get("detail",{}).get("error")=="SCOPE_SOURCE_UNAVAILABLE":
+            entry,_=project_entry(project)
+            source=verify_source(entry,payload["source"])
+            repo,_=host.legacy_scope_source_repository(str(entry.get("git_address") or ""),source["repository_key"])
+            from urllib.parse import quote
+            from .managed_git_safety import git,git_tempdir
+            from .managed_runtime_v3 import MAX_BUNDLE
+            with git_tempdir(prefix="v3-scope-source-") as isolated:
+                git(isolated,"init","--bare","--template=","--object-format="+("sha256" if len(source["commit"])==64 else "sha1"))
+                git(isolated,"fetch","--no-tags",str(repo),source["commit"]+":refs/heads/source")
+                git(isolated,"symbolic-ref","HEAD","refs/heads/source")
+                bundle=isolated/"source.bundle"
+                git(isolated,"bundle","create",str(bundle),"HEAD")
+                if bundle.stat().st_size>MAX_BUNDLE:
+                    raise HTTPException(413,{"error":"SCOPE_SOURCE_TOO_LARGE"})
+                staged=native_call("POST",project,sprint,"/source/"+quote(payload["assignment_id"],safe="")+"/"+source["commit"],
+                                   token=token,bundle=bundle)
+                if staged is None or staged[0]!=200:
+                    raise HTTPException(staged[0] if staged else 503,staged[1].get("detail",staged[1]) if staged else {"error":"MANAGED_RUNTIME_UNAVAILABLE"})
+            found=native_call("POST",project,sprint,"/decision",args,token,actor)
+            if found is None:
+                raise HTTPException(503,{"error":"MANAGED_RUNTIME_UNAVAILABLE"})
+        return found
+
     async def mutate(project_id, sprint_id, action, request, request_id="", notification=None):
         try:
             actor = operator(request) if action != "create" else "executor"
@@ -270,6 +330,9 @@ def register_scope_api(host):
                 payload = host.validate_legacy_scope_schema(payload, "scope-change-request-v1.schema.json" if action == "create" else "scope-human-decision-v1.schema.json")
             token = request.headers.get(ROLE_TOKEN_HEADER, "")
             async with (host.runtime_submission_barrier() if hasattr(host,"runtime_submission_barrier") else host.group_task_submission_lock):
+                native=await asyncio.to_thread(native_mutation,project_id,sprint_id,action,payload,request_id,token,actor,notification)
+                if native is not None:
+                    return JSONResponse(native[1],status_code=native[0])
                 runtime = await asyncio.to_thread(managed, project_id, sprint_id)
                 if runtime:
                     entry, _ = await asyncio.to_thread(project_entry, project_id)
@@ -389,6 +452,10 @@ def register_scope_api(host):
         return await mutate(project_id, sprint_id, "decide", request, request_id)
 
     async def read_snapshot(project_id, sprint_id):
+        native=await asyncio.to_thread(native_snapshot,project_id,sprint_id)
+        if native is not None:
+            state=native["state"]
+            return {"project_id":project_id,"sprint_id":sprint_id,"execution":state},state
         runtime = host.managed_continuity_runtime
         if runtime:
             exact_read = getattr(runtime.store, "runtime_state", None)
@@ -424,12 +491,26 @@ def register_scope_api(host):
     def scan_notification_snapshots():
         """Read authoritative stores; notification worker is the only caller."""
         result = []
+        native_projects=set()
         with host.git_config_file_lock():
             config = registry_view()
             histories = history_metadata().get("projects", {})
             for key, entry in config.get(host.PROJECTS_KEY, {}).items():
                 project_id = str(entry.get("project_phone") or "")
                 sprint_id = str(histories.get(key, {}).get("current_sprint_id") or "")
+                if project_id:
+                    native=native_snapshot(project_id)
+                    if native is not None:
+                        native_projects.add(project_id)
+                        for sid in native["sprints"]:
+                            state=native_snapshot(project_id,sid)["state"]
+                            if state.get("status")!="active":
+                                continue
+                            for record in flow.request_list(state)["requests"]:
+                                snapshot=notification_snapshot(project_id,sid,state,record,project_name=entry.get("project_name") or project_id)
+                                if snapshot:
+                                    result.append(snapshot)
+                        continue
                 if project_id and sprint_id:
                     compact_reader = getattr(host,"read_registry_project_compact",None)
                     if callable(compact_reader):
@@ -445,7 +526,7 @@ def register_scope_api(host):
             # active_runtime_states() is a startup reconciliation command, NOT
             # a read. Use the already initialized store's project snapshot API.
             projects = {str(entry.get("project_phone")) for entry in config.get(host.PROJECTS_KEY, {}).values() if entry.get("project_phone")}
-            for project_id in projects:
+            for project_id in projects-native_projects:
                 for state in runtime.store.runtime_states_for_project(project_id):
                     if state.get("status") != "active":
                         continue

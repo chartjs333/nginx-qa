@@ -718,7 +718,7 @@ class RuntimeStore:
                          {l["lease_id"] for l in archived["branch_leases"]} ==
                          {l["lease_id"] for l in state["branch_leases"]}, "legacy archive lineage mismatch")
                 c.execute("INSERT INTO sprints VALUES(?,?,?,?,?)", (project, sprint, canonical(state), canonical(archived), sha))
-                if state["legacy_status"] == "active" or state.get("import_recovery"):
+                if state["legacy_status"] == "active" or (state["legacy_status"]=="failed" and (archived.get("import_attempts") or archived.get("recovery_records"))):
                     c.execute("INSERT INTO v3_workflow_due(project,sprint) VALUES(?,?)",(project,sprint))
                 for w in state["workspaces"]:
                     if w["artifact"]:
@@ -934,7 +934,7 @@ def main():
     preflight = stages.add_parser("preflight")
     preflight.add_argument("--database", type=Path, required=True)
     preflight.add_argument("--stop-service", action="append", default=[])
-    for name in ("import", "dispatch", "status", "enqueue", "checkpoints", "workflow-status", "submit-result", "submit-review", "publish", "retry-publication", "resolve-integration", "retry-integration", "stage-agent-result", "stage-source"):
+    for name in ("import", "dispatch", "status", "enqueue", "checkpoints", "workflow-status", "submit-result", "submit-review", "publish", "retry-publication", "resolve-integration", "retry-integration", "stage-agent-result", "stage-source", "stage-import-plan"):
         cmd = stages.add_parser(name)
         cmd.add_argument("--root", type=Path, default=Path("/managed-v3"))
         cmd.add_argument("--artifacts", type=Path, default=Path("/managed-artifacts"))
@@ -953,6 +953,9 @@ def main():
             if name == "enqueue":
                 cmd.add_argument("assignment")
                 cmd.add_argument("--policy", type=Path, required=True)
+            elif name=="stage-import-plan":
+                cmd.add_argument("attempt")
+                cmd.add_argument("--heads",type=Path,required=True)
             elif name in ("stage-agent-result","stage-source"):
                 if name=="stage-agent-result":
                     cmd.add_argument("assignment")
@@ -1002,6 +1005,9 @@ def main():
         result = {"retry":True}
     elif args.command == "workflow-status":
         result = workflow.status(store,args.project,args.sprint)
+    elif args.command == "stage-import-plan":
+        from .managed_v3_import_recovery import stage_plan
+        result=stage_plan(store,args.project,args.sprint,args.attempt,json.loads(args.heads.read_text(encoding="utf-8")))
     elif args.command == "stage-source":
         from .managed_v3_scope import stage_source
         result=stage_source(store,args.project,args.sprint,args.bundle)

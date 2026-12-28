@@ -449,8 +449,8 @@ class AgentProtocol:
                     return {"recovery_id":previous["recovery_id"],"action":previous["action"],"status":"RECOVERY_COMPLETED",
                             "produced_record_ids":previous.get("produced_record_ids",[]),"deduplicated":True}
                 current=next((r for r in domain.get("legacy_recoveries",[]) if r.get("recovery_id")==previous["recovery_id"]),None)
-                if current and current["status"]=="completed":
-                    return {"recovery_id":current["recovery_id"],"action":current["action"],"status":"RECOVERY_COMPLETED",
+                if current and (current["status"]=="completed" or current.get("repair_join")):
+                    return {"recovery_id":current["recovery_id"],"action":current["action"],"status":"RECOVERY_COMPLETED" if current["status"]=="completed" else "RECOVERY_PENDING",
                             "produced_record_ids":current["produced_record_ids"],"deduplicated":True}
                 if previous["status"]=="failed":
                     error=previous.get("normalized_error") or {}

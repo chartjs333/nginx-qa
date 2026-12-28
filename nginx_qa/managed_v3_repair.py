@@ -4,7 +4,7 @@ import hashlib
 
 from .managed_continuity import ManagedContinuityRuntime, ManagedContinuityError, _graph_revision, _node, _stable_id, _allowed_outcomes, _outcome_target
 from .managed_import import managed_schema_errors
-from .sprint_types import apply_managed_repair_patch, managed_graph_semantic_issues, repair_request_fingerprint, canonical_json_sha256
+from .sprint_types import apply_managed_repair_patch, managed_graph_semantic_issues, repair_request_fingerprint, canonical_json_sha256, managed_integration_id, managed_integration_workspace_id
 from .legacy_scope_control import active_amendment
 from .managed_v3_workflow import load, save, now, scope_projection
 from .managed_v3_scope import read_source
@@ -35,7 +35,18 @@ def apply_repair(store,c,state,archive,domain,request,context=None):
             error("RECOVERY_CONFLICT")
         response={**existing["response"],"deduplicated":True}
         repair_id=existing["repair_id"]
-        candidate=_graph_revision(domain,existing["to_revision"])["definition"]
+        applied=_graph_revision(domain,existing["to_revision"])
+        candidate=applied["definition"]
+        try:
+            materialized=apply_managed_repair_patch(_graph_revision(domain,revision)["definition"],patch)
+        except (ValueError,KeyError,TypeError):
+            error("RECOVERY_CONFLICT")
+        if (existing["from_revision"]!=revision or existing["to_revision"]!=revision+1
+                or existing["patch"]!=patch or existing["repair_source_commit"]!=commit
+                or applied.get("repair_id")!=repair_id or applied.get("source")!="repair"
+                or applied.get("artifact_source_commit")!=commit
+                or canonical_json_sha256(candidate)!=canonical_json_sha256(materialized)):
+            error("RECOVERY_CONFLICT")
     else:
         if state["legacy_status"]!="active" or domain["graph_revision"]!=revision:
             error("GRAPH_REVISION_CONFLICT")
@@ -43,8 +54,6 @@ def apply_repair(store,c,state,archive,domain,request,context=None):
         # underneath a resolver or verifier.
         if any(g["phase"]!="dispatched" for g in domain.get("merge_gates",[])):
             error("REPAIR_INTEGRATION_IN_PROGRESS")
-        if active_amendment(domain.get("scope_control") or {}):
-            error("REPAIR_SCOPE_AUTHORIZATION_REQUIRED")
         projection=scope_projection(state,domain)
         issue=ManagedContinuityRuntime._repair_immutable_issue(projection,patch)
         if issue:
@@ -57,6 +66,17 @@ def apply_repair(store,c,state,archive,domain,request,context=None):
                 or managed_graph_semantic_issues(candidate)):
             error("REPAIR_PATCH_CONFLICT")
         nodes={n["id"]:n for n in candidate["nodes"]}
+        amendment=active_amendment(domain.get("scope_control") or {})
+        if amendment:
+            old_nodes={n["id"]:n for n in _graph_revision(domain,revision)["definition"]["nodes"]}
+            # A repair may alter execution routing, but cannot silently remove
+            # or replace an actor whose effective role was human-authorized.
+            old_reviewers={r["id"]:r for r in _graph_revision(domain,revision)["definition"]["execution"]["reviewers"]}
+            reviewers={r["id"]:r for r in candidate["execution"]["reviewers"]}
+            if (any(n not in nodes or nodes[n].get("agent")!=old_nodes[n].get("agent")
+                    for n in amendment.get("node_overrides",{})) or
+                    any(r not in reviewers or reviewers[r]!=old_reviewers.get(r) for r in amendment.get("reviewer_overrides",{}))):
+                error("REPAIR_SCOPE_AUTHORIZATION_REQUIRED")
         for a in projection["assignments"]:
             if a["status"] not in ("prepared","active","reviews_pending"):
                 continue
@@ -105,9 +125,27 @@ def apply_repair(store,c,state,archive,domain,request,context=None):
             old_target.get("join_parent_order")!=new_target.get("join_parent_order") or
             ManagedContinuityRuntime._inbound_parent_ids(old,target)!=ManagedContinuityRuntime._inbound_parent_ids(candidate,target)):
             error("REPAIR_PATCH_CONFLICT")
+        # An immutable legacy repair may already have created an exact join
+        # effect. The same legacy verifier checks identities and provenance.
+        historical=next((r for r in archive.get("repairs",[]) if r["repair_id"]==repair_id),None)
+        if historical:
+            adopted=ManagedContinuityRuntime._existing_repaired_join_effect(
+                state["project_id"],sprint,archive,context,to_revision=revision+1,correlation="v3-graph-repair")
+            if adopted:
+                # PREPARED integrations still reconcile through the native gate;
+                # committed legacy effects must not be recreated.
+                domain.setdefault("repair_join_effects",{})[repair_id]=list(adopted)
+                return response,repair_id
         selected=ManagedContinuityRuntime._ready_tokens(domain,target)
         if [t["token_id"] for t in selected]!=join["trigger_token_ids"]:
-            error("REPAIR_PATCH_CONFLICT")
+            # A direct native repair may have already dispatched the join.
+            effects=domain.get("native_join_effects",[])
+            effect=next((e for e in effects if e["revision"]==revision+1 and e["target"]==target
+                         and e["tokens"]==join["trigger_token_ids"]),None)
+            if effect is None:
+                error("REPAIR_PATCH_CONFLICT")
+            domain.setdefault("repair_join_effects",{})[repair_id]=effect["produced_record_ids"]
+            return response,repair_id
         # The scheduler re-materializes the repaired join from these exact
         # tokens. Divergent inputs still must pass the independent merge gate.
         domain["blockers"]=[b for b in domain["blockers"] if not (b.get("target")==target and b.get("tokens")==join["trigger_token_ids"])]

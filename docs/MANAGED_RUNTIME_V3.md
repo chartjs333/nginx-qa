@@ -419,8 +419,8 @@ Unix socket, without egress or executor credentials. It supports the legacy
 phone-specific POST whoami request and legacy result/review JSON schemas.
 Imported v3 projects never fall through to v2 after transport failure.
 Unknown project IDs are passed to the existing HTTP handler. For imported
-projects, unsupported start-from-Git, new scope request/amendment management
-and graph repair routes fail closed. Role credential configuration is empty
+projects, unsupported start-from-Git and legacy one-shot scope amendments
+fail closed. Human scope requests and graph repair use native authority. Role credential configuration is empty
 by default, and duplicate role credential digests are rejected.
 
 Provision fresh strong random role tokens independently of legacy PID/port
@@ -463,12 +463,25 @@ the same pure decision ledger as legacy, persisted in native SQLite.
 Operator decisions are authenticated by the existing server-side operator
 session/CSRF or admin credential before forwarding over the private Unix
 socket. Role credentials can create requests, not approve them. The source
-must be an exact verified Git document in a project-bound artifact. The
-legacy one-shot sequential amendment does not apply to native managed state;
-its preflight points to the human workflow and direct apply is rejected.
-Email notification delivery, arbitrary remote source fetching and
-scope-governed merge authorization remain release gates;
-this is not yet universal Scope Control parity.
+must be an exact verified Git document in a project-bound artifact. If it is
+absent, Server Edition resolves the exact commit using the same operator-
+configured canonical checkout mapping as the legacy API. The host uploads a
+self-contained Git bundle over the private socket; native authority rechecks
+the role, commit, object integrity and secret policy. The role cannot choose
+a network URL or host path. Email notification discovery, link binding,
+validation, approval, rejection and metadata use the native logical snapshot
+and the shared notification ledger, never the old writer. The legacy one-shot
+sequential amendment does not apply to native managed state; preflight points
+to the human workflow and direct apply is rejected.
+
+Merge gates pin the active human amendment ID, revision and canonical digest.
+Internal jobs retain their independent operator-defined allowlist; human
+reviewer assignments use the existing effective-scope/ACK contract for each
+targeted reviewer. A changed or revoked amendment blocks dispatch without
+consuming parent tokens, cancels obsolete reviews after the native job has
+settled, and requires explicit operator reauthorization via
+`managed-v3 retry-integration PROJECT SPRINT TARGET`. Verification and both
+reviews must be repeated under the new authorization.
 
 The controller can retry frozen PREPARED legacy merges with the original
 commit metadata and exact ordered multi-parent provenance, even when
@@ -484,9 +497,10 @@ artifacts. An authenticated Coordinator can submit these supported actions
 against an existing unresolved context; the receipt and native effects
 commit atomically or the request is rejected. RETRY_HANDOFF maps exact
 legacy enqueue identities to the native discovery availability record,
-not a fabricated consumer delivery or ACK. Ambiguous, unsupported,
-terminal or scope-governed recovery cases remain fail-closed. A failed
-pre-activation import with a fully pinned legacy activation plan can now
+not a fabricated consumer delivery or ACK. Governed recovery requires the
+exact binding and ACK; pending legacy decisions can adopt their archived
+pre-decision ACK if the binding remains identical. Ambiguous or unauthorized
+records fail closed. A failed pre-activation import can
 retry directly in native SQLite from verified source and initial-head
 bundles exported before the legacy fence. The old import attempt remains
 immutable; the accepted child receipt commits first, and the reconciler
@@ -494,20 +508,38 @@ activates native entry assignments in a separate atomic transaction. On
 failed activation it rolls back all assignment/lease changes, records the
 failed child and makes a new Coordinator context available for a bounded
 retry. A legacy running retry child can carry its ancestor’s frozen plan.
-Earlier packages without pinned plans and failed imports lacking a complete
-frozen plan still require further migration qualification. APPLY_REPAIR and operator graph repair share the legacy
-patch, graph schema and historical immutability rules; exact source
-checksums, active assignment targets and join token vectors are checked.
-A repaired divergent join must still pass the native merge gate. Pending
-repair adoption and scope-governed repair variants require further
-qualification. New source bundles can be explicitly staged by an operator:
+Older packages without a plan reconstruct deterministic entry heads for
+read-only, create/reject-if-exists and exact-head policies from the frozen
+definition. Resume heads are intentionally not inferred from a moving ref:
+the operator restores historical exact heads using the command below.
+Missing Git objects cause an atomic rollback with a durable
+`IMPORT_RECOVERY_SOURCE_REQUIRED` diagnostic; the failed child remains
+immutable and the newly emitted Coordinator context can retry after staging.
+A missing ambiguous plan returns `IMPORT_RECOVERY_PLAN_REQUIRED`.
+
+APPLY_REPAIR and operator graph repair share the legacy patch, graph schema
+and historical immutability rules. An existing legacy repair is checked against
+its exact patch, source and graph revision; the legacy deterministic adoption
+validator checks existing assignment, divergence or integration record IDs.
+A new repaired join has a durable pending recovery until its corresponding
+native effect commits, with exact occurrence/assignment/delivery-event or
+integration/workspace IDs (or a new divergence context/event). A divergent
+multi-parent merge preserves the complete ordered parent vector, including
+duplicate parents, and still requires independent verification and review.
+A graph repair cannot remove or replace an actor governed by an existing scope
+amendment. New source bundles can be explicitly staged by an operator:
 
 ```bash
 python -m nginx_qa.managed_runtime_v3 stage-source PROJECT SPRINT --bundle /private/source.bundle
+# Only for a historical resume policy whose exact head was not exported:
+# heads.json maps entry node IDs to full, historically recorded commit IDs.
+python -m nginx_qa.managed_runtime_v3 stage-import-plan PROJECT SPRINT ATTEMPT --heads /private/heads.json
 ```
 
-Source staging verifies descent from the frozen workspace source, scans the
-whole bundle and retains it through backup and artifact collection. It does
+Source staging verifies descent from the frozen workspace source (or the
+exact separately pinned manifest commit during failed import), scans the
+whole bundle and retains it through backup and artifact collection. Stage the
+exact object(s) first, then supply a historical heads file if required. It does
 not make an arbitrary network request on behalf of an executor.
 
 ### Secret policy
@@ -585,9 +617,9 @@ evidence cannot certify a new revision. Every final candidate needs the
 full new matrix and separate external staging transport qualification.
 
 Release remains blocked until the current candidate has passed the complete
-matrix, Server Edition/Docker and staging transport qualification, all
-remaining legacy import/repair operations, full protocol compatibility and
-scope governance flows. No merge into main is implied by qualification.
+matrix, Server Edition/Docker, staging transport qualification, all required
+legacy recovery and scope governance paths, and the separately credentialed
+real-model qualification. No merge into main is implied by qualification.
 
 ### Self-contained Docker staging
 

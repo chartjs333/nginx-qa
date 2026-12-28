@@ -36,7 +36,7 @@ def read_source(store,c,state,domain,commit,paths,limit):
     """Read only an exact ancestor from a project-bound verified bundle."""
     for artifact,head in source_artifacts(c,state,domain):
         bundle=store.artifacts/(artifact+".bundle")
-        if not bundle.is_file() or file_digest(bundle)!=artifact:
+        if bundle.is_symlink() or not bundle.is_file() or file_digest(bundle)!=artifact:
             continue
         with bundle_repo(bundle,head=head,scratch=store.scratch) as (repo,_):
             if git(repo,"merge-base","--is-ancestor",commit,head,allowed=(0,1,128)).returncode:
@@ -58,7 +58,7 @@ def read_source(store,c,state,domain,commit,paths,limit):
     raise ValueError("SOURCE_COMMIT_NOT_AVAILABLE")
 
 
-def control(protocol,project,sprint,action,request_id,body,token,operator):
+def control(protocol,project,sprint,action,request_id,body,token,operator,notification=None):
     store=protocol.store
     with store.connect() as c:
         c.execute("BEGIN IMMEDIATE" if action!="list" else "BEGIN")
@@ -102,7 +102,7 @@ def control(protocol,project,sprint,action,request_id,body,token,operator):
         if (token and token.encode() in body) or list(detect(body,"blob",SecretPolicy.configured())):
             raise flow.ScopeDecisionError("SCOPE_REQUEST_SECRET_REVIEW_REQUIRED",status_code=400)
         changed,response=operation(projection,[],{},action,payload,request_id,now(),token,operator or "executor",
-            identity_for=identity_for,verify_source=verify_source,verify_role_token=verify_role,
+            notification=notification,identity_for=identity_for,verify_source=verify_source,verify_role_token=verify_role,
             require_role_tokens_configured=configured)
         if changed!=projection:
             for key in ("scope_control","scope_workflow"):
@@ -147,7 +147,12 @@ def stage_source(store,project,sprint,bundle):
         state,archive,domain=load(c,project,sprint)
         anchor=archive.get("workspace_source_commit")
         _require(isinstance(anchor,str),"frozen workspace source unavailable")
-        artifact,head=install_bundle(store,bundle,source_commit=anchor)
+        # Older packages may have pinned the manifest at a separate commit.
+        # Accept that exact immutable object, not an arbitrary unrelated tip.
+        with bundle_repo(bundle,scratch=store.scratch) as (repo,tip):
+            manifest_commit=archive.get("identity",{}).get("commit")
+            separate_manifest=tip==manifest_commit and state["legacy_status"]=="failed"
+        artifact,head=install_bundle(store,bundle,source_commit=None if separate_manifest else anchor)
         item={"artifact":artifact,"head":head}
         sources=domain.setdefault("source_artifacts",[])
         replay=item in sources
@@ -155,3 +160,42 @@ def stage_source(store,project,sprint,bundle):
             sources.append(item)
             save(c,state,domain,{"kind":"SOURCE_STAGED","head":head,"artifact":artifact})
         return {**item,"deduplicated":replay}
+
+def private_snapshot(protocol,project,sprint=None):
+    """Trusted host only: detached logical data for the notification service."""
+    with protocol.store.connect() as c:
+        c.execute("BEGIN")
+        ids=[r[0] for r in c.execute("SELECT sprint FROM sprints WHERE project=? ORDER BY sprint",(project,))]
+        if not ids:
+            return None
+        if sprint is None:
+            return {"sprints":ids}
+        if sprint not in ids:
+            raise flow.ScopeDecisionError("SPRINT_NOT_FOUND",status_code=404)
+        state,_,domain=load(c,project,sprint)
+        return {"state":scope_projection(state,domain)}
+
+
+def stage_canonical_source(protocol,project,sprint,assignment,commit,bundle,token):
+    """Private host uploads only from its operator-verified project checkout.
+
+    Revalidate the active requester and exact object at the native authority.
+    Neither a caller-supplied URL nor a host filesystem path crosses the socket.
+    """
+    from .managed_v3_publication import install_bundle
+    store=protocol.store
+    with store.connect() as c:
+        c.execute("BEGIN IMMEDIATE")
+        state,_,domain=load(c,project,sprint)
+        identity=identity_for(scope_projection(state,domain),assignment)
+        if protocol._owner(token)!=str(identity["agent_phone"]):
+            raise LegacyScopeControlError("SCOPE_CONTROL_FORBIDDEN","Wrong role",status_code=403)
+        with bundle_repo(bundle,head=commit,scratch=store.scratch):
+            pass
+        artifact,head=install_bundle(store,bundle)
+        item={"artifact":artifact,"head":head}
+        sources=domain.setdefault("source_artifacts",[])
+        if item not in sources:
+            sources.append(item)
+            save(c,state,domain,{"kind":"SCOPE_SOURCE_ACQUIRED","head":head,"artifact":artifact})
+        return item

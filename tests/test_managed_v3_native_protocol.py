@@ -13,7 +13,7 @@ from nginx_qa.managed_git_safety import git, git_env
 from nginx_qa.managed_runtime_v3 import RuntimeStore, canonical, digest, validate_state
 from nginx_qa.managed_v3_publication import install_bundle
 from nginx_qa.managed_v3_agent import AgentProtocol, ROLE_TOKEN_HEADER, stage_agent_result
-from nginx_qa.managed_v3_agent_http import create_app
+from nginx_qa.managed_v3_agent_http import create_app, OPERATOR_HEADER
 from nginx_qa.managed_v3_workflow import status
 from nginx_qa.scope_runtime_adapters import apply_scope_revision
 
@@ -213,6 +213,56 @@ class NativeProtocolTests(unittest.TestCase):
             self.assertEqual(api.get(path).status_code,200)
         with self.store.connect() as c:
             self.assertEqual(c.execute("SELECT archive_json FROM sprints").fetchone()[0],canonical(self.archive))
+
+    def test_private_notification_binding_and_exact_canonical_source(self):
+        from nginx_qa.decision_notifications import NotificationStore
+        from nginx_qa.decision_notification_runtime import notification_snapshot
+        from nginx_qa.scope_workflow import request_list
+        # Separate trusted canonical checkout, unrelated to the sprint tip.
+        repo=self.root/"scope-source"
+        repo.mkdir()
+        git(repo,"init","--initial-branch=scope","--template=")
+        (repo/"scope.txt").write_text("Require combined test")
+        git(repo,"add",".")
+        git(repo,"commit","-m","scope source",env=dict(git_env(),GIT_AUTHOR_NAME="QA",GIT_AUTHOR_EMAIL="qa@example.invalid",GIT_COMMITTER_NAME="QA",GIT_COMMITTER_EMAIL="qa@example.invalid"))
+        head=git(repo,"rev-parse","HEAD").stdout.decode().strip()
+        bundle=self.root/"scope-source.bundle"
+        git(repo,"bundle","create",str(bundle),"HEAD")
+        base=f"/internal/v3/scope/{self.project}/{self.sprint}"
+        public=f"/api/v1/projects/{self.project}/sprints/{self.sprint}/scope-requests"
+        operator={OPERATOR_HEADER:"credentialed_operator"}
+        with self.client() as api:
+            ctx=api.get(f"/api/v1/projects/{self.project}/assignments/{self.aid}/scope-request-context",headers=self.headers()).json()
+            cas={k:ctx[k] for k in ("expected_execution_revision","expected_scope_revision")}
+            payload={**cas,"assignment_id":self.aid,"reason":"Additional checks","idempotency_key":"scope-source",
+                "proposal":{"instructions":"Check fixture","retained_restrictions":["No deploy"],"node_ids":["build"],"reviewer_ids":["reviewer-a","reviewer-b"]},
+                "source":{"repository_key":self.repository,"commit":head,"path":"scope.txt"}}
+            self.assertEqual(api.post(public,json=payload,headers=self.headers()).json()["detail"]["error"],"SCOPE_SOURCE_UNAVAILABLE")
+            url=base+"/source/"+self.aid+"/"+head
+            self.assertEqual(api.post(url,content=bundle.read_bytes(),headers=self.headers("2891")).status_code,403)
+            result=api.post(url,content=bundle.read_bytes(),headers=self.headers())
+            self.assertEqual(result.status_code,200,result.text)
+            created=api.post(public,json=payload,headers=self.headers())
+            self.assertEqual(created.status_code,200,created.text)
+            rid=created.json()["request_id"]
+            state=api.get(base).json()["state"]
+            original=request_list(state)["requests"][0]
+            snapshot=notification_snapshot(self.project,self.sprint,state,original)
+            outbox=NotificationStore(self.root/"notifications.db")
+            outbox.initialize()
+            notification=outbox.enqueue(snapshot)
+            expired=outbox.enqueue(snapshot,now=0)
+            self.assertEqual(expired,notification)
+            decision={"action":"validate","request_id":rid,"payload":cas,"notification":notification}
+            self.assertEqual(api.post(base+"/decision",json=decision).status_code,401)
+            validation=api.post(base+"/decision",json=decision,headers=operator)
+            self.assertEqual(validation.status_code,200,validation.text)
+            approve={**cas,"action":"approve","idempotency_key":"email-approve","validation_id":validation.json()["validation_id"]}
+            request={**decision,"action":"decide","payload":approve}
+            applied=api.post(base+"/decision",json=request,headers=operator)
+            self.assertEqual(applied.status_code,200,applied.text)
+            self.assertEqual(applied.json()["status"],"applied")
+            self.assertTrue(api.post(base+"/decision",json=request,headers=operator).json()["deduplicated"])
 
     def test_new_handoff_recovery_is_idempotent_and_unlocks_real_discovery(self):
         from nginx_qa.sprint_types import managed_result_key

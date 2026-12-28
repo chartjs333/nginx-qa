@@ -3,7 +3,7 @@ from copy import deepcopy
 import hashlib
 import sqlite3
 
-from .managed_continuity import _stable_id, _graph_revision
+from .managed_continuity import _stable_id, _graph_revision, ManagedContinuityError
 from .managed_import import managed_schema_errors
 from .managed_runtime_v3 import _require
 from .managed_v3_workflow import create_assignment, now, record, _bundle_at_commit, save
@@ -11,6 +11,92 @@ from .managed_v3_scope import read_source
 from .managed_v3_publication import bundle_repo
 from .managed_git_safety import git
 from .sprint_types import managed_occurrence_id, managed_graph_semantic_issues, canonical_json_sha256
+
+
+def _entry_heads(archive,domain):
+    definition=_graph_revision(domain,1)["definition"]
+    execution=definition["execution"]
+    entries=[execution["start_node"]] if execution["mode"]=="sequential" else execution["start_nodes"]
+    source=archive.get("workspace_source_commit")
+    _require(isinstance(source,str) and len(source) in (40,64),"IMPORT_RECOVERY_SOURCE_REQUIRED")
+    heads={}
+    for node in definition["nodes"]:
+        if node["id"] not in entries:
+            continue
+        workspace=node["workspace"]
+        policy=workspace.get("git") or definition["git"]
+        if workspace["access"]!="write" or policy["existing_branch_policy"] in ("create","reject_if_exists"):
+            heads[node["id"]]=source
+        elif policy["existing_branch_policy"]=="resume":
+            # A resume branch could have advanced at the original preparation.
+            # Never substitute the current branch or the frozen source.
+            heads[node["id"]]=None
+        else:
+            heads[node["id"]]=policy.get("expected_branch_head")
+    return heads
+
+
+def _generation(archive,domain,attempt):
+    parents={}
+    for r in archive.get("recovery_records",[])+domain.get("v3_recovery_requests",[]):
+        if r.get("action")!="RETRY_IMPORT":
+            continue
+        for child in r.get("produced_record_ids",[]):
+            parents[child]=r["parameters"]["failed_attempt_id"]
+    for a in domain.get("import_attempts",[]):
+        if a.get("recovery_of_attempt_id"):
+            parents[a["attempt_id"]]=a["recovery_of_attempt_id"]
+    aid=attempt["attempt_id"]
+    seen=set()
+    while aid in parents:
+        _require(aid not in seen and len(seen)<100,"IMPORT_RECOVERY_LINEAGE_INVALID")
+        seen.add(aid)
+        aid=parents[aid]
+    return attempt.get("recovery_generation",len(seen))
+
+
+def pinned_plan(state,archive,domain,attempt):
+    aid=attempt["attempt_id"]
+    candidates=[p for p in state.get("import_recovery",[])+domain.get("native_import_plans",[]) if p["attempt_id"]==aid]
+    if candidates:
+        _require(all(p==candidates[0] for p in candidates),"IMPORT_RECOVERY_PLAN_CONFLICT")
+        return candidates[0]
+    heads=_entry_heads(archive,domain)
+    if any(head is None for head in heads.values()):
+        raise ManagedContinuityError("IMPORT_RECOVERY_PLAN_REQUIRED",409,"v3-import-recovery")
+    return {"attempt_id":aid,"generation":_generation(archive,domain,attempt),
+            "source_commit":archive["workspace_source_commit"],
+            "plans":[{"node_id":node,"initial_head_commit":head} for node,head in heads.items()]}
+
+
+def stage_plan(store,project,sprint,attempt_id,heads):
+    """Explicit operator recovery of historical resume heads, never live refs."""
+    from .managed_v3_workflow import load
+    with store.connect() as c:
+        c.execute("BEGIN IMMEDIATE")
+        state,archive,domain=load(c,project,sprint)
+        _require(state["legacy_status"]=="failed" and archive.get("workflow") is None and not state["assignments"],
+                 "IMPORT_RECOVERY_STATE_CONFLICT")
+        attempt=record(domain["import_attempts"],"attempt_id",attempt_id)
+        _require(attempt["status"] in ("failed","running") and attempt["identity"]==archive["identity"],"IMPORT_RECOVERY_ATTEMPT_CONFLICT")
+        expected=_entry_heads(archive,domain)
+        _require(isinstance(heads,dict) and set(heads)==set(expected),"IMPORT_RECOVERY_PLAN_CONFLICT")
+        source=archive["workspace_source_commit"]
+        for node,head in heads.items():
+            _require(isinstance(head,str) and len(head)==len(source) and all(x in "0123456789abcdef" for x in head)
+                     and expected[node] in (None,head),"IMPORT_RECOVERY_PLAN_CONFLICT")
+            _,artifact,tip=read_source(store,c,state,domain,head,[],1)
+            with bundle_repo(store.artifacts/(artifact+".bundle"),head=tip,scratch=store.scratch) as (repo,_):
+                git(repo,"merge-base","--is-ancestor",source,head)
+        plan={"attempt_id":attempt_id,"generation":_generation(archive,domain,attempt),"source_commit":source,
+              "plans":[{"node_id":node,"initial_head_commit":heads[node]} for node in expected]}
+        existing=[p for p in state.get("import_recovery",[])+domain.get("native_import_plans",[]) if p["attempt_id"]==attempt_id]
+        if existing:
+            _require(all(p==plan for p in existing),"IMPORT_RECOVERY_PLAN_CONFLICT")
+            return {**plan,"deduplicated":True}
+        domain.setdefault("native_import_plans",[]).append(plan)
+        save(c,state,domain,{"kind":"IMPORT_RECOVERY_PLAN_STAGED","attempt":attempt_id})
+        return {**plan,"deduplicated":False}
 
 
 def retry_import(store,c,state,archive,domain,context,request,policies):
@@ -25,7 +111,7 @@ def retry_import(store,c,state,archive,domain,context,request,policies):
     attempts=domain["import_attempts"]
     parent=record(attempts,"attempt_id",parent_id)
     _require(parent["status"]=="failed" and not any(a["idempotency_key"]==key for a in attempts),"retry import conflict")
-    pinned=record(state.get("import_recovery",[])+domain.get("native_import_plans",[]),"attempt_id",parent_id)
+    pinned=pinned_plan(state,archive,domain,parent)
     source=pinned["source_commit"]
     _require(pinned["generation"]<100 and source==archive["workspace_source_commit"]
              and parent["identity"]==archive["identity"],"retry import provenance conflict")
@@ -98,21 +184,24 @@ def reconcile_import(store,c,state,archive,domain,policies):
         return False
     _require(len(children)==1 and state["legacy_status"]=="failed","ambiguous import retry")
     child=children[0]
-    pinned=record(state.get("import_recovery",[])+domain.get("native_import_plans",[]),"attempt_id",child["attempt_id"])
     candidate,changed=deepcopy(state),deepcopy(domain)
     c.execute("SAVEPOINT native_import_activation")
     try:
+        pinned=pinned_plan(state,archive,domain,child)
         _activate(store,c,candidate,archive,changed,record(changed["import_attempts"],"attempt_id",child["attempt_id"]),pinned,policies)
         save(c,candidate,changed,{"kind":"IMPORT_RETRY_ACTIVATED","attempt":child["attempt_id"]})
-    except (ValueError, OSError, sqlite3.IntegrityError):
+    except (ValueError, OSError, sqlite3.IntegrityError, ManagedContinuityError) as exc:
         c.execute("ROLLBACK TO native_import_activation")
         c.execute("RELEASE native_import_activation")
+        code=exc.code if isinstance(exc,ManagedContinuityError) else (
+            "IMPORT_RECOVERY_SOURCE_REQUIRED" if str(exc)=="SOURCE_COMMIT_NOT_AVAILABLE" else "SPRINT_PREPARE_FAILED")
         child.update(status="failed",phase="PREPARE",updated_at=now())
+        child["recovery_error_code"]=code
         context_id=_stable_id("context-import",state["sprint_id"],child["attempt_id"],compact=True)
         context={"context_id":context_id,"graph_revision":domain["graph_revision"],"failure_scope":"prepare",
                  "reason_code":"SPRINT_PREPARE_FAILED","import_attempt_id":child["attempt_id"],
                  "failed_assignment_id":None,"join_target":None,"source_commit":None,"result_commit":None,
-                 "normalized_error":{"code":"SPRINT_PREPARE_FAILED","http_status":409,"phase":"PREPARE","issue_codes":[]}}
+                 "normalized_error":{"code":"SPRINT_PREPARE_FAILED","http_status":409,"phase":"PREPARE","issue_codes":[code]}}
         domain.setdefault("coordinator_contexts",[]).append(context)
         domain["legacy_recoveries"].append({"context":context_id,"pending":[],"status":"pending"})
         domain["blockers"].append({"reason":"LEGACY_COORDINATOR_REQUIRES_RECOVERY","context":context_id})

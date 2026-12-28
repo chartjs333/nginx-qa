@@ -132,6 +132,52 @@ def create_app(protocol):
         return await scope_dispatch(control,protocol,unquote(project).strip(),sprint,action,request_id,
                                     bytes(raw),request.headers.get(ROLE_TOKEN_HEADER,""),actor)
 
+    @app.get("/internal/v3/scope/{project}")
+    @app.get("/internal/v3/scope/{project}/{sprint}")
+    async def private_scope_snapshot(project: str,sprint: str | None=None):
+        from .managed_v3_scope import private_snapshot
+        return await scope_dispatch(private_snapshot,protocol,project,sprint)
+
+    @app.post("/internal/v3/scope/{project}/{sprint}/decision")
+    async def private_scope_decision(project: str,sprint: str,request: Request):
+        from .managed_v3_scope import control
+        raw=bytearray()
+        async for chunk in request.stream():
+            if len(raw)+len(chunk)>BODY_LIMIT:
+                return JSONResponse({"detail":{"error":"SCOPE_REQUEST_TOO_LARGE"}},413)
+            raw.extend(chunk)
+        data=json.loads(raw)
+        actor=request.headers.get(OPERATOR_HEADER,"")
+        if not re.fullmatch(r"credentialed_operator|operator-[0-9a-f]{16}",actor):
+            actor=""
+        action=data["action"]
+        if action not in ("create","validate","decide") or (data.get("notification") and action=="create"):
+            return JSONResponse({"detail":{"error":"NOTIFICATION_ACTION_FORBIDDEN"}},400)
+        return await scope_dispatch(control,protocol,project,sprint,action,data["request_id"],
+                                    json.dumps(data["payload"]).encode(),request.headers.get(ROLE_TOKEN_HEADER,""),actor,data.get("notification"))
+
+    @app.post("/internal/v3/scope/{project}/{sprint}/source/{assignment}/{commit}")
+    async def private_scope_source(project: str,sprint: str,assignment: str,commit: str,request: Request):
+        from .managed_v3_scope import stage_canonical_source,request_context
+        from .managed_runtime_v3 import MAX_BUNDLE
+        import tempfile
+        token=request.headers.get(ROLE_TOKEN_HEADER,"")
+        admission=await scope_dispatch(request_context,protocol,project,assignment,token)
+        if admission.status_code!=200 or json.loads(admission.body)["sprint_id"]!=sprint:
+            return admission if admission.status_code!=200 else JSONResponse({"detail":{"error":"SCOPE_SPRINT_CONFLICT"}},409)
+        if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})",commit):
+            return JSONResponse({"detail":{"error":"SCOPE_SOURCE_INVALID"}},400)
+        with tempfile.TemporaryDirectory(prefix="v3-scope-source-",dir=protocol.store.scratch) as temp:
+            bundle=Path(temp)/"source.bundle"
+            size=0
+            with bundle.open("wb") as f:
+                async for chunk in request.stream():
+                    size+=len(chunk)
+                    if size>MAX_BUNDLE:
+                        return JSONResponse({"detail":{"error":"SCOPE_SOURCE_TOO_LARGE"}},413)
+                    f.write(chunk)
+            return await scope_dispatch(stage_canonical_source,protocol,project,sprint,assignment,commit,bundle,token)
+
     @app.get("/api/v1/projects/{project}/sprints/{sprint}/scope-amendments/preflight")
     @app.post("/api/v1/projects/{project}/sprints/{sprint}/scope-amendments")
     async def scope_amendment_preflight(project: str,sprint: str,request: Request):
@@ -225,15 +271,34 @@ def proxy_request(path,method,route,body,token,actor=""):
         connection.close()
 
 
+def proxy_bundle(path,route,bundle,token):
+    connection=UnixConnection(path)
+    try:
+        with Path(bundle).open("rb") as stream:
+            connection.request("POST",route,body=stream,headers={"Content-Length":str(Path(bundle).stat().st_size),
+                "Content-Type":"application/octet-stream",ROLE_TOKEN_HEADER:token})
+            response=connection.getresponse()
+            result=response.read(REPLY_LIMIT+1)
+            if len(result)>REPLY_LIMIT:
+                raise ValueError("v3 response exceeded limit")
+            return response.status,result,response.getheader(NOT_MANAGED)=="1"
+    finally:
+        connection.close()
+
+
 class AgentProxy:
     """No fallback on transport failure: an imported sprint must never run on v2."""
-    def __init__(self,app,path,operator=None):
-        self.app,self.path,self.operator=app,path,operator
+    def __init__(self,app,path,operator=None,scope_bridge=False):
+        self.app,self.path,self.operator,self.scope_bridge=app,path,operator,scope_bridge
 
     async def __call__(self,scope,receive,send):
         if scope["type"]!="http":
             return await self.app(scope,receive,send)
         path,method=scope["path"],scope["method"]
+        # The host owns notification metadata and canonical checkout routing.
+        # It uses the private native bridge, never the legacy writer.
+        if self.scope_bridge and re.fullmatch(r"/api/v1/projects/[^/]+/sprints/[^/]+/scope-requests(?:/[^/]+/(?:validate|decisions))?",path):
+            return await self.app(scope,receive,send)
         routed=(method=="POST" and (MATCH.fullmatch(path) or path==REPOSITORY_ROUTE or DELIVERY_MATCH.fullmatch(path))) or (
             method in ("GET","POST","PUT","PATCH","DELETE") and (PROJECT_GUARD.fullmatch(path) or SPRINT_GUARD.fullmatch(path)))
         if not routed:

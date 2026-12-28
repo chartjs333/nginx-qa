@@ -58,10 +58,24 @@ def conflict_seed(store, inputs):
             return install_bundle(store,path,source_commit=head)
 
 
+def scope_authorization(domain):
+    """Pin the operator-approved amendment, not the mutable ACK ledger."""
+    control=domain.get("scope_control") or {}
+    amendment=active_amendment(control)
+    if amendment is None:
+        _require(not control.get("active_amendment_id"),"INTEGRATION_SCOPE_AUTHORIZATION_REQUIRED")
+        return None
+    return {"amendment_id":amendment["amendment_id"],
+            "effective_revision":amendment["effective_revision"],"sha256":digest(amendment)}
+
+
+def require_scope_authorization(domain,gate):
+    _require(gate.get("scope_authorization")==scope_authorization(domain),
+             "INTEGRATION_SCOPE_AUTHORIZATION_REQUIRED")
+
+
 def open_gate(c,state,domain,target,selected,inputs,artifact,head,*,conflict=False,manual=False):
     from .managed_v3_workflow import save
-    _require(not active_amendment(domain.get("scope_control") or {}),
-             "active scope amendment requires explicit integration authorization")
     iid=gate_id(state,domain,target,selected)
     gates=domain.setdefault("merge_gates",[])
     _require(not any(g["id"]==iid or (g["target"]==target and g["phase"]!="dispatched") for g in gates),
@@ -69,6 +83,7 @@ def open_gate(c,state,domain,target,selected,inputs,artifact,head,*,conflict=Fal
     gate={"id":iid,"target":target,"revision":domain["graph_revision"],
           "tokens":[t["token_id"] for t in selected],"parents":[h for _,h in inputs],
           "artifact":artifact,"head":head,"phase":"awaiting_resolution" if conflict else "awaiting_verification",
+          "scope_authorization":scope_authorization(domain),
           "seed":head if conflict else None,"conflict_resolution":conflict or manual,"assignment":None,"resolver_job":None,"verifier_job":None}
     gates.append(gate)
     save(c,state,domain,{"kind":"MERGE_GATE_OPENED","integration":iid,"phase":gate["phase"]})
@@ -97,8 +112,27 @@ def progress_gate(store,c,state,archive,domain,policies,config):
         if phase in ("dispatched","blocked"):
             continue
         exact_inputs(store,c,state,domain,gate)
-        if active_amendment(domain.get("scope_control") or {}):
-            return False
+        if gate.get("scope_authorization")!=scope_authorization(domain):
+            # Do not dispatch an obsolete candidate, even when both reviews
+            # have previously approved it. Let a running native job reach a
+            # terminal state before releasing its assignment/lease.
+            aid=gate.get("assignment")
+            if aid:
+                a=record(state["assignments"],"assignment_id",aid)
+                if a["status"] in ("active","reviews_pending"):
+                    row=c.execute("SELECT phase FROM attempts WHERE project=? AND sprint=? AND assignment=?",
+                                  (state["project_id"],state["sprint_id"],aid)).fetchone()
+                    if row and row[0] not in TERMINAL:
+                        continue
+                    for r in domain["review_assignments"]:
+                        if r["source_assignment_id"]==aid and r["status"]=="active":
+                            r["status"]="cancelled"
+                    settle(c,state,domain,a,"blocked")
+                    record(domain["workflow"]["occurrences"],"occurrence_id",a["occurrence_id"])["state"]="blocked"
+            gate.update(phase="blocked",error="INTEGRATION_SCOPE_AUTHORIZATION_REQUIRED")
+            gate.pop("ai_request",None)
+            save(c,state,domain,{"kind":"MERGE_SCOPE_STALE","integration":gate["id"]})
+            return True
         # AI is opt-in per canonical repository and pinned to this gate.
         # A changed/revoked policy cannot consume an earlier model response.
         if gate.get("ai_policy") and gate["ai_policy"]!=policy_ai and phase=="awaiting_ai":
@@ -199,6 +233,10 @@ def verify_candidate(store,gate,artifact,head):
     with bundle_repo(path,head=head,scratch=store.scratch) as (repo,_):
         for parent in gate["parents"]:
             git(repo,"merge-base","--is-ancestor",parent,head)
+        if len(gate["parents"])>2:
+            raw=git(repo,"cat-file","-p",head).stdout.split(b"\n\n",1)[0]
+            parents=[line[7:].decode("ascii") for line in raw.splitlines() if line.startswith(b"parent ")]
+            _require(parents==gate["parents"],"INTEGRATION_PARENT_VECTOR_MISMATCH")
         # Avoid accepting a committed conflict-marker snapshot as resolution.
         # This conservative text heuristic supplements (never replaces) the
         # independent native verifier and both reviews.
@@ -209,7 +247,8 @@ def verify_candidate(store,gate,artifact,head):
 
 
 def require_acceptance(store,c,state,domain,gate):
-    from .managed_v3_workflow import record
+    from .managed_v3_workflow import record, require_scope
+    require_scope_authorization(domain,gate)
     generation=gate["verification_generation"]
     row=c.execute("SELECT assignment,phase,snapshot_json FROM attempts WHERE generation=? AND project=? AND sprint=?",
                   (generation,state["project_id"],state["sprint_id"])).fetchone()
@@ -220,13 +259,16 @@ def require_acceptance(store,c,state,domain,gate):
     _require(result is not None and tuple(result)==(gate["head"],generation),"merge verification result mismatch")
     receipt=record(domain["result_receipts"],"result_key",gate["verification_result"])
     _require(receipt["assignment_id"]==row[0] and receipt["result_commit"]==gate["head"] and
-             receipt.get("internal_role")=="verifier" and receipt.get("generation")==generation,
+             receipt.get("internal_role")=="verifier" and receipt.get("generation")==generation and
+             receipt.get("scope_authorization")==gate.get("scope_authorization"),
              "merge verification receipt identity mismatch")
     reviews=[record(domain["review_assignments"],"assignment_id",rid) for rid in gate["review_ids"]]
     _require(len(reviews)==2 and len({r["reviewer_id"] for r in reviews})==2 and
              len({r["reviewer_phone"] for r in reviews})==2,"merge approval quorum mismatch")
     for r in reviews:
         durable=record(domain["reviews"],"assignment_id",r["assignment_id"])
+        proof=require_scope(domain,r["assignment_id"],durable.get("scope_context"))
+        _require(all(durable.get(k)==v for k,v in proof.items()),"merge review scope receipt mismatch")
         _require(r["result_key"]==receipt["result_key"] and r["result_commit"]==gate["head"] and
                  r["source_assignment_id"]==row[0] and r["status"]=="decided" and
                  r["decision"]==durable["decision"]=="APPROVE" and durable["result_key"]==receipt["result_key"],
@@ -250,7 +292,7 @@ def internal_result(store,c,state,archive,domain,a,outcome,*,bundle,result_root,
     _require(bundle is None and request_fingerprint is None and expected_head is None and outcome=="DONE" and
              a["status"]=="active" and gate["assignment"]==a["assignment_id"],
              "only completed native integration job may submit")
-    _require(not active_amendment(domain.get("scope_control") or {}),"scope amendment requires integration authorization")
+    require_scope_authorization(domain,gate)
     exact_inputs(store,c,state,domain,gate)
     _require(gate["phase"]==("resolving" if role=="resolver" else "verifying"),"integration phase mismatch")
     artifact,head,generation=capture_result(store,c,state,archive,a,result_root=result_root,publish_result=False)
@@ -259,7 +301,7 @@ def internal_result(store,c,state,archive,domain,a,outcome,*,bundle,result_root,
     key=managed_result_key(a["assignment_id"],outcome,head)
     domain["result_receipts"].append({"result_key":key,"assignment_id":a["assignment_id"],"outcome":outcome,
         "result_commit":head,"from_commit":a["initial_head_commit"],"artifact":artifact,"accepted_at":now(),
-        "merge_gate":gate["id"],"internal_role":role,"generation":generation})
+        "merge_gate":gate["id"],"internal_role":role,"generation":generation,"scope_authorization":gate.get("scope_authorization")})
     occurrence=record(domain["workflow"]["occurrences"],"occurrence_id",a["occurrence_id"])
     if role=="resolver":
         _require(head!=gate["seed"],"resolver did not change unresolved candidate")
@@ -286,6 +328,7 @@ def internal_review(c,state,domain,a,r,peers,occurrence):
     from .managed_v3_workflow import record, settle, save
     meta=domain["assignment_meta"][a["assignment_id"]]
     gate=record(domain["merge_gates"],"id",meta["merge_gate"])
+    require_scope_authorization(domain,gate)
     _require(meta["internal_role"]=="verifier" and gate["phase"]=="reviews_pending" and
              gate["verification_result"]==r["result_key"] and gate["assignment"]==a["assignment_id"],
              "merge review provenance mismatch")

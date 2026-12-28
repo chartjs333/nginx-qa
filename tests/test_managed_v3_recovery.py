@@ -324,6 +324,13 @@ class NativeImportRecoveryTests(unittest.TestCase):
     """Pinned native recovery uses real Git/SQLite independently of legacy
     workspace root setup, which is covered by LegacyRecoveryTests."""
     def test_retry_and_repair_atomicity_on_verified_bundles(self):
+        self.exercise_retry()
+    def test_old_package_without_pinned_plan_or_objects(self):
+        self.exercise_retry(old=True)
+    def test_old_resume_requires_explicit_frozen_heads(self):
+        self.exercise_retry(old=True,resume=True)
+
+    def exercise_retry(self,old=False,resume=False):
         import hashlib
         import tempfile
         from nginx_qa.managed_git_safety import git,git_env
@@ -339,6 +346,8 @@ class NativeImportRecoveryTests(unittest.TestCase):
             service=b"print('managed')\n"
             (repo/"service.py").write_bytes(service)
             manifest=legacy.ManagedImportFixture.manifest_fixture(hashlib.sha256(service).hexdigest())
+            if resume:
+                manifest["git"]["existing_branch_policy"]="resume"
             raw=json.dumps(manifest).encode()
             (repo/"manifest.json").write_bytes(raw)
             git(repo,"add",".")
@@ -365,6 +374,9 @@ class NativeImportRecoveryTests(unittest.TestCase):
                 "integration_workspaces":[],"branch_leases":[],"native_attempts":[],"source_artifacts":[{"artifact":artifact,"head":head}],
                 "import_recovery":[{"attempt_id":"parent","generation":0,"source_commit":head,
                                     "plans":[{"node_id":"build","initial_head_commit":head}]}]})
+            if old:
+                state.pop("import_recovery")
+                state.pop("source_artifacts")
             with store.connect() as c:
                 c.execute("INSERT INTO packages VALUES(?)",("fixture",))
                 c.execute("INSERT INTO sprints VALUES(?,?,?,?,?)",("project","sprint",canonical(state),canonical(archive),"fixture"))
@@ -374,6 +386,18 @@ class NativeImportRecoveryTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 submit_coordinator(store,"project","sprint","retry-context","coordinator",wrong,{})
             self.assertEqual(store.state("project","sprint")["state"],state)
+            if old:
+                from nginx_qa.managed_v3_scope import stage_source
+                from nginx_qa.managed_v3_import_recovery import stage_plan
+                if resume:
+                    with self.assertRaisesRegex(ManagedContinuityError,"IMPORT_RECOVERY_PLAN_REQUIRED"):
+                        submit_coordinator(store,"project","sprint","retry-context","coordinator",request,{})
+                stage_source(store,"project","sprint",bundle)
+                if resume:
+                    with self.assertRaises(ValueError):
+                        stage_plan(store,"project","sprint","parent",{"build":"0"*40})
+                    self.assertFalse(stage_plan(store,"project","sprint","parent",{"build":head})["deduplicated"])
+                    self.assertTrue(stage_plan(store,"project","sprint","parent",{"build":head})["deduplicated"])
             result=submit_coordinator(store,"project","sprint","retry-context","coordinator",request,{})
             self.assertEqual(result["status"],"RECOVERY_COMPLETED")
             self.assertTrue(submit_coordinator(store,"project","sprint","retry-context","coordinator",request,{})["deduplicated"])
