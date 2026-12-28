@@ -225,7 +225,10 @@ def save(c,state,domain,event=None):
     c.execute("UPDATE sprints SET state_json=? WHERE project=? AND sprint=?",(canonical(state),project,sprint))
     c.execute("""INSERT INTO v3_workflows VALUES(?,?,?) ON CONFLICT(project,sprint)
                 DO UPDATE SET body=excluded.body""",(project,sprint,canonical(domain)))
-    if state["legacy_status"] != "active" and not any(a["status"]=="running" for a in domain.get("import_attempts",[])):
+    pending_import=state["legacy_status"]=="failed" and (
+        any(a["status"]=="running" for a in domain.get("import_attempts",[]))
+        or any(i["status"]=="pending" and i.get("pending") for i in domain.get("legacy_recoveries",[])))
+    if state["legacy_status"] != "active" and not pending_import:
         c.execute("DELETE FROM v3_workflow_due WHERE project=? AND sprint=?",(project,sprint))
     else:
         c.execute("INSERT INTO v3_workflow_due(project,sprint,next_at) VALUES(?,?,0) ON CONFLICT(project,sprint) DO UPDATE SET next_at=0",(project,sprint))

@@ -18,11 +18,11 @@ def _entry_heads(archive,domain):
     execution=definition["execution"]
     entries=[execution["start_node"]] if execution["mode"]=="sequential" else execution["start_nodes"]
     source=archive.get("workspace_source_commit")
-    _require(isinstance(source,str) and len(source) in (40,64),"IMPORT_RECOVERY_SOURCE_REQUIRED")
+    if not isinstance(source,str) or len(source) not in (40,64) or any(x not in "0123456789abcdef" for x in source):
+        raise ManagedContinuityError("IMPORT_RECOVERY_SOURCE_REQUIRED",409,"v3-import-recovery")
     heads={}
-    for node in definition["nodes"]:
-        if node["id"] not in entries:
-            continue
+    for node_id in entries:
+        node=_node(domain,1,node_id)
         workspace=node["workspace"]
         policy=workspace.get("git") or definition["git"]
         if workspace["access"]!="write" or policy["existing_branch_policy"] in ("create","reject_if_exists"):

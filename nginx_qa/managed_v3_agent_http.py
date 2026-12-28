@@ -151,7 +151,8 @@ def create_app(protocol):
         if not re.fullmatch(r"credentialed_operator|operator-[0-9a-f]{16}",actor):
             actor=""
         action=data["action"]
-        if action not in ("create","validate","decide") or (data.get("notification") and action=="create"):
+        if action not in ("create","validate","decide") or (data.get("notification") and (
+                action=="create" or (action=="decide" and data["payload"].get("action") not in ("approve","reject")))):
             return JSONResponse({"detail":{"error":"NOTIFICATION_ACTION_FORBIDDEN"}},400)
         return await scope_dispatch(control,protocol,project,sprint,action,data["request_id"],
                                     json.dumps(data["payload"]).encode(),request.headers.get(ROLE_TOKEN_HEADER,""),actor,data.get("notification"))

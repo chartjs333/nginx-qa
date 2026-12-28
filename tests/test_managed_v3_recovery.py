@@ -333,8 +333,10 @@ class NativeImportRecoveryTests(unittest.TestCase):
         self.exercise_retry(old=True,exact=True)
     def test_old_running_attempt_without_plan_fails_atomically_then_retries(self):
         self.exercise_retry(old=True,running=True)
+    def test_staging_missing_legacy_plan_wakes_pending_recovery(self):
+        self.exercise_retry(old=True,resume=True,pending=True)
 
-    def exercise_retry(self,old=False,resume=False,exact=False,running=False):
+    def exercise_retry(self,old=False,resume=False,exact=False,running=False,pending=False):
         import hashlib
         import tempfile
         from nginx_qa.managed_git_safety import git,git_env
@@ -392,6 +394,13 @@ class NativeImportRecoveryTests(unittest.TestCase):
                 state.pop("source_artifacts")
             if running:
                 archive["import_attempts"][0]["status"]="running"
+            if pending:
+                from nginx_qa.sprint_types import recovery_request_fingerprint
+                params={"failed_attempt_id":"parent","recovery_idempotency_key":"child-one"}
+                archive["recovery_records"]=[{"recovery_id":"legacy-import-retry","context_id":"retry-context",
+                    "coordinator_id":"coordinator","idempotency_key":"retry-one","status":"pending","graph_revision":1,
+                    "action":"RETRY_IMPORT","parameters":params,"import_attempt_id":"parent",
+                    "request_fingerprint":recovery_request_fingerprint("retry-context",1,"RETRY_IMPORT","parent",None,params,None)}]
             with store.connect() as c:
                 c.execute("INSERT INTO packages VALUES(?)",("fixture",))
                 c.execute("INSERT INTO sprints VALUES(?,?,?,?,?)",("project","sprint",canonical(state),canonical(archive),"fixture"))
@@ -416,7 +425,10 @@ class NativeImportRecoveryTests(unittest.TestCase):
                 from nginx_qa.managed_v3_import_recovery import stage_plan
                 if resume:
                     with self.assertRaisesRegex(ManagedContinuityError,"IMPORT_RECOVERY_PLAN_REQUIRED"):
-                        submit_coordinator(store,"project","sprint",context["context_id"],"coordinator",request,{})
+                        if pending:
+                            reconcile_one(store,"project","sprint",{})
+                        else:
+                            submit_coordinator(store,"project","sprint",context["context_id"],"coordinator",request,{})
                 stage_source(store,"project","sprint",bundle)
                 if exact:
                     stage_source(store,"project","sprint",exact_bundle)
@@ -425,6 +437,11 @@ class NativeImportRecoveryTests(unittest.TestCase):
                         stage_plan(store,"project","sprint","parent",{"build":"0"*40})
                     self.assertFalse(stage_plan(store,"project","sprint","parent",{"build":head})["deduplicated"])
                     self.assertTrue(stage_plan(store,"project","sprint","parent",{"build":head})["deduplicated"])
+            if pending:
+                from nginx_qa.managed_v3_workflow import reconcile
+                with store.connect() as c:
+                    self.assertEqual(c.execute("SELECT next_at FROM v3_workflow_due").fetchone()[0],0)
+                self.assertEqual(reconcile(store,{},root/"results"),1)
             result=submit_coordinator(store,"project","sprint",context["context_id"],"coordinator",request,{})
             self.assertEqual(result["status"],"RECOVERY_COMPLETED")
             self.assertTrue(submit_coordinator(store,"project","sprint",context["context_id"],"coordinator",request,{})["deduplicated"])
