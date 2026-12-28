@@ -7,6 +7,8 @@ import unittest
 from unittest.mock import patch
 
 from nginx_qa import managed_v3_ai as ai
+from nginx_qa.managed_v3_backup import validate_snapshot
+from nginx_qa.managed_git_safety import SecretPolicy
 from nginx_qa.managed_git_safety import git
 from nginx_qa.managed_v3_publication import bundle_repo
 from nginx_qa.managed_v3_workflow import review
@@ -124,3 +126,18 @@ class AIGateTests(unittest.TestCase):
     def test_refuses_unapproved_endpoint_before_network(self):
         with self.assertRaises(ValueError):
             ai.model_call(self.f.gate()["ai_request"],{}, "http://example.invalid/v1/responses",None,test=True)
+
+    def test_backup_does_not_replay_uncertain_external_request(self):
+        with self.assertRaisesRegex(ValueError,"AI requests settled"):
+            validate_snapshot(self.f.store.path,self.f.store.artifacts)
+
+    def test_egress_scanner_rejects_locally_allowlisted_secret(self):
+        import hashlib
+        value=b"synthetic-secret-for-unit-test"
+        policy=SecretPolicy({"rules":{"custom-test":"synthetic-secret-for-unit-test"},
+                             "allowlist":[{"rule":"custom-test","match_sha256":hashlib.sha256(value).hexdigest(),"reason":"local fixture"}]})
+        with patch.object(SecretPolicy,"configured",return_value=policy):
+            with self.assertRaisesRegex(ValueError,"possibly secret"):
+                ai.clean_text(value)
+        with self.assertRaisesRegex(ValueError,"duplicate JSON"):
+            ai.strict_json('{"edits":[],"edits":[]}')

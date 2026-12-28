@@ -83,8 +83,16 @@ def safe_path(path):
         x not in (".","..") and x.lower()!=".git" and not x.lower().startswith(".git") for x in path.split("/"))
 
 
+def checks_clear(raw):
+    # A local migration allowlist is not authorization to disclose its match
+    # to a model provider. Keep custom rules, ignore all allowlist exemptions.
+    policy=SecretPolicy.configured()
+    policy.allowed.clear()
+    return not list(detect(raw,"blob",policy))
+
+
 def clean_text(raw):
-    _require(len(raw)<=MAX_FILE and b"\0" not in raw and not list(detect(raw,"blob",SecretPolicy.configured())) and not list(detect(raw,"blob",SecretPolicy())),
+    _require(len(raw)<=MAX_FILE and b"\0" not in raw and checks_clear(raw),
              "AI source or proposal is binary, oversized or possibly secret")
     return raw.decode("utf-8")
 
@@ -135,6 +143,7 @@ def context(repo, req):
     base=bases[0] if len(bases)==1 else None
     files=[]
     for path in sorted(paths):
+        _require(checks_clear(path.encode("utf-8")),"AI path may disclose credential")
         current=entry(repo,head,path)
         if current is None and not req["conflict"]:
             continue # no model-created/deleted files
@@ -153,7 +162,7 @@ def context(repo, req):
     data={"reason":req["reason"],"feedback":req["feedback"],"round":req["round"],
           "conflict":req["conflict"],"files":files}
     raw=json.dumps(data,ensure_ascii=False).encode("utf-8")
-    _require(len(raw)<=MAX_CONTEXT and not list(detect(req["feedback"].encode(),"blob",SecretPolicy.configured())) and not list(detect(req["feedback"].encode(),"blob",SecretPolicy())),
+    _require(len(raw)<=MAX_CONTEXT and checks_clear(req["feedback"].encode()),
              "AI context limit or possible credential")
     return data
 

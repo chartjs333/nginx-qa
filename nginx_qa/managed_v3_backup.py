@@ -47,6 +47,8 @@ def validate_snapshot(database, artifacts):
             for row in c.execute("SELECT body FROM v3_workflows"):
                 domain=json.loads(row[0])
                 for gate in domain.get("merge_gates",[]):
+                    if gate.get("phase")=="awaiting_ai":
+                        raise ValueError("managed backup requires AI requests settled; reconcile before backup")
                     if gate.get("artifact"):
                         artifacts_needed.add(gate["artifact"])
                     artifacts_needed.update(r["artifact"] for key in ("ai_proposals","repair_history")

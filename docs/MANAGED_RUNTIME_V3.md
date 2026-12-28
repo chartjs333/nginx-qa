@@ -653,7 +653,8 @@ It verifies the exact completed pool generation, terminal settled assignment,
 and SHA-256 equality of the archived and exported bundle before deleting.
 A durable root-owned tombstone prevents PID1 from re-exporting on restart.
 Active, failed without archived result, unknown and corrupt data are retained
-for inspection. The controller separately removes only old unreferenced,
+for inspection, except a settled failed read-only AI verifier whose authoritative
+input and failure receipt are retained and which has no unexpected result bytes. The controller separately removes only old unreferenced,
 digest-verified bundles, under the SQLite writer barrier and artifact lock.
 Referenced history and publication artifacts are never expired automatically.
 
@@ -760,7 +761,15 @@ after the final accepted candidate. The spool has one durable claim per
 request (no silent replay of uncertain calls) and a bounded number of
 entries; the broker reclaims obsolete files after committed gate advancement.
 Historical proposal artifacts are included in backup validation and normal
-artifact admission limits.
+artifact admission limits. Portable backup refuses a live AI request so that a
+restored controller cannot silently replay an uncertain paid call. Stop the
+broker for offline backup and restart it only after authorization is verified.
+Local secret-allowlist matches do not authorize model egress; custom rules
+remain active without any exemptions in both directions. Updating repository
+consent requires stopping the broker and restarting both services with the
+reviewed policy. Failed read-only native verifiers are collected only after
+the durable repair decision and verified input artifact; authoring failures
+and ambiguous native receipts remain retained for triage.
 
 `compose.server.ai-test.yaml` is a **CI-only** overlay: the model protocol is
 served by a deterministic, isolated HTTP fixture with no key or network

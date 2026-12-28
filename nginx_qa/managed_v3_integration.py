@@ -9,6 +9,7 @@ from __future__ import annotations
 from pathlib import Path
 import tempfile
 import time
+import json
 
 from .managed_git_safety import git, git_env
 from .managed_runtime_v3 import _require, digest, file_digest, TERMINAL
@@ -129,7 +130,7 @@ def progress_gate(store,c,state,archive,domain,policies,config):
             save(c,state,domain,{"kind":"MERGE_AI_RESULT","integration":gate["id"],"phase":gate["phase"]})
             return True
         if phase in ("resolving","verifying"):
-            row=c.execute("SELECT phase,generation FROM attempts WHERE project=? AND sprint=? AND assignment=?",
+            row=c.execute("SELECT phase,generation,snapshot_json FROM attempts WHERE project=? AND sprint=? AND assignment=?",
                           (state["project_id"],state["sprint_id"],gate["assignment"])).fetchone()
             if row and row[0] in ("failed","stopped"):
                 a=record(state["assignments"],"assignment_id",gate["assignment"])
@@ -137,8 +138,11 @@ def progress_gate(store,c,state,archive,domain,policies,config):
                 occurrence=record(domain["workflow"]["occurrences"],"occurrence_id",a["occurrence_id"])
                 occurrence["state"]="blocked"
                 if phase=="verifying" and row[0]=="failed" and gate.get("ai_policy")==policy_ai and policy_ai:
+                    snapshot=json.loads(row[2] or "{}")
+                    code=snapshot.get("last_exit")
+                    diagnostic=(" Native exit code: "+str(code)+".") if type(code) is int and -255<=code<=255 else ""
                     ai.reject(gate,"INTEGRATION_VERIFIER_FAILED",
-                              "Independent native verifier failed. Fix candidate without changing verifier or parent commits.")
+                              "Independent native verifier failed."+diagnostic+" Fix candidate without changing verifier or parent commits.")
                     gate["repair_history"][-1]["failed_generation"]=row[1]
                     gate["repair_history"][-1]["failed_assignment"]=a["assignment_id"]
                 else:
