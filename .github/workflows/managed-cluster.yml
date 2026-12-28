@@ -12,6 +12,7 @@ on:
       - tools/smoke_managed_cluster.py
       - tests/native_cluster_probe.py
       - tests/test_postgres_managed_cluster.py
+      - tests/test_postgres_managed_intake.py
       - .github/workflows/managed-cluster.yml
   workflow_dispatch:
 permissions:
@@ -78,7 +79,7 @@ jobs:
         run: |
           docker build -f Dockerfile.server -t nginxqa-server:local .
           docker build -f Dockerfile.supervisor -t nginxqa-supervisor:local .
-          docker compose -f compose.cluster.control.yaml config --quiet
+          docker compose -f compose.cluster.control.yaml --profile intake config --quiet
           docker compose -f compose.cluster.node.yaml config --quiet
           set -o pipefail
           sudo env \
@@ -110,7 +111,7 @@ jobs:
         if: always()
         run: |
           for kind in control node; do for tag in a b; do
-            docker compose -f "compose.cluster.$kind.yaml" -p "qa-cluster-$kind-$tag" down -v --remove-orphans || true
+            docker compose -f "compose.cluster.$kind.yaml" -p "qa-cluster-$kind-$tag" --profile intake down -v --remove-orphans || true
           done; done
           docker rm -f qa-cluster-db || true
           docker network rm qa-cluster-ci || true

@@ -10,6 +10,7 @@ import sqlite3
 
 from .managed_runtime_v3 import RuntimeStore, DB_NAME, file_digest, _require
 from .managed_v3_backup import validate_snapshot, BUNDLE
+from .managed_v3_intake import init_tables as init_intake
 
 # Every statement is a literal maintained alongside the v3 schema. Table and
 # column names from a portable database are never used to construct SQL.
@@ -64,6 +65,16 @@ TABLES=(
      "INSERT INTO v3_phone_ai_responses(request,project,sprint,phone,proposal_hash,body) VALUES(?,?,?,?,?,?)"),
 )
 
+INTAKE_TABLES=(
+    ("PRAGMA table_info(v3_intake_requests)",
+     ('project','id','fingerprint','request_json','source','mode','manifest_hash','status','fence','binding','sprint','response','error'),
+     "SELECT project,id,fingerprint,request_json,source,mode,manifest_hash,status,fence,binding,sprint,response,error FROM v3_intake_requests",
+     "INSERT INTO v3_intake_requests(project,id,fingerprint,request_json,source,mode,manifest_hash,status,fence,binding,sprint,response,error) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)"),
+    ("PRAGMA table_info(v3_intake_updates)",('source_key','fingerprint','project','id'),
+     "SELECT source_key,fingerprint,project,id FROM v3_intake_updates",
+     "INSERT INTO v3_intake_updates(source_key,fingerprint,project,id) VALUES(?,?,?,?)"),
+)
+
 def validate_columns(sqlite,pragma,expected):
     actual=tuple(r[1] for r in sqlite.execute(pragma))
     _require(actual==expected,"unsupported portable table schema")
@@ -79,13 +90,17 @@ def import_snapshot(store,source,*,writers_stopped):
     source=Path(source)
     validate_snapshot(source/DB_NAME,source/"artifacts")
     with store.lock("dispatch"),store.lock("publication"),store.connect() as pg:
+        init_intake(pg)
         _require(not pg.execute("SELECT 1 FROM sprints LIMIT 1").fetchone() and
-                 not pg.execute("SELECT 1 FROM packages LIMIT 1").fetchone(),"cluster destination must be empty")
+                 not pg.execute("SELECT 1 FROM packages LIMIT 1").fetchone() and
+                 not pg.execute("SELECT 1 FROM v3_intake_requests LIMIT 1").fetchone(),"cluster destination must be empty")
         with closing(sqlite3.connect((source/DB_NAME).absolute().as_uri()+"?mode=ro",uri=True)) as src:
             for path in sorted((source/"artifacts").iterdir()):
                 if BUNDLE.fullmatch(path.name):
                     store._install_artifact(source/"artifacts",path.stem)
-            for pragma,expected,select,insert in TABLES:
+            intake_presence=src.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('v3_intake_requests','v3_intake_updates')").fetchone()[0]
+            _require(intake_presence in (0,2),"partial intake snapshot")
+            for pragma,expected,select,insert in TABLES+(INTAKE_TABLES if intake_presence else ()):
                 validate_columns(src,pragma,expected)
                 for row in src.execute(select):
                     pg.execute(insert,tuple(row))
@@ -99,11 +114,12 @@ def export_snapshot(store,target,*,writers_stopped):
     target.mkdir(mode=0o700)
     portable=RuntimeStore(target,target/"artifacts",cluster=False)
     with store.lock("dispatch"),store.lock("publication"),store.connect() as pg:
+        init_intake(pg)
         pg.raw.execute("SELECT pg_advisory_xact_lock(%s)",(store.cluster.key("placement"),))
         _require(not pg.execute("""SELECT 1 FROM v3_cluster_runs WHERE phase NOT IN ('completed','failed','stopped')
                                     LIMIT 1""").fetchone(),"cluster native placements must be terminal")
         with portable.connect() as dst:
-            for pragma,expected,select,insert in TABLES:
+            for pragma,expected,select,insert in TABLES+INTAKE_TABLES:
                 validate_columns(dst,pragma,expected)
                 for row in pg.execute(select):
                     dst.execute(insert,tuple(row))

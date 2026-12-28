@@ -184,7 +184,7 @@ class Authority:
                 raise ValueError("MANAGED_CLUSTER_POLICY_MISMATCH")
 
     def reconfigure(self,name,old,new):
-        if name not in ("workflow","agent-auth","secret-scan","publication","native-jobs") or any(
+        if name not in ("workflow","agent-auth","secret-scan","publication","native-jobs","intake") or any(
                 not re.fullmatch(r"[0-9a-f]{64}",x) for x in (old,new)):
             raise ValueError("invalid cluster policy replacement")
         with self.lock("dispatch"),self.lock("publication"),self.connect() as c:

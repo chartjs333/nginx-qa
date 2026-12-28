@@ -5032,6 +5032,7 @@ class TransactionalSprintImporter:
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         attempt_id_factory: Callable[[], str] = lambda: f"attempt-{uuid4().hex}",
         fault_injector: Callable[[str, Mapping[str, Any]], None] | None = None,
+        activation_guard: Callable[[SprintProvenance, Mapping[str, Any], str], None] | None = None,
         credential_resolver: Callable[[str], Mapping[str, str]] | None = None,
         allow_local_transport: bool = False,
     ) -> None:
@@ -5039,6 +5040,7 @@ class TransactionalSprintImporter:
         self.clock = clock
         self.attempt_id_factory = attempt_id_factory
         self.fault_injector = fault_injector
+        self.activation_guard = activation_guard
         managed_root = self.runtime_config.get("managed_root")
         lease_root = self.runtime_config.get("lease_root")
         if not isinstance(managed_root, str) or not isinstance(lease_root, str):
@@ -7911,6 +7913,10 @@ class TransactionalSprintImporter:
                         }
                     ],
                 )
+            # A cluster admission controller binds the immutable source and
+            # rejects unsupported capabilities before workspace preparation.
+            if self.activation_guard is not None:
+                self.activation_guard(provenance, deepcopy(manifest), workspace_source_commit)
             self._fault("after_pin", attempt_id=attempt_id)
             evidence = record.get("evidence")
             stored_preflight = (

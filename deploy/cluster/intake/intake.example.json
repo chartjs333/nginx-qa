@@ -1,0 +1,14 @@
+{
+  "projects": {
+    "9002": {
+      "operator_sha256": "REPLACE_WITH_SHA256_OF_RANDOM_OPERATOR_KEY",
+      "repositories": {
+        "main": {
+          "canonical_remote": "github.com/example/project",
+          "transport_url": "https://github.com/example/project.git"
+        }
+      },
+      "telegram_senders": []
+    }
+  }
+}

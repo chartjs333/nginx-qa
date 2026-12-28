@@ -5,12 +5,14 @@ Two control stacks share only PostgreSQL and the mounted artifact store. The
 test kills one controller and one node while an execution is active.
 """
 from dataclasses import asdict
+import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import time
 import urllib.request
+import urllib.error
 
 from nginx_qa.managed_runtime_v3 import RuntimeStore, canonical
 from nginx_qa.managed_v3_cluster_db import Authority
@@ -27,6 +29,8 @@ def compose(kind,tag,*args):
         env["NGINX_QA_CLUSTER_NODE"]="host-"+tag
     else:
         env["NGINX_QA_CLUSTER_HTTP_PORT"]="18095" if tag=="a" else "18096"
+        env["NGINX_QA_CLUSTER_INTAKE_PORT"]="18097" if tag=="a" else "18098"
+        env["NGINX_QA_CLUSTER_INTAKE_CONFIG_DIR"]=str(Path(env["CLUSTER_TEST_ROOT"])/"intake")
     subprocess.run(["docker","compose","-f",f"compose.cluster.{kind}.yaml","-p",f"qa-cluster-{kind}-{tag}",*args],
                    env=env,check=True,timeout=180)
 
@@ -67,8 +71,16 @@ def main():
             c.execute("INSERT INTO v3_workflow_due(project,sprint) VALUES(?,?)",(fixture.project,fixture.sprint))
             c.execute("""INSERT INTO attempts(generation,project,sprint,assignment,spec_json,phase)
                          VALUES(?,?,?,?,?,'ready')""",(spec.generation,fixture.project,fixture.sprint,fixture.aid,canonical(asdict(spec))))
-        compose("control","a","up","-d")
-        compose("control","b","up","-d")
+        # Both independent operator services share admission receipts.
+        import secrets
+        key=secrets.token_urlsafe(32)
+        intake_config=root/"intake"
+        intake_config.mkdir(mode=0o755)
+        (intake_config/"intake.json").write_text(json.dumps({"projects":{"9002":{
+            "operator_sha256":hashlib.sha256(key.encode()).hexdigest(),"repositories":{"main":{
+                "canonical_remote":"example.invalid/team/project","transport_url":"https://example.invalid/team/project.git"}}}}}))
+        compose("control","a","--profile","intake","up","-d")
+        compose("control","b","--profile","intake","up","-d")
         compose("node","a","up","-d")
         def gateway_ready(port):
             try:
@@ -77,6 +89,28 @@ def main():
             except (OSError,urllib.error.URLError):
                 return False
         wait(lambda: gateway_ready(18095) and gateway_ready(18096),30)
+        wait(lambda: gateway_ready(18097) and gateway_ready(18098),60)
+        def intake_call(port,path,method="GET",payload=None,authorized=True):
+            headers={"Content-Type":"application/json"}
+            if authorized:
+                headers["Authorization"]="Bearer "+key
+            req=urllib.request.Request(f"http://127.0.0.1:{port}"+path,
+                data=json.dumps(payload).encode() if payload is not None else None,headers=headers,method=method)
+            try:
+                with urllib.request.urlopen(req,timeout=15) as response:
+                    return response.status,json.load(response)
+            except urllib.error.HTTPError as exc:
+                return exc.code,None
+        endpoint="/api/v1/projects/9002/pending-sprints"
+        descriptor={"repository_id":"main","ref":"refs/heads/main","manifest_path":"sprint.json","idempotency_key":"docker-intake"}
+        assert intake_call(18097,endpoint,authorized=False)[0]==401
+        created,record=intake_call(18097,endpoint,"POST",descriptor)
+        assert created==201 and record["status"]=="pending",(created,record)
+        replay,duplicate=intake_call(18098,endpoint,"POST",descriptor)
+        assert replay==200 and record["id"]==duplicate["id"]
+        assert intake_call(18098,endpoint)[1]["sprints"][0]["id"]==record["id"]
+        assert intake_call(18095,endpoint)[0]==404
+        print(json.dumps({"operator_intake":"cross-replica HTTP staging and replay passed"}),flush=True)
         adapter=ClusterAdapter(authority)
         last=None
         def running():
@@ -103,7 +137,7 @@ def main():
         assert first["cluster"]["node"]=="host-a",first
         # Simulate abrupt loss, not a cooperative handoff. The native worker
         # may continue or finish locally; it lacks authority to report.
-        compose("control","a","kill","-s","SIGKILL","controller","agent-api")
+        compose("control","a","kill","-s","SIGKILL","controller","agent-api","intake")
         compose("node","a","kill","-s","SIGKILL","node")
         compose("node","b","up","-d")
         def completed():

@@ -51,7 +51,7 @@ jobs:
       - name: Real service integration
         run: |
           set -o pipefail
-          python -m unittest -v tests.test_postgres_registry tests.test_postgres_managed_cluster tests.test_container_memory 2>&1 | tee integration.log
+          python -m unittest -v tests.test_postgres_registry tests.test_postgres_managed_cluster tests.test_postgres_managed_intake tests.test_container_memory 2>&1 | tee integration.log
       - name: Docker memory measurement smoke
         if: ${{ !cancelled() }}
         run: |

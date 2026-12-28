@@ -59,6 +59,31 @@ services:
       interval: 10s
       timeout: 5s
       retries: 6
+  intake:
+    <<: *control
+    profiles: ["intake"]
+    entrypoint: ["python","-m","nginx_qa.managed_v3_intake_http"]
+    ports:
+      - "127.0.0.1:${NGINX_QA_CLUSTER_INTAKE_PORT:-8027}:8081"
+    volumes:
+      - ${NGINX_QA_CLUSTER_CONFIG_DIR:?private cluster config required}:/cluster-config:ro
+      - ${NGINX_QA_MANAGED_WORKFLOW_DIR:-./deploy/server/managed-workflow}:/workflow:ro
+      - ${NGINX_QA_MANAGED_SECRET_POLICY_DIR:-./deploy/server/managed-secret-policy}:/secret-policy:ro
+      - ${NGINX_QA_MANAGED_AGENT_AUTH_DIR:-./deploy/server/managed-agent-auth}:/agent-auth:ro
+      - ${NGINX_QA_CLUSTER_INTAKE_CONFIG_DIR:-./deploy/cluster/intake}:/intake-config:ro
+      - control-scratch:/managed-v3
+      - cluster-artifacts:/managed-artifacts
+      - intake-work:/intake-work
+    # Preparation is serialized locally, with no native executor socket or
+    # host process privileges. Use a bounded volume for intake-work in prod.
+    cpus: 1
+    mem_limit: 1g
+    pids_limit: 64
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/healthz', timeout=5).close()"]
+      interval: 10s
+      timeout: 8s
+      retries: 12
   publisher:
     <<: *control
     profiles: ["publish"]
@@ -83,3 +108,4 @@ volumes:
       device: "${NGINX_QA_CLUSTER_ARTIFACT_DIR:?pre-mounted shared HA artifact directory}"
   control-scratch:
   agent-control:
+  intake-work:

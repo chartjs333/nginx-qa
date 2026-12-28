@@ -51,7 +51,12 @@ def validate(sessions, roles, *, cluster=False):
                 or any(not isinstance(p, str) or not PHONE.fullmatch(p) for p in item["phones"])
                 or len(set(item["phones"])) != len(item["phones"])):
             raise ValueError("invalid sequential session configuration")
+        if item["sprint"]=="*" and (not cluster or "workers" not in item):
+            raise ValueError("current-sprint placement requires a cluster worker pool")
         scope=item["project"],item["sprint"]
+        for (project,sprint), used in scopes.items():
+            if project==scope[0] and (sprint=="*" or scope[1]=="*") and used.intersection(item["phones"]):
+                raise ValueError("overlapping current-sprint phone reservation")
         occupied=scopes.setdefault(scope,set())
         if occupied and (not cluster or occupied.intersection(item["phones"])):
             raise ValueError("duplicate sequential session phone reservation")
@@ -107,6 +112,12 @@ def launcher(protocol, token, c=None):
     from .managed_v3_cluster import db_now
     from .managed_v3_workflow import unresolved_for_assignment
     current=db_now(c)
+    # An operator-approved wildcard is scoped to exactly one active sprint
+    # in one project, not arbitrary projects or historical assignments.
+    eligible=[(key,resolved,worker) for key,cfg,worker in eligible
+              if (resolved:=current_config(c,cfg)) is not None]
+    if not eligible:
+        protocol._error("CLUSTER_NO_AVAILABLE_SESSION",404)
     # A physical launcher owns at most one session at a time. A new token may
     # adopt an expired session, never a live one. PostgreSQL authority lock
     # serializes concurrent launchers and capability submission.
@@ -143,8 +154,15 @@ def launcher(protocol, token, c=None):
     protocol._error("CLUSTER_NO_AVAILABLE_SESSION",404)
 
 
+def current_config(c,cfg):
+    if cfg is None or cfg["sprint"]!="*":
+        return cfg
+    row=c.execute("SELECT sprint FROM sprints WHERE project=? AND json_extract(state_json,'$.legacy_status')='active'",(cfg["project"],)).fetchone()
+    return {**cfg,"sprint":row[0]} if row else None
+
+
 def configured(protocol, project, sprint, phone):
-    return any(cfg["project"] == project and cfg["sprint"] == sprint and phone in cfg["phones"]
+    return any(cfg["project"] == project and cfg["sprint"] in (sprint,"*") and phone in cfg["phones"]
                for cfg in protocol.sessions.values())
 
 
@@ -152,7 +170,7 @@ def capability(protocol, c, token):
     if not valid_token(token, CAP_PREFIX):
         protocol._error("SEQUENTIAL_CAPABILITY_FORBIDDEN", 403)
     row = c.execute("SELECT * FROM v3_sequence_grants WHERE capability_hash=?", (fingerprint(token),)).fetchone()
-    cfg = protocol.sessions.get(row["session"]) if row else None
+    cfg = current_config(c,protocol.sessions.get(row["session"])) if row else None
     if (not cfg or digest(cfg) != row["config_hash"] or row["expires"] <= time.time()
             or (cfg["project"], cfg["sprint"]) != (row["project"], row["sprint"])
             or row["phone"] not in cfg["phones"]):

@@ -1208,3 +1208,106 @@ storage fencing, network partition and TLS/load-balancer configuration,
 hard per-node quotas, operator UI authentication and chosen real external
 agent runtime. A healthy cluster does not by itself waive earlier legacy
 compatibility/production provider gates.
+
+### P0 — online cluster sprint intake (web / Telegram / HTTP)
+
+After the PostgreSQL authority has been installed, enable the optional
+`intake` profile on every operator replica. It is a **separate** operator
+service, not an agent endpoint. The old standalone v2 web, API and
+Telegram import paths are unchanged. On a cluster, use the same managed
+Git start contract; raw unversioned/legacy sprint JSON alone is not enough
+to authorize a Git source or assign its branches and is explicitly
+rejected rather than silently launching v2 on a controller.
+
+1. Copy `deploy/cluster/intake/intake.example.json` to a private directory
+   as `intake.json`. Set a unique, strong random operator credential per
+   project (only its SHA-256 is stored in this file); set the allowed
+   repository aliases and their trusted HTTPS/SSH transport addresses.
+   Each replica must use the same config. For private Git repositories
+   set an `env:NAME` credential reference and supply the existing Git
+   credential-provider JSON in that environment variable using a private
+   deployment override. Do not embed tokens in URLs or commits.
+2. Prepare phone roles or project-specific pooled launchers, with
+   `"sprint": "*"` for a pool that can accept future sprints. A wildcard
+   is permitted only on the PostgreSQL cluster and only with per-worker
+   keys. It never authorizes a phone outside its project, and cannot
+   overlap fixed or other wildcard phone pools for that project. Every
+   agent/reviewer phone in an admitted manifest must have an explicit
+   configured role. Only the operator's pinned native job policy can
+   start native programs; embedded manifest host process commands are
+   rejected.
+3. Start the service (use the normal cluster DB/artifact/role settings):
+   ```sh
+   export NGINX_QA_CLUSTER_INTAKE_CONFIG_DIR=/private/cluster/intake
+   docker compose -f compose.cluster.control.yaml --profile intake up -d
+   ```
+   Open `http://127.0.0.1:8027/` locally, or expose it through your
+   authenticated TLS operator reverse proxy / load balancer. Never
+   publish the internal application port directly. Supply the project
+   phone and operator key, upload the JSON below, and click **Запустить**.
+   Credentials are not saved in browser storage. Use a bounded private
+   `intake-work` volume, resource limits, and the existing shared-artifact
+   quota; the scratch free-space reserve is checked before preparation.
+4. Commit the managed manifest in the approved repository. The same JSON
+   can be uploaded from the operator web UI or sent as a JSON document in
+   Telegram:
+   ```json
+   {
+     "project_id": "9002",
+     "request": {
+       "repository_id": "main",
+       "ref": "refs/heads/main",
+       "manifest_path": "orchestration/sprint.json",
+       "idempotency_key": "sprint-2026-12-28-01"
+     }
+   }
+   ```
+   An optional `manifest` object in the wrapper must match the manifest
+   actually committed to Git. A request key must stay the same on retry;
+   changing its payload is a conflict. You may provide the canonical
+   four-field request directly to the project-scoped API as before.
+   `POST /api/v1/projects/9002/sprints/start-from-git` activates immediately
+   (201 initially, 200 for replay, unchanged v1 success schema).
+   Managed JSON is also accepted on `/agents/import` and
+   `/actors/import` under that project. All operator API routes require
+   `Authorization: Bearer <project-operator-key>`.
+   `POST /pending-sprints` stages; `GET /pending-sprints` lists;
+   `GET /pending-sprints/{id}` shows a receipt;
+   `POST /pending-sprints/{id}/start` activates;
+   `GET /sprints` shows cluster sprint history (all project-scoped).
+5. For Telegram configure `telegram.webhook_sha256` (digest of the
+   webhook secret), `telegram.bot_token_file` (e.g.
+   `/intake-config/bot-token`, readable only by the service), and
+   each project's `telegram_senders` list of exact integer
+   `{"chat_id":123,"user_id":456}` pairs. Register the bot's HTTPS webhook
+   with the matching secret at `/api/v1/telegram/agents/sequential` or
+   `/api/v1/telegram/agents/parallel` (historical parallel aliases accepted).
+   The uploaded descriptor is staged; the bot returns the full
+   `/start_sprint 9002 intake-…` command for explicit activation. Matching
+   webhook and sender authorization are mandatory before document download;
+   the Bot API uses a fixed TLS origin. Telegram retries cannot create a
+   second sprint and update IDs cannot be rebound to different requests.
+   Notifications are retried by replaying the webhook if delivery fails;
+   Telegram message delivery itself is not exactly-once.
+
+Preparation uses a private temporary directory and the existing strict
+Git/schema/workspace preflight, pinned immutable manifest/source commit,
+and history secret scan. It never runs a live v2 supervisor or exposes a
+v2 queue. The shared PostgreSQL fenced activation atomically commits the
+sealed sprint/package, initial assignment and branch leases, approved
+native entry jobs and exact response. A competing activation of the same
+project cannot create a second active sprint. A transient outage leaves a
+retryable receipt; a changed Git ref after source pinning is blocked, not
+silently imported. Unreferenced immutable bundles after a rolled-back
+transaction are handled by the existing artifact GC. Local scratch is
+removed after the attempt or on the next preparation by that replica.
+Portable cluster snapshots retain intake receipts and update deduplication
+records. Stop all writers, including intake replicas, before portable
+export or policy reconfiguration.
+
+The PostgreSQL integration tests exercise real Git repositories and
+multiple operator replicas. The Compose qualification checks separate
+operator services over real HTTP along with the existing native node
+failover. Real Telegram/Bot credentials, organization Git repositories,
+and physical multi-machine deployment acceptance remain environment
+qualification gates; they are not required to run the automated tests.

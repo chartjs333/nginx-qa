@@ -7,7 +7,7 @@ are private audit data, never mounted in an executor.
 from __future__ import annotations
 
 import argparse
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import asdict, replace
 import hashlib
 import json
@@ -490,9 +490,19 @@ def _freeze(connection, package_digest):
 
 
 def export_legacy(database, output, policy, *, writers_stopped=False, git_history_reviewed=False, scan_report=None):
+    return _export_package(database,output,policy,writers_stopped=writers_stopped,
+                           git_history_reviewed=git_history_reviewed,scan_report=scan_report)
+
+
+def export_prepared_intake(database, output, *, scan_report):
+    """Fresh, private preparation only; not a bypass of the legacy cutover gate."""
+    return _export_package(database,output,{},writers_stopped=True,fresh_prepared=True,scan_report=scan_report)
+
+
+def _export_package(database, output, policy, *, writers_stopped=False, git_history_reviewed=False, scan_report=None, fresh_prepared=False):
     """Export every sprint in a consistent snapshot, then durably retire legacy writes."""
     _require(writers_stopped is True, "stop all legacy service, agents and Git writers first")
-    _require(git_history_reviewed is True, "review committed Git history for embedded credentials before export")
+    _require(git_history_reviewed is True or fresh_prepared is True, "review committed Git history for embedded credentials before export")
     from .managed_import import ManagedImportStore
     from .managed_cutover_preflight import verify_quiescent
     from .managed_git_safety import scan_bundle, scan_history, write_report, HistoryBlocked
@@ -508,6 +518,13 @@ def export_legacy(database, output, policy, *, writers_stopped=False, git_histor
         items, used, expected_leases, mirrors = [], set(), set(), {}
         with closing(store._connect()) as con:
             con.execute("BEGIN IMMEDIATE")
+            if fresh_prepared:
+                rows=con.execute("SELECT state_json FROM managed_sprints").fetchall()
+                _require(len(rows)==1,"online intake must prepare exactly one sprint")
+                prepared=json.loads(rows[0][0])
+                _require(prepared["status"]=="active" and not any(prepared.get(k) for k in
+                         ("processes","port_leases","result_receipts","review_assignments","reviews","integrations","coordinator_contexts","recovery_records")),
+                         "online intake cannot publish legacy runtime history or host processes")
             _require(not con.execute("SELECT 1 FROM managed_process_owners WHERE state NOT IN ('STOPPED','FAILED')").fetchone()
                      and not con.execute("SELECT 1 FROM managed_port_leases WHERE status!='released'").fetchone(),
                      "source has a live process or host port lease")
@@ -672,6 +689,8 @@ class RuntimeStore:
         init_workflow(c)
         from .managed_v3_agent import init_tables as init_agent
         init_agent(c)
+        from .managed_v3_intake import init_tables as init_intake
+        init_intake(c)
 
     def pin(self,name,value):
         if self.cluster:
@@ -743,14 +762,14 @@ class RuntimeStore:
         finally:
             Path(name).unlink(missing_ok=True)
 
-    def import_package(self, source):
+    def import_package(self, source, *, connection=None):
         source = Path(source).absolute()
         manifest = read_json(_safe_file(source, "manifest.json"))
         sha = digest(manifest)
         _require(manifest.get("format") == "managed-v3-cutover" and
                  read_json(_safe_file(source, "READY.json")) == {"manifest_sha256": sha},
                  "package is incomplete or not fenced")
-        with self.connect() as c:
+        with (self.connect() if connection is None else nullcontext(connection)) as c:
             c.execute("BEGIN IMMEDIATE")
             if c.execute("SELECT 1 FROM packages WHERE digest=?", (sha,)).fetchone():
                 return {"imported": 0, "replay": True}
@@ -833,12 +852,12 @@ class RuntimeStore:
                               (spec["generation"], project, sprint, spec["assignment"], canonical(spec)))
             return {"imported": len(manifest["sprints"]), "replay": False}
 
-    def enqueue(self, project, sprint, assignment, policy):
+    def enqueue(self, project, sprint, assignment, policy, *, connection=None):
         """Approve a fresh isolated job for an imported waiting assignment."""
         fields = {"job", "cpu_percent", "memory_bytes", "process_count", "wall_time_seconds",
                   "max_attempts", "port", "health_path", "startup_seconds", "backoff_seconds"}
         _require(set(policy) == fields, "explicit native job policy required")
-        with self.connect() as c:
+        with (self.connect() if connection is None else nullcontext(connection)) as c:
             c.execute("BEGIN IMMEDIATE")
             row = c.execute("SELECT state_json,archive_json FROM sprints WHERE project=? AND sprint=?",
                             (project, sprint)).fetchone()
@@ -1014,7 +1033,7 @@ def main():
         if name == "cluster-init":
             pass
         elif name=="cluster-reconfigure":
-            cmd.add_argument("--policy",choices=("workflow","agent-auth","secret-scan","publication","native-jobs"),required=True)
+            cmd.add_argument("--policy",choices=("workflow","agent-auth","secret-scan","publication","native-jobs","intake"),required=True)
             cmd.add_argument("--expect",required=True)
             cmd.add_argument("--replace",required=True)
             cmd.add_argument("--writers-stopped",action="store_true",required=True)
