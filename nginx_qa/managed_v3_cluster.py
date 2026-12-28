@@ -88,6 +88,8 @@ def snapshot(c, row):
                artifact=spec.artifact,git_head=spec.git_head,git_branch=spec.git_branch,
                git_cwd=spec.git_cwd,phase=row["phase"])
     out["cluster"]={"node":row["node"],"epoch":row["epoch"],"physical":row["physical"]}
+    if row["phase"]=="pending" and row["node"] is None:
+        out["reason"]="CLUSTER_WAITING_FOR_COMPATIBLE_NODE"
     records=[json.loads(r[0]) for r in c.execute("SELECT body FROM v3_cluster_events WHERE generation=? ORDER BY seq",(spec.generation,))]
     out.update(checkpoints=records,checkpoint_sequence=len(records))
     return out
@@ -178,7 +180,7 @@ def fits(spec, slot):
 
 class Node:
     """Trusted host-side pull agent. Never run this inside the untrusted job."""
-    def __init__(self,authority,node,artifacts,results,jobs,*,adapter=None,incarnation=None,quota_check=None):
+    def __init__(self,authority,node,artifacts,results,jobs,*,adapter=None,incarnation=None,quota_check=None,inventory_hash=None):
         self.authority,self.node=authority,_id(node)
         self.incarnation=_id(incarnation or uuid.uuid4().hex)
         self.artifacts,self.results=Path(artifacts),Path(results)
@@ -187,6 +189,7 @@ class Node:
         self.adapter=adapter or NativeManagedProcessAdapter()
         self.known=set()
         self.quota_check=quota_check
+        self.inventory_hash=inventory_hash
         marker=self.artifacts/".cluster-authority"
         _require(marker.is_file() and not marker.is_symlink() and
                  marker.read_text(encoding="ascii").strip()==authority.identity,"cluster artifact authority mismatch")
@@ -198,6 +201,9 @@ class Node:
         with self.authority.connect(placement=True) as c:
             current=db_now(c)
             expire(c,current)
+            if self.inventory_hash:
+                pinned=c.execute("SELECT digest FROM v3_cluster_policy WHERE name='native-jobs'").fetchone()
+                _require(pinned and pinned[0]==self.inventory_hash,"cluster native job policy changed")
             old=c.execute("SELECT incarnation,expires FROM v3_cluster_nodes WHERE node=?",(self.node,)).fetchone()
             if old and old[0]!=self.incarnation and old[1]>current:
                 raise ValueError("CLUSTER_NODE_ID_ALREADY_LIVE")
@@ -454,6 +460,7 @@ def job_digest(manifest,root):
              "invalid trusted job inventory")
     values=[("manifest",file_digest(manifest),0)]
     total=manifest.stat().st_size
+    _require(total<=1024**2,"cluster job manifest exceeds limits")
     for path in sorted(root.rglob("*")):
         st=path.lstat()
         _require(not path.is_symlink(),"cluster job inventory must be immutable regular files")
@@ -487,13 +494,12 @@ def main():
     with ManagedFileLock(args.state/".node.lock",timeout=2):
         pinned=job_digest(args.job_manifest,args.job_root)
         authority.pin("native-jobs",pinned)
-        node=Node(authority,args.node,args.artifacts,args.results,args.job or args.jobs.split(","),quota_check=admission_allowed)
+        node=Node(authority,args.node,args.artifacts,args.results,args.job or args.jobs.split(","),quota_check=admission_allowed,inventory_hash=pinned)
         try:
             last_check=0.0
             while True:
                 if time.monotonic()-last_check>=30:
                     _require(job_digest(args.job_manifest,args.job_root)==pinned,"native job inventory changed")
-                    authority.pin("native-jobs",pinned)
                     last_check=time.monotonic()
                 node.tick()
                 time.sleep(1)

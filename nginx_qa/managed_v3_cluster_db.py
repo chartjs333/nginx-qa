@@ -89,8 +89,8 @@ class Connection:
             query = query.replace("%", "%%").replace("?", "%s")
         try:
             return self.raw.execute(query, params or None)
-        except psycopg.IntegrityError as exc:
-            raise sqlite3.IntegrityError("cluster constraint violation") from exc
+        except psycopg.IntegrityError:
+            raise sqlite3.IntegrityError("cluster constraint violation") from None
 
     def executescript(self, script):
         for statement in script.split(";"):
@@ -142,9 +142,9 @@ class Authority:
                 yield raw
         except ImportError as exc:
             raise RuntimeError("PostgreSQL cluster requires requirements-postgres.txt") from exc
-        except psycopg.Error as exc:
+        except psycopg.Error:
             # Do not include DSN, credentials, query data or driver diagnostics.
-            raise ClusterUnavailable("MANAGED_CLUSTER_DATABASE_UNAVAILABLE") from exc
+            raise ClusterUnavailable("MANAGED_CLUSTER_DATABASE_UNAVAILABLE") from None
 
     def check(self, raw):
         row = raw.execute("SELECT authority FROM v3_cluster_authority WHERE singleton=1").fetchone()

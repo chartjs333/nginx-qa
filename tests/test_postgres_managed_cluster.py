@@ -266,3 +266,70 @@ class ClusterTests(unittest.TestCase):
             self.assertEqual(c.execute("SELECT COUNT(*) FROM v3_agent_staged").fetchone()[0],1)
         with self.assertRaises(ValueError):
             import_snapshot(dst,target,writers_stopped=True)
+
+    def test_pooled_agents_are_distributed_across_two_projects(self):
+        from copy import deepcopy
+        import secrets
+        from nginx_qa.managed_runtime_v3 import digest
+        f=self.fixture
+        archive=deepcopy(f.archive)
+        archive["identity"]["project_id"]="project-b"
+        other_state=deepcopy(self.state)
+        other_state.update(project_id="project-b",legacy_state_sha256=digest(archive),archive_sha256=digest(archive))
+        with self.store.connect() as c:
+            c.execute("INSERT INTO sprints VALUES(?,?,?,?,?)",("project-b",self.sprint,canonical(other_state),canonical(archive),"fixture"))
+        keys={worker:"seq."+secrets.token_urlsafe(32) for worker in ("physical-a","physical-b")}
+        membership={name:hashlib.sha256(token.encode()).hexdigest() for name,token in keys.items()}
+        sessions={name:{"project":project,"sprint":self.sprint,"phones":["2864"],"workers":membership}
+                  for name,project in (("first",self.project),("second","project-b"))}
+        clients=[TestClient(create_app(AgentProtocol(store,{},self.root/"unused",sessions=sessions)))
+                 for store in (self.store,self.other)]
+        def claim(item):
+            client,key=item
+            headers={ROLE_TOKEN_HEADER:key}
+            initial=client.get("/api/v1/agents/whoami",headers=headers)
+            self.assertEqual(initial.status_code,200,initial.text)
+            initial=initial.json()
+            claim=client.post(f.url,json={**f.discovery,"project_id":initial["project_id"]},headers=headers)
+            self.assertEqual(claim.status_code,200,claim.text)
+            return claim.json()
+        with ThreadPoolExecutor(2) as ex:
+            cards=list(ex.map(claim,zip(clients,keys.values())))
+        self.assertEqual({card["project_id"] for card in cards},{self.project,"project-b"})
+        self.assertEqual({card["sequence"]["session"] for card in cards},{"first","second"})
+        self.assertEqual(len({card["sequence"]["capability"] for card in cards}),2)
+        self.assertEqual(clients[0].get("/internal/v3/ready").status_code,200)
+        old=digest([{},sessions])
+        self.authority.reconfigure("agent-auth",old,"f"*64)
+        self.assertEqual(clients[0].get("/internal/v3/ready").status_code,503)
+
+    def test_hard_deadline_fences_even_heartbeating_native_node(self):
+        self.enqueue()
+        a,b=self.node("host-a"),self.node("host-b",complete=True)
+        a.tick()
+        with self.authority.connect(placement=True) as c:
+            c.execute("UPDATE v3_cluster_runs SET hard_deadline=? WHERE generation=?",(db_now(c)-1,self.spec.generation))
+        self.assertEqual(self.adapter.reconcile(self.spec.generation)["phase"],"pending")
+        b.tick()
+        self.assertEqual(self.adapter.reconcile(self.spec.generation)["cluster"]["epoch"],2)
+
+
+class ClusterInventoryTests(unittest.TestCase):
+    def test_job_digest_detects_byte_and_mode_changes(self):
+        from nginx_qa.managed_v3_cluster import job_digest
+        with tempfile.TemporaryDirectory() as path:
+            root=Path(path)
+            manifest=root/"jobs.tsv"
+            jobs=root/"jobs";jobs.mkdir()
+            manifest.write_text("example\t1\t/jobs/task\n")
+            task=jobs/"task";task.write_text("first")
+            a=job_digest(manifest,jobs)
+            task.write_text("second")
+            self.assertNotEqual(a,job_digest(manifest,jobs))
+            before=job_digest(manifest,jobs)
+            if os.name=="posix":
+                task.chmod(0o755)
+                self.assertNotEqual(before,job_digest(manifest,jobs))
+                (jobs/"unsafe").symlink_to(task)
+                with self.assertRaises(ValueError):
+                    job_digest(manifest,jobs)

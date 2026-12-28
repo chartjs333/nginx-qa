@@ -71,13 +71,28 @@ def main():
         compose("control","b","up","-d")
         compose("node","a","up","-d")
         adapter=ClusterAdapter(authority)
+        last=None
         def running():
-            rows=store.state(fixture.project,fixture.sprint)["execution"]
-            receipt=rows[0]["snapshot"] or {}
-            if rows[0]["phase"]=="healthy":
+            nonlocal last
+            row=store.state(fixture.project,fixture.sprint)["execution"][0]
+            receipt=row["snapshot"] or {}
+            info={"attempt_phase":row["phase"],"cluster":receipt.get("cluster"),"reason":receipt.get("reason"),
+                  "last_exit":receipt.get("last_exit"),"nodes":adapter.pool_status()["nodes"]}
+            key=json.dumps(info,sort_keys=True)
+            if key!=last:
+                print(key,flush=True)
+                last=key
+            if row["phase"]=="healthy":
                 return receipt
+            if row["phase"] in ("completed","failed","stopped"):
+                raise AssertionError("first native placement terminated before failure injection: "+key)
             return None
-        first=wait(running)
+        try:
+            first=wait(running,90)
+        except BaseException:
+            compose("node","a","exec","-T","gc","cat","/gc-state/quota.json")
+            compose("node","a","exec","-T","pool","/usr/local/bin/managed-pool","--ctl","pool")
+            raise
         assert first["cluster"]["node"]=="host-a",first
         # Simulate abrupt loss, not a cooperative handoff. The native worker
         # may continue or finish locally; it lacks authority to report.
@@ -85,9 +100,19 @@ def main():
         compose("node","a","kill","-s","SIGKILL","node")
         compose("node","b","up","-d")
         def completed():
+            nonlocal last
             row=store.state(fixture.project,fixture.sprint)["execution"][0]
+            receipt=row["snapshot"] or {}
+            info={"attempt_phase":row["phase"],"cluster":receipt.get("cluster"),"reason":receipt.get("reason"),
+                  "last_exit":receipt.get("last_exit"),"nodes":adapter.pool_status()["nodes"]}
+            key=json.dumps(info,sort_keys=True)
+            if key!=last:
+                print(key,flush=True)
+                last=key
+            if row["phase"] in ("failed","stopped"):
+                raise AssertionError("replacement failed: "+key)
             if row["phase"]=="completed":
-                return row["snapshot"]
+                return receipt
             return None
         final=wait(completed,200)
         assert final["cluster"]["node"]=="host-b",final
