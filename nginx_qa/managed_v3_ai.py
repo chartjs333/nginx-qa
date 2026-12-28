@@ -63,6 +63,15 @@ def begin(gate, policy, *, reason="CONFLICT", feedback=""):
     return body
 
 
+def block_context(gate, code):
+    _require(code in CONTEXT_ERRORS,"invalid AI context diagnostic")
+    req=gate.pop("ai_request",None)
+    gate.setdefault("repair_history",[]).append({"round":gate.get("repair_cycle",0),
+        "artifact":gate["artifact"],"head":gate["head"],"reason":code,
+        "request":req["id"] if req else None})
+    gate.update(phase="blocked",error=code,escalation="OPERATOR_RESOLUTION_REQUIRED",assignment=None)
+
+
 def reject(gate, reason, feedback=""):
     """Never reuse a review or native verification receipt for a new candidate."""
     gate.setdefault("repair_history",[]).append({"round":gate.get("repair_cycle",0),
@@ -91,10 +100,33 @@ def checks_clear(raw):
     return not list(detect(raw,"blob",policy))
 
 
+# Deterministic input exclusions are not model failures and must not burn the
+# repair budget or trigger paid calls. Only these value-free codes may cross
+# the broker/controller spool.
+CONTEXT_ERRORS = frozenset({"AI_BINARY_CONFLICT","AI_STRUCTURAL_CONFLICT",
+    "AI_CONTEXT_LIMIT","AI_CONTEXT_SECRET","AI_UNSAFE_PATH"})
+
+
+class ContextBlocked(ValueError):
+    def __init__(self, code):
+        _require(code in CONTEXT_ERRORS,"invalid AI diagnostic")
+        self.code=code
+        super().__init__(code)
+
+
+def context_require(condition, code):
+    if not condition:
+        raise ContextBlocked(code)
+
+
 def clean_text(raw):
-    _require(len(raw)<=MAX_FILE and b"\0" not in raw and checks_clear(raw),
-             "AI source or proposal is binary, oversized or possibly secret")
-    return raw.decode("utf-8")
+    context_require(len(raw)<=MAX_FILE,"AI_CONTEXT_LIMIT")
+    context_require(b"\0" not in raw,"AI_BINARY_CONFLICT")
+    context_require(checks_clear(raw),"AI_CONTEXT_SECRET")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ContextBlocked("AI_BINARY_CONFLICT") from None
 
 
 def entry(repo, rev, path):
@@ -103,20 +135,20 @@ def entry(repo, rev, path):
         return None
     meta,name=raw.rstrip(b"\0").split(b"\t",1)
     mode,kind,oid=meta.decode("ascii").split()
-    _require(name.decode("utf-8")==path and kind=="blob" and mode in ("100644","100755"),
-             "AI only supports regular tracked text files")
-    _require(int(git(repo,"cat-file","-s",oid).stdout)<=MAX_FILE,"AI text file too large")
+    context_require(name.decode("utf-8")==path and kind=="blob" and mode in ("100644","100755"),
+                    "AI_STRUCTURAL_CONFLICT")
+    context_require(int(git(repo,"cat-file","-s",oid).stdout)<=MAX_FILE,"AI_CONTEXT_LIMIT")
     return mode,clean_text(git(repo,"cat-file","blob",oid).stdout)
 
 
 def context(repo, req):
     head,parents=req["head"],req["parents"]
-    _require(len(parents)>=2 and len(parents)<=16,"AI parent limit")
+    context_require(len(parents)>=2 and len(parents)<=16,"AI_CONTEXT_LIMIT")
     for parent in parents:
         git(repo,"merge-base","--is-ancestor",parent,head)
     paths=set()
     if req["conflict"]:
-        _require(len(parents)==2,"AI conflict requires two parents")
+        context_require(len(parents)==2,"AI_STRUCTURAL_CONFLICT")
         merge=git(repo,"merge-tree","--write-tree","-z",*parents,allowed=(1,))
         pieces=merge.stdout.split(b"\0")
         _require(pieces[0].decode("ascii")==git(repo,"rev-parse",head+"^{tree}").stdout.decode().strip(),
@@ -127,34 +159,50 @@ def context(repo, req):
                 break
             meta,name=item.split(b"\t",1)
             mode,oid,stage=meta.decode("ascii").split()
-            path=name.decode("utf-8")
-            _require(mode in ("100644","100755"),"unsupported AI conflict mode")
+            try:
+                path=name.decode("utf-8")
+            except UnicodeDecodeError:
+                raise ContextBlocked("AI_UNSAFE_PATH") from None
+            context_require(mode in ("100644","100755"),"AI_STRUCTURAL_CONFLICT")
             stages.setdefault(path,{})[stage]=mode
         for path,stage in stages.items():
-            _require(set(stage) in ({"1","2","3"},{"2","3"}) and len(set(stage.values()))==1,
-                     "AI requires regular content conflicts, not structural conflicts")
+            context_require(set(stage) in ({"1","2","3"},{"2","3"}) and len(set(stage.values()))==1,
+                            "AI_STRUCTURAL_CONFLICT")
         paths=set(stages)
+        # A rename conflict can have ordinary stage 1/2/3 entries at its
+        # destination. Detect renamed/deleted paths from the unique base
+        # independently, not by parsing localized merge diagnostic strings.
+        base_list=git(repo,"merge-base","--all",*parents).stdout.decode().split()
+        context_require(len(base_list)==1,"AI_STRUCTURAL_CONFLICT")
+        for parent in parents:
+            changes=git(repo,"diff","--name-status","-z","--find-renames",base_list[0],parent,"--").stdout.split(b"\0")
+            # Conservative: any rename, deletion or type substitution in a
+            # conflicting merge requires operator resolution of its topology.
+            context_require(not any(re.fullmatch(rb"(?:R[0-9]+|D|T)",x) for x in changes[::2] if x),
+                            "AI_STRUCTURAL_CONFLICT")
     else:
         for parent in parents:
             raw=git(repo,"diff","--name-only","--no-renames","-z",parent,head,"--").stdout
-            paths.update(p.decode("utf-8") for p in raw.split(b"\0") if p)
-    _require(0<len(paths)<=32 and all(safe_path(p) for p in paths),"AI changed path limit or unsafe path")
+            try:
+                paths.update(p.decode("utf-8") for p in raw.split(b"\0") if p)
+            except UnicodeDecodeError:
+                raise ContextBlocked("AI_UNSAFE_PATH") from None
+    context_require(0<len(paths)<=32,"AI_CONTEXT_LIMIT")
+    context_require(all(safe_path(p) for p in paths),"AI_UNSAFE_PATH")
     bases=git(repo,"merge-base","--all",parents[0],parents[1]).stdout.decode().split()
     base=bases[0] if len(bases)==1 else None
     files=[]
     for path in sorted(paths):
-        _require(checks_clear(path.encode("utf-8")),"AI path may disclose credential")
+        context_require(checks_clear(path.encode("utf-8")),"AI_CONTEXT_SECRET")
         current=entry(repo,head,path)
-        if current is None and not req["conflict"]:
-            continue # no model-created/deleted files
-        _require(current is not None,"AI missing candidate file")
+        context_require(current is not None,"AI_STRUCTURAL_CONFLICT")
         modes=[]; versions=[]
         for parent in parents:
             item=entry(repo,parent,path)
             if item:
                 modes.append(item[0])
             versions.append(item[1] if item else None)
-        _require(all(m==current[0] for m in modes),"AI file mode changed")
+        context_require(all(m==current[0] for m in modes),"AI_STRUCTURAL_CONFLICT")
         original=entry(repo,base,path) if base else None
         files.append({"path":path,"mode":current[0],"candidate":current[1],
                       "parents":versions,"base":original[1] if original else None})
@@ -162,8 +210,8 @@ def context(repo, req):
     data={"reason":req["reason"],"feedback":req["feedback"],"round":req["round"],
           "conflict":req["conflict"],"files":files}
     raw=json.dumps(data,ensure_ascii=False).encode("utf-8")
-    _require(len(raw)<=MAX_CONTEXT and checks_clear(req["feedback"].encode()),
-             "AI context limit or possible credential")
+    context_require(len(raw)<=MAX_CONTEXT,"AI_CONTEXT_LIMIT")
+    context_require(checks_clear(req["feedback"].encode()),"AI_CONTEXT_SECRET")
     return data
 
 
@@ -177,7 +225,10 @@ def validate_edits(data, proposal):
                  and edit["path"] in allowed and edit["path"] not in edits and isinstance(edit["content"],str),
                  "invalid AI edit path or content")
         raw=edit["content"].encode("utf-8")
-        clean_text(raw)
+        try:
+            clean_text(raw)
+        except ContextBlocked as exc:
+            raise ValueError("AI proposal content rejected") from exc
         _require(not re.search(rb"(?m)^(?:<{7} |>{7} |\|{7} |={7}$)",raw),"AI conflict marker remains")
         edits[edit["path"]]=raw
     _require(bool(edits) and (not data["conflict"] or set(edits)==set(allowed)) and
@@ -348,9 +399,15 @@ def broker_once(db, artifacts, outbox, config, endpoint, key, *, test=False, scr
                 _require(file_digest(path)==req["artifact"],"AI artifact mismatch")
                 with bundle_repo(path,head=req["head"],scratch=scratch) as (gitrepo,_):
                     data=context(gitrepo,req)
-                value=model_call(req,data,endpoint,key,test=test)
+            except ContextBlocked as exc:
+                value={"request":req["id"],"error":exc.code}
             except (ValueError,OSError,RuntimeError,KeyError,TypeError,AttributeError,subprocess.SubprocessError):
                 value={"request":req["id"],"error":"AI_PROPOSAL_FAILED"}
+            else:
+                try:
+                    value=model_call(req,data,endpoint,key,test=test)
+                except (ValueError,OSError,RuntimeError,KeyError,TypeError,AttributeError,subprocess.SubprocessError):
+                    value={"request":req["id"],"error":"AI_PROPOSAL_FAILED"}
             atomic_json(result,value)
             break
 

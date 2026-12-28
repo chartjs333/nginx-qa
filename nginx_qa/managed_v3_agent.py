@@ -85,7 +85,7 @@ class AgentProtocol:
                 yield state,archive,domain,"assignment",a,str(actor.get("phone",""))
             for r in domain["review_assignments"]:
                 yield state,archive,domain,"review",r,str(r["reviewer_phone"])
-            for ctx in archive.get("coordinator_contexts",[]):
+            for ctx in domain.get("coordinator_contexts",[]):
                 definition=_graph_revision(domain,ctx["graph_revision"])["definition"]
                 node=_node(domain,ctx["graph_revision"],definition["coordinator"]["node_id"])
                 actor=node["agent"]
@@ -97,8 +97,13 @@ class AgentProtocol:
                          "graph_revision":ctx["graph_revision"],"coordinator_id":actor["id"],
                          "coordinator_phone":actor["phone"],"status":"decided" if settled else "active",
                          "context":{k:ctx.get(k) for k in ("context_id","graph_revision","failure_scope","reason_code",
-                                                          "failed_assignment_id","source_commit","result_commit")}}
+                                                          "failed_assignment_id","source_commit","result_commit","import_attempt_id","join_target")}}
                 yield state,archive,domain,"coordinator",record_,str(actor["phone"])
+
+    @staticmethod
+    def _live(state,kind,a):
+        return a["status"] in ("active","prepared") and (state["legacy_status"]=="active" or
+            (kind=="coordinator" and state["legacy_status"]=="failed" and a.get("context",{}).get("import_attempt_id") is not None))
 
     @staticmethod
     def _error(code,status,cid="v3-discovery"):
@@ -187,7 +192,7 @@ class AgentProtocol:
             require_exact_scope_context(payload["scope_context"],binding)
             old=snapshot["acknowledgement"]
             if old is None:
-                if state["legacy_status"]!="active" or a["status"]!="active":
+                if not self._live(state,kind,a) or a["status"]!="active":
                     self._error("SCOPE_ASSIGNMENT_NOT_ACTIVE",409)
                 require_delivery(c,project,state["sprint_id"],assignment)
                 old={"ack_id":acknowledgement_id(binding),"assignment_id":assignment,
@@ -245,8 +250,7 @@ class AgentProtocol:
             if type(lease) is not int or not 1<=lease<=3600:
                 self._error("INVALID_DELIVERY_LEASE",422)
             candidates=[entry for entry in self._bindings(c,project)
-                        if entry[0]["legacy_status"]=="active" and entry[5]==phone and
-                        entry[4]["status"] in ("active","prepared")]
+                        if self._live(entry[0],entry[3],entry[4]) and entry[5]==phone]
             if not candidates:
                 self._error("MANAGED_ASSIGNMENT_NOT_FOUND",404)
             state,archive,domain,kind,a,owner=candidates[0]
@@ -351,7 +355,7 @@ class AgentProtocol:
             current=time.time()
             if row["status"]!="leased" or row["expires"]<=current:
                 self._error("INVALID_DELIVERY_RECEIPT",409)
-            active=any(entry[0]["sprint_id"]==row["sprint"] and entry[0]["legacy_status"]=="active"
+            active=any(entry[0]["sprint_id"]==row["sprint"] and self._live(entry[0],entry[3],entry[4])
                        and entry[4]["assignment_id"]==row["assignment"] and entry[5]==row["phone"]
                        and entry[4]["status"] in ("active","prepared") for entry in self._bindings(c,row["project"]))
             if not active:
@@ -385,7 +389,7 @@ class AgentProtocol:
             bindings=[]
             for entry in self._bindings(c,project):
                 state,archive,domain,kind,a,owner=entry
-                live=state["legacy_status"]=="active" and a["status"] in ("active","prepared")
+                live=self._live(state,kind,a)
                 if (identity and live and owner==phone) or (not identity and a["assignment_id"]==requested):
                     bindings.append(entry)
             if not identity and not isinstance(requested,str):

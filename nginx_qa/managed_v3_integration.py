@@ -117,8 +117,13 @@ def progress_gate(store,c,state,archive,domain,policies,config):
                 response=ai.read_response(req)
                 if response is None:
                     continue
+                if (isinstance(response,dict) and set(response)=={"request","error"}
+                        and response["request"]==req["id"] and response["error"] in ai.CONTEXT_ERRORS):
+                    raise ai.ContextBlocked(response["error"])
                 artifact,head=ai.apply(store,gate,response)
                 verify_candidate(store,gate,artifact,head)
+            except ai.ContextBlocked as exc:
+                ai.block_context(gate,exc.code)
             except (ValueError,OSError,TypeError,KeyError,RuntimeError):
                 ai.reject(gate,"AI_PROPOSAL_FAILED")
             else:

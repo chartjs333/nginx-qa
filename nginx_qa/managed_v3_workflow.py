@@ -55,9 +55,14 @@ def init_tables(c):
 
 def initial_domain(archive):
     """Retain graph/receipts, not old process, host workspace, token or secret records."""
-    _require(isinstance(archive.get("workflow"),dict), "legacy workflow unavailable")
+    _require(isinstance(archive.get("workflow"),dict) or archive.get("status")=="failed", "legacy workflow unavailable")
     fields = ("graph_revision","graph_revisions","workflow","result_receipts","review_assignments","reviews")
-    domain = {k: archive[k] for k in fields}
+    domain = {k: deepcopy(archive[k]) for k in fields}
+    if domain["workflow"] is None:
+        domain["workflow"]={"graph_revision":domain["graph_revision"],"occurrences":[],"transition_tokens":[]}
+    for field in ("repairs","coordinator_contexts","import_attempts","scope_workflow"):
+        if field in archive:
+            domain[field]=deepcopy(archive[field])
     domain["assignment_meta"] = {a["assignment_id"]: {
         "graph_revision": a["graph_revision"], "rework_cycle": a.get("rework_cycle",0),
     } for a in archive["assignments"]}
@@ -115,28 +120,48 @@ def load(c, project, sprint):
     old = c.execute("SELECT body FROM v3_workflows WHERE project=? AND sprint=?",(project,sprint)).fetchone()
     domain = json.loads(old[0]) if old else initial_domain(archive)
     prepare_legacy_recovery(domain, archive)
+    for field in ("repairs","coordinator_contexts","import_attempts","scope_workflow"):
+        if field in archive and field not in domain:
+            domain[field]=deepcopy(archive[field])
     if "scope_control" not in domain and isinstance(archive.get("scope_control"),dict):
         domain["scope_control"]=deepcopy(archive["scope_control"])
         domain["scope_execution_revision"]=int(archive.get("execution_revision") or 0)
+    domain.setdefault("scope_execution_revision",int(archive.get("execution_revision") or 0))
     bind_scope(state,domain)
     return state,archive,domain
 
 
-def bind_scope(state,domain):
-    """Reuse pure legacy scope binding rules on v3 logical identities only."""
-    if not isinstance(domain.get("scope_control"),dict):
-        return
+def scope_projection(state,domain):
+    """Logical managed aggregate, with no old host paths or process receipts."""
     assignments=[]
     for a in state["assignments"]:
         meta=domain["assignment_meta"][a["assignment_id"]]
+        if meta.get("internal_role"):
+            continue
         actor=_node(domain,meta["graph_revision"],a["node_id"])["agent"]
         assignments.append({**a,"graph_revision":meta["graph_revision"],
-                            "rework_cycle":meta["rework_cycle"],"agent_id":actor["id"],"agent_phone":actor["phone"]})
+                            "rework_cycle":meta["rework_cycle"],"agent_id":actor["id"],"agent_phone":actor["phone"],"phase":"node",
+                            "occurrence":next((o["generation"] for o in domain["workflow"]["occurrences"] if o["occurrence_id"]==a["occurrence_id"]),None)})
+    # Private verifier review records must not create graph-actor scope bindings.
+    ids={a["assignment_id"] for a in assignments}
+    reviews=[r for r in domain["review_assignments"] if r["source_assignment_id"] in ids]
+    contexts=domain.get("coordinator_contexts",[])
+    settled=[{"context_id":r["context"],"status":"completed"} for r in domain.get("legacy_recoveries",[]) if r["status"]!="pending"]
     projection={"sprint_type":"managed_workspace_v1","status":state["legacy_status"],
+                "sprint_id":state["sprint_id"],"execution_revision":domain.get("scope_execution_revision",0),
                 "graph_revision":domain["graph_revision"],"graph_revisions":domain["graph_revisions"],
                 "workflow":domain["workflow"],"assignments":assignments,
-                "review_assignments":domain["review_assignments"],"scope_control":domain["scope_control"]}
-    bind_new_assignments(projection)
+                "review_assignments":reviews,"scope_control":domain.get("scope_control"),
+                "coordinator_contexts":contexts,"recovery_records":settled}
+    if "scope_workflow" in domain:
+        projection["scope_workflow"]=domain["scope_workflow"]
+    return projection
+
+
+def bind_scope(state,domain):
+    """Reuse pure legacy scope binding rules on v3 logical identities only."""
+    if isinstance(domain.get("scope_control"),dict):
+        bind_new_assignments(scope_projection(state,domain))
 
 
 def scope_binding(domain,assignment):
@@ -167,13 +192,25 @@ def save(c,state,domain,event=None):
     validate_state(state)
     bind_scope(state,domain)
     project,sprint=state["project_id"],state["sprint_id"]
+    previous=c.execute("SELECT state_json,archive_json FROM sprints WHERE project=? AND sprint=?",(project,sprint)).fetchone()
+    old=c.execute("SELECT body FROM v3_workflows WHERE project=? AND sprint=?",(project,sprint)).fetchone()
+    if previous:
+        old_state=json.loads(previous[0])
+        old_domain=json.loads(old[0]) if old else initial_domain(json.loads(previous[1]))
+        for field in ("repairs","coordinator_contexts","import_attempts","scope_workflow"):
+            if field not in old_domain and field in json.loads(previous[1]):
+                old_domain[field]=json.loads(previous[1])[field]
+        fields=("graph_revision","workflow","review_assignments","result_receipts","reviews","blockers","merge_gates","legacy_recoveries","import_attempts")
+        if old_state!=state or any(old_domain.get(k)!=domain.get(k) for k in fields):
+            domain["scope_execution_revision"]=max(domain.get("scope_execution_revision",0),
+                old_domain.get("scope_execution_revision",json.loads(previous[1]).get("execution_revision",0))+1)
     c.execute("UPDATE sprints SET state_json=? WHERE project=? AND sprint=?",(canonical(state),project,sprint))
     c.execute("""INSERT INTO v3_workflows VALUES(?,?,?) ON CONFLICT(project,sprint)
                 DO UPDATE SET body=excluded.body""",(project,sprint,canonical(domain)))
     if state["legacy_status"] != "active":
         c.execute("DELETE FROM v3_workflow_due WHERE project=? AND sprint=?",(project,sprint))
     else:
-        c.execute("UPDATE v3_workflow_due SET next_at=0 WHERE project=? AND sprint=?",(project,sprint))
+        c.execute("INSERT INTO v3_workflow_due(project,sprint,next_at) VALUES(?,?,0) ON CONFLICT(project,sprint) DO UPDATE SET next_at=0",(project,sprint))
     if event:
         seq=c.execute("SELECT COALESCE(MAX(seq),0)+1 FROM v3_workflow_events WHERE project=? AND sprint=?",
                       (project,sprint)).fetchone()[0]
@@ -591,16 +628,30 @@ def resume_legacy_coordinator(store,c,state,archive,domain,policies,*,only_conte
     blocked; no legacy queue, process, filesystem or credentials replay.
     """
     from .legacy_scope_control import active_amendment
-    if active_amendment(archive.get("scope_control") or {}):
+    if active_amendment(domain.get("scope_control") or {}):
         return False
     for intent in domain.get("legacy_recoveries",[]):
         if (only_context is not None and intent["context"]!=only_context) or intent["status"]!="pending" or len(intent["pending"])!=1:
             continue
         legacy=record(archive.get("recovery_records",[])+domain.get("v3_recovery_requests",[]),"recovery_id",intent["pending"][0])
         action=legacy["action"]
-        if action not in ("CONTINUE_NODE","ROUTE_REWORK","BLOCK_EXTERNAL","RETRY_HANDOFF"):
+        if action not in ("CONTINUE_NODE","ROUTE_REWORK","BLOCK_EXTERNAL","RETRY_HANDOFF","APPLY_REPAIR","RETRY_IMPORT"):
             continue
-        context=record(archive["coordinator_contexts"],"context_id",intent["context"])
+        context=record(domain.get("coordinator_contexts",[]),"context_id",intent["context"])
+        if action in ("APPLY_REPAIR","RETRY_IMPORT"):
+            fingerprint=recovery_request_fingerprint(context["context_id"],legacy["graph_revision"],action,legacy.get("import_attempt_id"),legacy.get("assignment_id"),legacy["parameters"],legacy.get("join_target"))
+            _require(fingerprint==legacy["request_fingerprint"],"legacy recovery fingerprint mismatch")
+            if action=="APPLY_REPAIR":
+                from .managed_v3_repair import apply_repair
+                _,rid=apply_repair(store,c,state,archive,domain,legacy["parameters"]["request"],context)
+                produced=[rid]
+            else:
+                from .managed_v3_import_recovery import retry_import
+                produced=retry_import(store,c,state,archive,domain,context,legacy,policies)
+            intent.update(status="completed",recovery_id=legacy["recovery_id"],action=action,produced_record_ids=produced,completed_at=now())
+            domain["blockers"]=[b for b in domain["blockers"] if b.get("context")!=context["context_id"]]
+            save(c,state,domain,{"kind":"LEGACY_RECOVERY_COMPLETED","recovery":legacy["recovery_id"],"action":action})
+            return True
         aid=context.get("failed_assignment_id")
         if (not aid or context.get("join_target") is not None or context.get("import_attempt_id") is not None
                 or legacy.get("assignment_id")!=aid or legacy["graph_revision"]!=domain["graph_revision"]):
@@ -719,14 +770,14 @@ def submit_coordinator(store,project,sprint,context_id,coordinator,payload,polic
     fields={"CONTINUE_NODE":{"node_id","source_commit"},
             "ROUTE_REWORK":{"rejected_result_key","feedback"},
             "BLOCK_EXTERNAL":{"reason_code","operator_action"},
-            "RETRY_HANDOFF":{"result_key"}}
+            "RETRY_HANDOFF":{"result_key"},"RETRY_IMPORT":{"failed_attempt_id","recovery_idempotency_key"},"APPLY_REPAIR":{"request"}}
     _require(action in fields and isinstance(key,str) and 1<=len(key)<=200 and
              isinstance(params,dict) and set(params)==fields[action] and
-             all(isinstance(v,str) and v.strip() for v in params.values()),"unsupported or invalid recovery")
+             (isinstance(params["request"],dict) if action=="APPLY_REPAIR" else all(isinstance(v,str) and v.strip() for v in params.values())),"unsupported or invalid recovery")
     with store.connect() as c:
         c.execute("BEGIN IMMEDIATE")
         state,archive,domain=load(c,project,sprint)
-        context=record(archive.get("coordinator_contexts",[]),"context_id",context_id)
+        context=record(domain.get("coordinator_contexts",[]),"context_id",context_id)
         graph=_graph_revision(domain,context["graph_revision"])["definition"]
         actor=_node(domain,context["graph_revision"],graph["coordinator"]["node_id"])["agent"]
         _require(actor["id"]==coordinator,"coordinator identity mismatch")
@@ -742,7 +793,7 @@ def submit_coordinator(store,project,sprint,context_id,coordinator,payload,polic
                      and intent["status"]=="completed","recovery conflict")
             return {"recovery_id":existing["recovery_id"],"action":action,"status":"RECOVERY_COMPLETED",
                     "produced_record_ids":intent["produced_record_ids"],"deduplicated":True}
-        _require(state["legacy_status"]=="active" and intent["status"]=="pending" and not intent["pending"],
+        _require(state["legacy_status"]==("failed" if action=="RETRY_IMPORT" else "active") and intent["status"]=="pending" and not intent["pending"],
                  "recovery conflict")
         rid=_stable_id("recovery",sprint,coordinator,key,fingerprint,compact=True)
         request={"recovery_id":rid,"coordinator_id":coordinator,"context_id":context_id,"graph_revision":context["graph_revision"],
@@ -761,10 +812,12 @@ def reconcile_one(store,project,sprint,policies,integration=None):
     with store.connect() as c:
         c.execute("BEGIN IMMEDIATE")
         state,archive,domain=load(c,project,sprint)
-        if state["legacy_status"]!="active":
+        if state["legacy_status"] not in ("active","failed"):
             return False
         if resume_legacy_coordinator(store,c,state,archive,domain,policies):
             return True
+        if state["legacy_status"]!="active":
+            return False
         if any(b["reason"].startswith("LEGACY_") for b in domain["blockers"]):
             return False
         from .managed_v3_integration import open_gate, progress_gate, conflict_seed
@@ -895,7 +948,7 @@ def reconcile(store,config,result_root,*,limit=16):
         # Visit least-recently reconciled rows via the durable due index.
         sprints=c.execute("""SELECT d.project,d.sprint FROM v3_workflow_due d JOIN sprints s
             ON s.project=d.project AND s.sprint=d.sprint
-            WHERE d.next_at<=? AND json_extract(s.state_json,'$.legacy_status')='active'
+            WHERE d.next_at<=? AND (json_extract(s.state_json,'$.legacy_status')='active' OR json_array_length(s.state_json,'$.import_recovery')>0)
             ORDER BY d.next_at,d.project,d.sprint LIMIT ?""",(time.time(),limit)).fetchall()
         due=c.execute("""SELECT a.project,a.sprint,a.assignment,a.generation,a.spec_json,
                 EXISTS(SELECT 1 FROM json_each(w.body,'$.assignment_meta') m

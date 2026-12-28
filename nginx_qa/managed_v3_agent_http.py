@@ -13,7 +13,7 @@ from urllib.parse import unquote
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from .managed_continuity import ManagedContinuityError
+from .managed_continuity import ManagedContinuityError, ManagedContinuityRuntime
 from .managed_runtime_v3 import RuntimeStore, read_json
 from .managed_v3_agent import AgentProtocol, ROLE_TOKEN_HEADER
 from .legacy_scope_control import LegacyScopeControlError
@@ -28,6 +28,7 @@ DELIVERY_MATCH = re.compile(r"/api/v1/queue-deliveries/(?:ack|nack|renew)\Z")
 BODY_LIMIT = 4*1024*1024
 REPLY_LIMIT = 4*1024*1024
 NOT_MANAGED = "x-nginx-qa-v3-unmanaged"
+OPERATOR_HEADER = "x-nginx-qa-private-operator"
 
 
 def create_app(protocol):
@@ -90,6 +91,66 @@ def create_app(protocol):
             return JSONResponse(exc.envelope,exc.http_status)
         except Exception:
             return JSONResponse({"detail":{"error":"CONTINUITY_RUNTIME_FAILED","correlation_id":"v3-agent-runtime"}},500)
+    @app.get("/api/v1/projects/{project}/assignments/{assignment}/scope-request-context")
+    async def scope_request_context(project: str,assignment: str,request: Request):
+        from .managed_v3_scope import request_context
+        return await scope_dispatch(request_context,protocol,unquote(project).strip(),assignment,
+                                    request.headers.get(ROLE_TOKEN_HEADER,""))
+
+    async def scope_dispatch(fn,*args):
+        from .scope_workflow import ScopeDecisionError
+        try:
+            response=await asyncio.to_thread(fn,*args)
+            if response is None:
+                return JSONResponse({},404,headers={NOT_MANAGED:"1"})
+            if response.get("error") and response.get("status_code"):
+                return JSONResponse({"detail":response},response["status_code"])
+            return JSONResponse(response,headers={"Cache-Control":"private, no-store"})
+        except (LegacyScopeControlError,ScopeDecisionError) as exc:
+            return JSONResponse({"detail":{"error":exc.code}},exc.status_code)
+        except ManagedContinuityError as exc:
+            return JSONResponse(exc.envelope,exc.http_status)
+        except Exception:
+            return JSONResponse({"detail":{"error":"CONTINUITY_RUNTIME_FAILED","correlation_id":"v3-scope"}},500)
+
+    @app.get("/api/v1/projects/{project}/sprints/{sprint}/scope-requests")
+    @app.post("/api/v1/projects/{project}/sprints/{sprint}/scope-requests")
+    @app.post("/api/v1/projects/{project}/sprints/{sprint}/scope-requests/{request_id}/validate")
+    @app.post("/api/v1/projects/{project}/sprints/{sprint}/scope-requests/{request_id}/decisions")
+    async def scope_requests(project: str,sprint: str,request: Request,request_id: str=""):
+        from .managed_v3_scope import control
+        raw=bytearray()
+        async for chunk in request.stream():
+            if len(raw)+len(chunk)>256*1024:
+                return JSONResponse({"detail":{"error":"SCOPE_REQUEST_TOO_LARGE"}},413)
+            raw.extend(chunk)
+        action=("list" if request.method=="GET" else "create" if not request_id
+                else "validate" if request.url.path.endswith("/validate") else "decide")
+        actor=request.headers.get(OPERATOR_HEADER,"")
+        if not re.fullmatch(r"credentialed_operator|operator-[0-9a-f]{16}",actor):
+            actor=""
+        return await scope_dispatch(control,protocol,unquote(project).strip(),sprint,action,request_id,
+                                    bytes(raw),request.headers.get(ROLE_TOKEN_HEADER,""),actor)
+
+    @app.post("/api/v1/sprints/{sprint}/repair")
+    async def graph_repair(sprint: str,request: Request):
+        from .managed_v3_repair import repair
+        with protocol.store.connect() as c:
+            if not c.execute("SELECT 1 FROM sprints WHERE sprint=?",(sprint,)).fetchone():
+                return JSONResponse({},404,headers={NOT_MANAGED:"1"})
+        if not re.fullmatch(r"credentialed_operator|operator-[0-9a-f]{16}",request.headers.get(OPERATOR_HEADER,"")):
+            return JSONResponse({"detail":{"error":"OPERATOR_SESSION_REQUIRED"}},401)
+        raw=bytearray()
+        async for chunk in request.stream():
+            if len(raw)+len(chunk)>BODY_LIMIT:
+                return JSONResponse({"detail":{"error":"MANAGED_FORWARD_BODY_TOO_LARGE"}},413)
+            raw.extend(chunk)
+        try:
+            payload=ManagedContinuityRuntime.parse_body(bytes(raw),"v3-graph-repair")
+        except ManagedContinuityError as exc:
+            return JSONResponse(exc.envelope,exc.http_status)
+        return await scope_dispatch(repair,protocol.store,sprint,payload)
+
     # Guard the remaining incompatible routes for already imported projects.
     # An unsupported operation is never permitted to mutate a different
     # authority merely because it lacks a v3 implementation.
@@ -121,11 +182,11 @@ class UnixConnection(http.client.HTTPConnection):
         self.sock.connect(self.path)
 
 
-def proxy_request(path,method,route,body,token):
+def proxy_request(path,method,route,body,token,actor=""):
     connection=UnixConnection(path)
     try:
         connection.request(method,route,body=body,headers={
-            "Content-Type":"application/json",ROLE_TOKEN_HEADER:token})
+            "Content-Type":"application/json",ROLE_TOKEN_HEADER:token,OPERATOR_HEADER:actor})
         response=connection.getresponse()
         result=response.read(REPLY_LIMIT+1)
         if len(result)>REPLY_LIMIT:
@@ -137,8 +198,8 @@ def proxy_request(path,method,route,body,token):
 
 class AgentProxy:
     """No fallback on transport failure: an imported sprint must never run on v2."""
-    def __init__(self,app,path):
-        self.app,self.path=app,path
+    def __init__(self,app,path,operator=None):
+        self.app,self.path,self.operator=app,path,operator
 
     async def __call__(self,scope,receive,send):
         if scope["type"]!="http":
@@ -182,10 +243,20 @@ class AgentProxy:
         tokens=[v for k,v in scope["headers"] if k.lower()==ROLE_TOKEN_HEADER.lower().encode()]
         if len(tokens)>1:
             return await JSONResponse({"detail":{"error":"INVALID_MANAGED_SPRINT_REQUEST"}},400)(scope,receive,send)
+        actor=""
+        # Only the trusted host authenticates this private marker. Never copy
+        # the caller's private header, even if it is present.
+        if self.operator and method=="POST" and (SPRINT_GUARD.fullmatch(path) or
+                re.search(r"/scope-requests/[^/]+/(validate|decisions)$",path)):
+            from fastapi import HTTPException
+            try:
+                actor=self.operator(Request(scope))
+            except HTTPException:
+                pass  # unmanaged requests retain their original auth route
         try:
             route=scope.get("raw_path") or scope["path"].encode("ascii")
             status,body,unmanaged=await asyncio.to_thread(proxy_request,self.path,method,route.decode("ascii"),
-                                                         bytes(raw),(tokens[0] if tokens else b"").decode("latin1"))
+                                                         bytes(raw),(tokens[0] if tokens else b"").decode("latin1"),*([actor] if actor else []))
         except (OSError,ValueError,http.client.HTTPException,AttributeError):
             return await JSONResponse({"detail":{"error":"MANAGED_RUNTIME_UNAVAILABLE","correlation_id":"v3-agent-proxy"}},
                                       503)(scope,receive,send)

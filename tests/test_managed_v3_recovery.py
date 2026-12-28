@@ -216,3 +216,65 @@ class LegacyRecoveryTests(legacy.ManagedImportFixture):
         self.assertEqual(after["branch_leases"][1]["status"],"active")
         self.assertEqual(status(store,self.project_id,sprint)["legacy_recoveries"][0]["status"],"completed")
         self.assertFalse(reconcile_one(RuntimeStore(root,artifacts),self.project_id,sprint,{}))
+
+    def test_failed_import_retry_migrates_pinned_sources_and_replays(self):
+        from nginx_qa.managed_import import ManagedImportError
+        from nginx_qa.managed_v3_workflow import submit_coordinator
+        def fail(point,_):
+            if point=="after_validate":
+                raise RuntimeError("inject failed import after frozen plan")
+        importer=self.importer(fault_injector=fail)
+        with self.assertRaises(ManagedImportError):
+            importer.start(self.project_id,self.request)
+        parent=importer.store.lookup(self.project_id,self.request.idempotency_key)
+        sprint=parent["sprint_id"]
+        failed=importer.store.runtime_state(self.project_id,sprint)
+        self.assertEqual(failed["status"],"failed")
+        context=failed["coordinator_contexts"][0]
+        package=self.base/"retry-package"
+        export_legacy(importer.store.database_path,package,{},**APPROVAL)
+        store=RuntimeStore(self.base/"v3",self.base/"v3-artifacts")
+        store.import_package(package)
+        payload={"action":"RETRY_IMPORT","idempotency_key":"retry-import-one",
+                 "parameters":{"failed_attempt_id":parent["attempt_id"],"recovery_idempotency_key":"new-import-one"}}
+        response=submit_coordinator(store,self.project_id,sprint,context["context_id"],"coordinator",payload,{})
+        self.assertEqual(response["status"],"RECOVERY_COMPLETED")
+        self.assertFalse(response["deduplicated"])
+        reopened=RuntimeStore(store.root,store.artifacts)
+        replay=submit_coordinator(reopened,self.project_id,sprint,context["context_id"],"coordinator",payload,{})
+        self.assertTrue(replay["deduplicated"])
+        self.assertEqual(replay["produced_record_ids"],response["produced_record_ids"])
+        state=reopened.state(self.project_id,sprint)["state"]
+        self.assertEqual(state["legacy_status"],"active")
+        self.assertEqual(len(state["assignments"]),1)
+        self.assertEqual(len(state["branch_leases"]),1)
+        with reopened.connect() as c:
+            _,archive,domain=load(c,self.project_id,sprint)
+            self.assertEqual(archive["status"],"failed")
+            self.assertEqual([a["status"] for a in domain["import_attempts"]],["failed","succeeded"])
+        changed={**payload,"parameters":{**payload["parameters"],"recovery_idempotency_key":"different"}}
+        with self.assertRaises(ValueError):
+            submit_coordinator(reopened,self.project_id,sprint,context["context_id"],"coordinator",changed,{})
+
+    def test_native_graph_repair_checks_commit_replays_and_preserves_archive(self):
+        import hashlib
+        from nginx_qa.managed_v3_repair import repair
+        from nginx_qa.managed_continuity import ManagedContinuityError
+        importer=self.importer()
+        sprint=importer.start(self.project_id,self.request).response["sprint_id"]
+        package=self.base/"repair-package"
+        export_legacy(importer.store.database_path,package,{},**APPROVAL)
+        store=RuntimeStore(self.base/"v3",self.base/"v3-artifacts")
+        store.import_package(package)
+        patch={"checksum_metadata":[{"path":"service.py","sha256":hashlib.sha256((self.source/"service.py").read_bytes()).hexdigest()}]}
+        request={"expected_revision":1,"repair_source_commit":self.commit,"idempotency_key":"graph-repair-one","patch":patch}
+        result=repair(store,sprint,request)
+        self.assertEqual(result["graph_revision"],2)
+        self.assertTrue(repair(RuntimeStore(store.root,store.artifacts),sprint,request)["deduplicated"])
+        with self.assertRaises(ManagedContinuityError):
+            repair(store,sprint,{**request,"idempotency_key":"stale"})
+        with store.connect() as c:
+            _,archive,domain=load(c,self.project_id,sprint)
+            self.assertEqual(archive["graph_revision"],1)
+            self.assertEqual(domain["graph_revision"],2)
+            self.assertEqual(len(domain["repairs"]),1)

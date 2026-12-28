@@ -33,7 +33,7 @@ class AgentHTTPTests(legacy.ManagedImportFixture):
             self.assertEqual(identity.json()["assignment"]["assignment_id"],aid)
             self.assertNotIn("expected_root",identity.json()["workspace"])
             self.assertEqual(api.post(uri("2864","unknown")).headers["x-nginx-qa-v3-unmanaged"],"1")
-            self.assertEqual(api.post("/api/v1/sprints/"+sprint+"/repair",json={}).status_code,409)
+            self.assertEqual(api.post("/api/v1/sprints/"+sprint+"/repair",json={}).status_code,401)
             # The legacy project resolver trims and decodes its project path.
             # Unsupported alternate activation routes must not fall through.
             for project in (self.project_id, "%20"+self.project_id+"%20"):

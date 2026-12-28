@@ -36,4 +36,4 @@ def process_metrics():
 import os
 if os.environ.get("NGINX_QA_V3_AGENT_SOCKET"):
     from nginx_qa.managed_v3_agent_http import AgentProxy
-    app.add_middleware(AgentProxy,path=os.environ["NGINX_QA_V3_AGENT_SOCKET"])
+    app.add_middleware(AgentProxy,path=os.environ["NGINX_QA_V3_AGENT_SOCKET"],operator=application.scope_api_operator)

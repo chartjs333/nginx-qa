@@ -93,6 +93,41 @@
         "$ref": "#/$defs/attempt"
       }
     },
+    "source_artifacts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["head", "artifact"],
+        "properties": {
+          "head": {"type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"},
+          "artifact": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+        }
+      }
+    },
+    "import_recovery": {
+      "type": "array",
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["attempt_id", "generation", "source_commit", "plans"],
+        "properties": {
+          "attempt_id": {"type": "string", "minLength": 1},
+          "generation": {"type": "integer", "minimum": 0, "maximum": 100},
+          "source_commit": {"type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"},
+          "plans": {
+            "type": "array",
+            "items": {
+              "type": "object", "additionalProperties": false,
+              "required": ["node_id", "initial_head_commit"],
+              "properties": {
+                "node_id": {"type": "string", "minLength": 1},
+                "initial_head_commit": {"type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"}
+              }
+            }
+          }
+        }
+      }
+    },
     "result_artifacts": {
       "type": "array",
       "items": {

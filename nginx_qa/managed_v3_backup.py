@@ -34,6 +34,7 @@ def validate_snapshot(database, artifacts):
         for row in c.execute("SELECT state_json FROM sprints"):
             state = validate_state(json.loads(row[0]))
             artifacts_needed.update(w["artifact"] for w in state["workspaces"] if w["artifact"])
+            artifacts_needed.update(r["artifact"] for r in state.get("source_artifacts",[]))
         if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v3_results'").fetchone():
             artifacts_needed.update(row[0] for row in c.execute("SELECT artifact FROM v3_results"))
             if c.execute("""SELECT 1 FROM attempts a WHERE a.phase='completed' AND NOT EXISTS(
@@ -46,6 +47,7 @@ def validate_snapshot(database, artifacts):
         if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v3_workflows'").fetchone():
             for row in c.execute("SELECT body FROM v3_workflows"):
                 domain=json.loads(row[0])
+                artifacts_needed.update(r["artifact"] for r in domain.get("source_artifacts",[]))
                 for gate in domain.get("merge_gates",[]):
                     if gate.get("phase")=="awaiting_ai":
                         raise ValueError("managed backup requires AI requests settled; reconcile before backup")

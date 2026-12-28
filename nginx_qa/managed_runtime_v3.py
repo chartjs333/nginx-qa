@@ -337,6 +337,47 @@ def _verified_legacy_mirror(state, *, required=True):
     return mirror
 
 
+def _legacy_recovery_sources(state,control,mirror,artifacts):
+    """Preserve only pinned, project-bound Git objects and non-executable plans."""
+    from .managed_git_safety import git, git_tempdir
+    metadata,commits=[],set()
+    pending=[r for r in state.get("recovery_records",[]) if r.get("status")=="pending" and r.get("action")=="APPLY_REPAIR"]
+    commits.update(r["parameters"]["request"]["repair_source_commit"] for r in pending)
+    if state["status"]=="failed" and state.get("workflow") is None:
+        known=set(a["attempt_id"] for a in state.get("import_attempts",[]) if a["status"]=="failed")
+        records=control.get("start_idempotency_records",[])
+        for parent in records:
+            aid=parent.get("attempt_id")
+            if aid not in known or parent.get("status")!="FAILED" or any(r.get("recovery_of_attempt_id")==aid for r in records):
+                continue
+            source=parent.get("workspace_source_commit")
+            evidence=parent.get("evidence") or {}
+            plans=evidence.get("plans")
+            if (not source or source!=state.get("workspace_source_commit") or parent.get("pinned_identity")!=state["identity"]
+                    or not isinstance(plans,list) or not plans or not isinstance(parent.get("recovery_generation"),int)):
+                continue
+            pinned=[{"node_id":p["node_id"],"initial_head_commit":p["initial_head_commit"]} for p in plans]
+            commits.update([source,state["identity"]["commit"],*(p["initial_head_commit"] for p in pinned)])
+            metadata.append({"attempt_id":aid,"generation":parent["recovery_generation"],"source_commit":source,"plans":pinned})
+    sources=[]
+    if commits:
+        _require(mirror is not None,"missing mirror for pending legacy recovery")
+    for head in sorted(commits):
+        with git_tempdir(prefix="v3-legacy-source-",scratch=artifacts.parent) as repo:
+            git(repo,"init","--bare","--template=","--object-format="+("sha256" if len(head)==64 else "sha1"))
+            git(repo,"fetch","--no-tags",str(mirror),head+":refs/heads/source")
+            git(repo,"symbolic-ref","HEAD","refs/heads/source")
+            bundle=artifacts/("source-"+digest(head)+".bundle")
+            git(repo,"bundle","create",str(bundle),"HEAD")
+            _require(0<bundle.stat().st_size<=MAX_BUNDLE,"legacy source bundle too large")
+            with bundle.open("rb+") as f:
+                os.fsync(f.fileno())
+            sha=file_digest(bundle)
+            bundle.replace(artifacts/(sha+".bundle"))
+            sources.append({"artifact":sha,"head":head})
+    return sources,metadata
+
+
 def _legacy_result_artifacts(state, projected, artifacts):
     """Carry exact commits needed by unfinished legacy review/join tokens.
 
@@ -463,6 +504,11 @@ def export_legacy(database, output, policy, *, writers_stopped=False, git_histor
                                        if l["mode"] == "write" and l["status"] == "active")
                 v3, mapped = _project_state(state, policy, artifacts)
                 v3["result_artifacts"] = _legacy_result_artifacts(state, v3, artifacts)
+                sources,recovery=_legacy_recovery_sources(state,control,mirror,artifacts)
+                if sources:
+                    v3["source_artifacts"]=sources
+                if recovery:
+                    v3["import_recovery"]=recovery
                 used |= mapped
                 key = digest([project, sprint])
                 # Exact historical checkpoint content remains in private audit
@@ -656,7 +702,7 @@ class RuntimeStore:
                          {l["lease_id"] for l in archived["branch_leases"]} ==
                          {l["lease_id"] for l in state["branch_leases"]}, "legacy archive lineage mismatch")
                 c.execute("INSERT INTO sprints VALUES(?,?,?,?,?)", (project, sprint, canonical(state), canonical(archived), sha))
-                if state["legacy_status"] == "active":
+                if state["legacy_status"] == "active" or state.get("import_recovery"):
                     c.execute("INSERT INTO v3_workflow_due(project,sprint) VALUES(?,?)",(project,sprint))
                 for w in state["workspaces"]:
                     if w["artifact"]:
@@ -669,6 +715,15 @@ class RuntimeStore:
                                 raise HistoryBlocked(report)
                             scanned.add((w["artifact"],w["head"]))
                         self._install_artifact(source / "artifacts", w["artifact"])
+                for recovery_source in state.get("source_artifacts",[]):
+                    from .managed_git_safety import scan_bundle, HistoryBlocked
+                    sha,head=recovery_source["artifact"],recovery_source["head"]
+                    bundle=_safe_file(source/"artifacts",sha+".bundle")
+                    _require(file_digest(bundle)==sha,"legacy recovery source corrupt")
+                    report=scan_bundle(bundle,expected_head=head,scratch=self.scratch)
+                    if not report["clean"]:
+                        raise HistoryBlocked(report)
+                    self._install_artifact(source/"artifacts",sha)
                 for result in state.get("result_artifacts",[]):
                     from .managed_git_safety import scan_bundle, HistoryBlocked
                     receipt = next((r for r in archived["result_receipts"] if r["result_key"]==result["result_key"]),None)
@@ -863,7 +918,7 @@ def main():
     preflight = stages.add_parser("preflight")
     preflight.add_argument("--database", type=Path, required=True)
     preflight.add_argument("--stop-service", action="append", default=[])
-    for name in ("import", "dispatch", "status", "enqueue", "checkpoints", "workflow-status", "submit-result", "submit-review", "publish", "retry-publication", "resolve-integration", "retry-integration", "stage-agent-result"):
+    for name in ("import", "dispatch", "status", "enqueue", "checkpoints", "workflow-status", "submit-result", "submit-review", "publish", "retry-publication", "resolve-integration", "retry-integration", "stage-agent-result", "stage-source"):
         cmd = stages.add_parser(name)
         cmd.add_argument("--root", type=Path, default=Path("/managed-v3"))
         cmd.add_argument("--artifacts", type=Path, default=Path("/managed-artifacts"))
@@ -882,8 +937,9 @@ def main():
             if name == "enqueue":
                 cmd.add_argument("assignment")
                 cmd.add_argument("--policy", type=Path, required=True)
-            elif name == "stage-agent-result":
-                cmd.add_argument("assignment")
+            elif name in ("stage-agent-result","stage-source"):
+                if name=="stage-agent-result":
+                    cmd.add_argument("assignment")
                 cmd.add_argument("--bundle", type=Path, required=True)
             elif name == "submit-result":
                 cmd.add_argument("assignment")
@@ -930,6 +986,9 @@ def main():
         result = {"retry":True}
     elif args.command == "workflow-status":
         result = workflow.status(store,args.project,args.sprint)
+    elif args.command == "stage-source":
+        from .managed_v3_scope import stage_source
+        result=stage_source(store,args.project,args.sprint,args.bundle)
     elif args.command == "stage-agent-result":
         from .managed_v3_agent import stage_agent_result
         result=stage_agent_result(store,args.project,args.sprint,args.assignment,args.bundle)

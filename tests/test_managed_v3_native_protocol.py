@@ -171,6 +171,45 @@ class NativeProtocolTests(unittest.TestCase):
         with self.store.connect() as c:
             self.assertEqual(c.execute("SELECT archive_json FROM sprints").fetchone()[0],archived)
 
+    def test_human_scope_request_decision_and_replay_on_native_authority(self):
+        from nginx_qa.managed_v3_agent_http import OPERATOR_HEADER
+        prefix=f"/api/v1/projects/{self.project}"
+        context_path=prefix+f"/assignments/{self.aid}/scope-request-context"
+        path=prefix+f"/sprints/{self.sprint}/scope-requests"
+        operator={OPERATOR_HEADER:"credentialed_operator"}
+        with self.client() as api:
+            self.assertEqual(api.get(context_path,headers=self.headers("2891")).status_code,403)
+            context=api.get(context_path,headers=self.headers()).json()
+            cas={k:context[k] for k in ("expected_execution_revision","expected_scope_revision")}
+            payload={**cas,"assignment_id":self.aid,"reason":"Additional checks",
+                "idempotency_key":"scope-create-one","proposal":{"instructions":"Check fixture",
+                "retained_restrictions":["No deploy"],"node_ids":["build"],"reviewer_ids":["reviewer-a","reviewer-b"]},
+                "source":{"repository_key":self.repository,"commit":self.head,"path":"fixture"}}
+            wrong={**payload,"source":{**payload["source"],"sha256":"a"*64}}
+            self.assertEqual(api.post(path,json=wrong,headers=self.headers()).status_code,409)
+            create=api.post(path,json=payload,headers=self.headers())
+            self.assertEqual(create.status_code,200,create.text)
+            rid=create.json()["request_id"]
+            self.assertEqual(api.post(path,json=payload,headers=self.headers()).status_code,200)
+            self.assertEqual(api.post(path+"/"+rid+"/validate",json=cas,headers=self.headers()).status_code,401)
+            validation=api.post(path+"/"+rid+"/validate",json=cas,headers=operator)
+            self.assertEqual(validation.status_code,200,validation.text)
+            decision={**cas,"action":"approve","idempotency_key":"scope-decision-one",
+                      "validation_id":validation.json()["validation_id"]}
+            response=api.post(path+"/"+rid+"/decisions",json=decision,headers=operator)
+            self.assertEqual(response.status_code,200,response.text)
+            self.assertEqual(response.json()["status"],"applied")
+        with self.client() as api:
+            replay=api.post(path+"/"+rid+"/decisions",json=decision,headers=operator)
+            self.assertEqual(replay.status_code,200,replay.text)
+            self.assertTrue(replay.json()["deduplicated"])
+            scope=api.get(prefix+f"/assignments/{self.aid}/effective-scope",headers=self.headers())
+            self.assertEqual(scope.status_code,200,scope.text)
+            self.assertTrue(scope.json()["requires_scope_ack"])
+            self.assertEqual(api.get(path).status_code,200)
+        with self.store.connect() as c:
+            self.assertEqual(c.execute("SELECT archive_json FROM sprints").fetchone()[0],canonical(self.archive))
+
     def test_new_handoff_recovery_is_idempotent_and_unlocks_real_discovery(self):
         from nginx_qa.sprint_types import managed_result_key
         key=managed_result_key(self.aid,"DONE",self.head)

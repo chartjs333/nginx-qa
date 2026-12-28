@@ -458,10 +458,15 @@ New workflow assignments and reviews inherit the active amendment through
 the legacy pure binding projector. Governed result/review writes require
 the acknowledged context under the same transaction; native ready/prepared
 dispatch waits for the ACK. Automated result ingestion without an explicit
-scope context remains blocked for governed work. New human scope request,
-approval/amendment management, repair, and arbitrary remote result discovery
-are not yet implemented. Do not treat effective-scope ACK support as full
-Scope Control parity.
+scope context remains blocked for governed work. New human scope request creation, validation, listing and decision use
+the same pure decision ledger as legacy, persisted in native SQLite.
+Operator decisions are authenticated by the existing server-side operator
+session/CSRF or admin credential before forwarding over the private Unix
+socket. Role credentials can create requests, not approve them. The source
+must be an exact verified Git document in a project-bound artifact. The
+legacy one-shot amendments, email notification delivery, arbitrary remote
+source fetching and scope-governed merge authorization remain release gates;
+this is not yet universal Scope Control parity.
 
 The controller can retry frozen PREPARED legacy merges with the original
 commit metadata and exact ordered multi-parent provenance, even when
@@ -478,8 +483,27 @@ against an existing unresolved context; the receipt and native effects
 commit atomically or the request is rejected. RETRY_HANDOFF maps exact
 legacy enqueue identities to the native discovery availability record,
 not a fabricated consumer delivery or ACK. Ambiguous, unsupported,
-terminal or scope-governed recovery cases remain fail-closed; RETRY_IMPORT,
-APPLY_REPAIR and new graph repair are still open release gates.
+terminal or scope-governed recovery cases remain fail-closed. A failed
+pre-activation import with a fully pinned legacy activation plan can now
+retry directly in native SQLite from verified source and initial-head
+bundles exported before the legacy fence. The old import attempt remains
+immutable; the child receipt and native entry assignments commit together.
+Earlier packages without these pinned plans, legacy running retry children,
+and failure paths without a complete frozen plan require further migration
+qualification. APPLY_REPAIR and operator graph repair share the legacy
+patch, graph schema and historical immutability rules; exact source
+checksums, active assignment targets and join token vectors are checked.
+A repaired divergent join must still pass the native merge gate. Pending
+repair adoption and scope-governed repair variants require further
+qualification. New source bundles can be explicitly staged by an operator:
+
+```bash
+python -m nginx_qa.managed_runtime_v3 stage-source PROJECT SPRINT --bundle /private/source.bundle
+```
+
+Source staging verifies descent from the frozen workspace source, scans the
+whole bundle and retains it through backup and artifact collection. It does
+not make an arbitrary network request on behalf of an executor.
 
 ### Secret policy
 
@@ -784,3 +808,34 @@ source transfer and a trusted project-specific verifier. Binary, rename,
 delete/modify, multi-parent conflicts and over-limit context require explicit
 operator resolution. The existing legacy Scope/Coordinator release gates
 remain separate and are not closed by this feature.
+
+
+### Deterministic AI escalation and live-model qualification
+
+Binary or invalid UTF-8 content, structural conflicts (including rename,
+delete/modify and file-mode/type changes), unsafe paths, secret-bearing text
+and context budget overflow are classified before model egress. The broker
+returns a request-bound diagnostic; the controller blocks with
+`OPERATOR_RESOLUTION_REQUIRED`, retaining ordered parents, seed and tokens.
+These deterministic failures do not burn the model repair budget.
+
+For opt-in real-model qualification, set the model and securely inject an
+API key, then run from the repository root:
+
+```bash
+NGINX_QA_AI_MODEL=YOUR_APPROVED_MODEL python -m tools.qualify_managed_ai_real
+```
+
+The command reads `OPENAI_API_KEY` from its environment. Only a synthetic
+Python configuration conflict is transmitted to the approved Responses
+endpoint; no production repository content is sent or generated code
+executed. It demands a second proposal after explicit independent feedback,
+validates the final AST and original ordered Git parents, and fails nonzero
+if the bounded real-model qualification fails. This is a focused live API
+qualification; it complements the Docker fixture rather than replacing
+project-specific semantic evaluation and native verification.
+
+The `Managed security audit` workflow uploads full Bandit findings and
+pip-audit dependency reports. It gates high-severity/high-confidence SAST
+findings and unresolved SCA findings. Successful CI is not a proof of
+absence of vulnerabilities.

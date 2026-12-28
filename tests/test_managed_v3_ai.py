@@ -143,7 +143,7 @@ class AIGateTests(unittest.TestCase):
         policy=SecretPolicy({"rules":{"custom-test":"synthetic-secret-for-unit-test"},
                              "allowlist":[{"rule":"custom-test","match_sha256":hashlib.sha256(value).hexdigest(),"reason":"local fixture"}]})
         with patch.object(SecretPolicy,"configured",return_value=policy):
-            with self.assertRaisesRegex(ValueError,"possibly secret"):
+            with self.assertRaisesRegex(ValueError,"AI_CONTEXT_SECRET"):
                 ai.clean_text(value)
         with self.assertRaisesRegex(ValueError,"duplicate JSON"):
             ai.strict_json('{"edits":[],"edits":[]}')
