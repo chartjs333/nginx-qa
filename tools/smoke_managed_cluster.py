@@ -55,7 +55,7 @@ def main():
         sha,head=install_bundle(store,fixture.bundle)
         spec=ManagedAttempt(generation="cluster-smoke-logical",project=fixture.project,sprint=fixture.sprint,
                             assignment=fixture.aid,process="cluster-smoke-process",job="cluster-probe",
-                            cpu_percent=25,memory_bytes=64*1024**2,process_count=16,
+                            cpu_percent=50,memory_bytes=256*1024**2,process_count=32,
                             wall_time_seconds=120,max_attempts=1,port=19090,health_path="/health",
                             startup_seconds=60,backoff_seconds=0,artifact=sha,git_head=head,git_branch="fixture",git_cwd=".")
         state=fixture.state
@@ -70,6 +70,13 @@ def main():
         compose("control","a","up","-d")
         compose("control","b","up","-d")
         compose("node","a","up","-d")
+        def gateway_ready(port):
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz",timeout=5) as response:
+                    return response.status==200
+            except (OSError,urllib.error.URLError):
+                return False
+        wait(lambda: gateway_ready(18095) and gateway_ready(18096),30)
         adapter=ClusterAdapter(authority)
         last=None
         def running():

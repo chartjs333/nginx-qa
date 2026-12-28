@@ -38,7 +38,7 @@ class SimulatedPool:
     def pool_status(self):
         busy=next((g for g,r in self.runs.items() if r["phase"] not in ("completed","failed","stopped")),None)
         return {"slots":[{"slot":"slot-a","generation":busy or "-","available":not busy,"reachable":True,
-                          "cpu_quota_us":100000,"cpu_period_us":100000,"memory_limit_bytes":256*1024**2,"pids_limit":64}]}
+                          "cpu_quota_us":50000,"cpu_period_us":100000,"memory_limit_bytes":128*1024**2,"pids_limit":16}]}
     def prepare(self,spec):
         self.runs.setdefault(spec.generation,{**asdict(spec),"phase":"prepared","slot":"slot-a","checkpoints":[],"checkpoint_sequence":0})
         return dict(self.runs[spec.generation])
@@ -81,8 +81,8 @@ class ClusterTests(unittest.TestCase):
         self.aid,self.project,self.sprint=f.aid,f.project,f.sprint
         sha,head=install_bundle(self.store,f.bundle)
         self.spec=ManagedAttempt(generation="logical-gen",project=self.project,sprint=self.sprint,assignment=self.aid,
-                                 process="logical-process",job="build",cpu_percent=25,memory_bytes=64*1024**2,
-                                 process_count=16,wall_time_seconds=60,max_attempts=1,port=9876,health_path="/",
+                                 process="logical-process",job="build",cpu_percent=50,memory_bytes=256*1024**2,
+                                 process_count=32,wall_time_seconds=60,max_attempts=1,port=9876,health_path="/",
                                  artifact=sha,git_head=head,git_branch="fixture",git_cwd=".")
         self.state=f.state
         with self.store.connect() as c:
@@ -313,6 +313,28 @@ class ClusterTests(unittest.TestCase):
         b.tick()
         self.assertEqual(self.adapter.reconcile(self.spec.generation)["cluster"]["epoch"],2)
 
+    def test_queued_native_intent_rechecks_scope_before_launch(self):
+        from nginx_qa.scope_runtime_adapters import apply_scope_revision
+        self.enqueue()
+        f=self.fixture
+        archive,_=apply_scope_revision(f.archive,[],assignment_id=self.aid,amendment_id="scope-queued",
+            proposal={"instructions":"Do extra verification","retained_restrictions":["No deploy"],
+                      "node_ids":["build"],"reviewer_ids":["reviewer-a","reviewer-b"]},
+            source={"repository_key":f.repository,"commit":f.head,"path":"scope.json","sha256":"a"*64},
+            authorization={"actor":"operator"},expected_scope_revision=0,applied_at="2026-01-01T00:00:00Z")
+        # This is a fixture-only controlled legacy snapshot change, equivalent
+        # to effective scope changing after the job was queued.
+        with self.store.connect() as c:
+            c.execute("UPDATE sprints SET archive_json=? WHERE project=? AND sprint=?",
+                      (canonical(archive),self.project,self.sprint))
+        worker=self.node("host-a")
+        worker.tick()
+        snap=self.adapter.reconcile(self.spec.generation)
+        self.assertEqual(snap["phase"],"prepared")
+        self.assertTrue(all(row["phase"]=="stopped" for row in worker.adapter.runs.values()))
+        with self.authority.connect(placement=True) as c:
+            self.assertEqual(c.execute("SELECT disposition FROM v3_cluster_placements").fetchone()[0],"scope_blocked")
+
 
 class ClusterInventoryTests(unittest.TestCase):
     def test_job_digest_detects_byte_and_mode_changes(self):
@@ -333,3 +355,13 @@ class ClusterInventoryTests(unittest.TestCase):
                 (jobs/"unsafe").symlink_to(task)
                 with self.assertRaises(ValueError):
                     job_digest(manifest,jobs)
+
+    def test_scheduler_respects_native_resource_ceilings(self):
+        from types import SimpleNamespace
+        from nginx_qa.managed_v3_cluster import fits
+        spec=SimpleNamespace(cpu_percent=50,memory_bytes=256*1024**2,process_count=32)
+        slot={"available":True,"reachable":True,"cpu_quota_us":50000,"cpu_period_us":100000,
+              "memory_limit_bytes":256*1024**2,"pids_limit":32}
+        self.assertTrue(fits(spec,slot))
+        for field,value in (("cpu_quota_us",100000),("memory_limit_bytes",512*1024**2),("pids_limit",64)):
+            self.assertFalse(fits(spec,{**slot,field:value}))

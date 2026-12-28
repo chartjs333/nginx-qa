@@ -103,7 +103,8 @@ def expire(c, current):
     for row in rows:
         gen=row["generation"]
         c.execute("UPDATE v3_cluster_placements SET ended=?,disposition='lost' WHERE physical=?",(current,row["physical"]))
-        terminal = "stopped" if row["desired"]=="stop" else ("failed" if row["epoch"]>=MAX_PLACEMENTS else None)
+        used=c.execute("SELECT COUNT(*) FROM v3_cluster_placements WHERE generation=? AND disposition!='scope_blocked'",(gen,)).fetchone()[0]
+        terminal = "stopped" if row["desired"]=="stop" else ("failed" if used>=MAX_PLACEMENTS else None)
         event(c,gen,"LEASE_FENCED",epoch=row["epoch"],node=row["node"],physical=row["physical"])
         if terminal:
             c.execute("""UPDATE v3_cluster_runs SET phase=?,snapshot=?,lease_until=NULL WHERE generation=?""",
@@ -172,8 +173,11 @@ class ClusterAdapter:
 def fits(spec, slot):
     try:
         return (slot["available"] is True and slot["reachable"] is True and
-                spec.cpu_percent*slot["cpu_period_us"]<=slot["cpu_quota_us"]*100 and
-                spec.memory_bytes<=slot["memory_limit_bytes"] and spec.process_count<=slot["pids_limit"])
+                # Match the C++ Spec::fits contract: requested values are
+                # ceilings, not demands. Never use a larger cgroup than the
+                # assignment authorized even if it has spare capacity.
+                0<slot["cpu_quota_us"]*100<=spec.cpu_percent*slot["cpu_period_us"] and
+                0<slot["memory_limit_bytes"]<=spec.memory_bytes and 0<slot["pids_limit"]<=spec.process_count)
     except (KeyError,TypeError):
         return False
 
@@ -238,9 +242,9 @@ class Node:
                                     AND p.node=? AND p.disposition='incompatible')
                                 AND EXISTS(SELECT 1 FROM json_each(?) slot
                                    WHERE CAST(json_extract(x.spec,'$.cpu_percent') AS BIGINT)*CAST(json_extract(slot.value,'$.cpu_period_us') AS BIGINT)
-                                         <=CAST(json_extract(slot.value,'$.cpu_quota_us') AS BIGINT)*100
-                                     AND CAST(json_extract(x.spec,'$.memory_bytes') AS BIGINT)<=CAST(json_extract(slot.value,'$.memory_limit_bytes') AS BIGINT)
-                                     AND CAST(json_extract(x.spec,'$.process_count') AS BIGINT)<=CAST(json_extract(slot.value,'$.pids_limit') AS BIGINT))
+                                         >=CAST(json_extract(slot.value,'$.cpu_quota_us') AS BIGINT)*100
+                                     AND CAST(json_extract(x.spec,'$.memory_bytes') AS BIGINT)>=CAST(json_extract(slot.value,'$.memory_limit_bytes') AS BIGINT)
+                                     AND CAST(json_extract(x.spec,'$.process_count') AS BIGINT)>=CAST(json_extract(slot.value,'$.pids_limit') AS BIGINT))
                                 ORDER BY created,generation LIMIT 64""",(canonical(self.jobs),self.node,canonical(free))).fetchall()
                 for row in due:
                     spec=ManagedAttempt(**json.loads(row["spec"]))
@@ -271,6 +275,37 @@ class Node:
                     self.node,self.incarnation,row["physical"],row["epoch"]) or value["phase"] in TERMINAL or value["lease_until"]<=current:
                 return None
             return value
+
+    def launch_authorized(self,row,spec):
+        """Recheck exact live scope under the graph+placement transaction
+        immediately before the actual native launch. A queued intent may
+        have waited across a scope amendment or Coordinator suspension."""
+        from .managed_v3_workflow import load,scope_binding,unresolved_for_assignment
+        from .legacy_scope_control import acknowledgement_for_binding
+        with self.authority.connect() as c:
+            c.raw.execute("SELECT pg_advisory_xact_lock(%s)",(self.authority.key("placement"),))
+            live=run(c,row["generation"])
+            if (live["physical"]!=spec.generation or live["node"]!=self.node or live["incarnation"]!=self.incarnation
+                    or live["desired"]!="run" or live["phase"] in TERMINAL or live["lease_until"]<=db_now(c)):
+                return None
+            state,archive,domain=load(c,spec.project,spec.sprint)
+            assignment=next((a for a in state["assignments"] if a["assignment_id"]==spec.assignment),None)
+            active=(state["legacy_status"]=="active" and assignment is not None and
+                    assignment["status"] in ("active","prepared") and assignment["migration_state"]=="native")
+            binding=scope_binding(domain,spec.assignment)
+            allowed=(active and not unresolved_for_assignment(archive,domain,spec.assignment) and
+                     (binding is None or acknowledgement_for_binding(domain["scope_control"],binding) is not None))
+            if not allowed:
+                c.execute("UPDATE v3_cluster_placements SET disposition='scope_blocked',ended=? WHERE physical=?",
+                          (db_now(c),spec.generation))
+                # No child was launched. Wait for the controller to reauthorize
+                # the exact scope; the previous prepared native ID is never reused.
+                c.execute("""UPDATE v3_cluster_runs SET phase=?,desired=?,node=NULL,incarnation=NULL,
+                    physical=NULL,lease_until=NULL,hard_deadline=NULL,snapshot=NULL WHERE generation=?""",
+                          ("prepared" if active else "stopped","prepare" if active else "stop",row["generation"]))
+                event(c,row["generation"],"SCOPE_OR_ASSIGNMENT_NOT_AUTHORIZED",epoch=row["epoch"])
+                return None
+            return self.adapter.launch_prepared(spec.generation)
 
     def seal_result(self, physical, slot):
         _require(slot in ("slot-a","slot-b"),"invalid cluster result slot")
@@ -410,7 +445,10 @@ class Node:
                             if not self.current(row):
                                 self.stop_known({spec.generation})
                                 continue
-                            snap=self.adapter.launch_prepared(spec.generation)
+                            snap=self.launch_authorized(row,spec)
+                            if snap is None:
+                                self.stop_known({spec.generation})
+                                continue
                     if not self.report(row,snap):
                         self.stop_known({spec.generation})
                     elif snap["phase"] in TERMINAL:
@@ -424,7 +462,8 @@ class Node:
                                 c.execute("UPDATE v3_cluster_placements SET disposition='incompatible',ended=? WHERE physical=?",
                                           (db_now(c),spec.generation))
                                 event(c,row["generation"],"NODE_INCOMPATIBLE",epoch=row["epoch"],node=self.node)
-                                if row["epoch"]>=MAX_PLACEMENTS:
+                                used=c.execute("SELECT COUNT(*) FROM v3_cluster_placements WHERE generation=? AND disposition!='scope_blocked'",(row["generation"],)).fetchone()[0]
+                                if used>=MAX_PLACEMENTS:
                                     c.execute("UPDATE v3_cluster_runs SET phase='failed',snapshot=? WHERE generation=?",
                                               (canonical({"reason":"CLUSTER_NO_COMPATIBLE_EXECUTOR"}),row["generation"]))
                                 else:

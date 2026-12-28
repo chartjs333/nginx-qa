@@ -1030,7 +1030,10 @@ can be replaced on another trusted Linux host.
   globally unique `NGINX_QA_CLUSTER_NODE` and explicit
   `NGINX_QA_CLUSTER_JOBS` (comma-separated reviewed native job IDs). A
   trusted host-side daemon polls the PostgreSQL queue, selects work fitting
-  advertised free C++ slots and CPU/RAM/PID limits, and renews its placement.
+  advertised free C++ slots and CPU/RAM/PID **ceilings**, and renews its placement.
+  A slot with a larger cgroup than authorized is not compatible (identical
+  interpretation to the native C++ pool). Scope and Coordinator authorization
+  are rechecked transactionally before actual launch of a queued intent.
   Each host has its own pool, local state/work/result volumes and GC/quota
   watchdog. Native workers have no network, cluster credentials, database
   access, shared writable Git repository or remote publication credentials.
