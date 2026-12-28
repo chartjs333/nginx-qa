@@ -214,6 +214,13 @@ class MergeGateTests(unittest.TestCase):
         self.assertEqual(self.gate()["error"],"INTEGRATION_SCOPE_AUTHORIZATION_REQUIRED")
         self.assertTrue(all(t["status"]=="available" for t in self.status()["tokens"]))
         self.assertEqual(self.status()["active_reviews"],[])
+        flow.retry_integration(self.store,self.project,self.sprint,"join")
+        self.assertEqual(self.gate()["phase"],"awaiting_verification")
+        self.assertTrue(self.step())
+        self.complete()
+        self.reviews()
+        self.assertTrue(self.step())
+        self.assertEqual(self.gate()["phase"],"dispatched")
 
     def test_octopus_parent_vector_is_exact_after_restart(self):
         from nginx_qa.managed_v3_publication import bundle_repo

@@ -31,7 +31,7 @@ def apply_repair(store,c,state,archive,domain,request,context=None):
     if existing:
         if existing["request_fingerprint"]!=fingerprint:
             error("IDEMPOTENCY_KEY_CONFLICT")
-        if context and domain["graph_revision"]!=existing["to_revision"]:
+        if context and domain["graph_revision"]<existing["to_revision"]:
             error("RECOVERY_CONFLICT")
         response={**existing["response"],"deduplicated":True}
         repair_id=existing["repair_id"]
@@ -119,7 +119,7 @@ def apply_repair(store,c,state,archive,domain,request,context=None):
         target=join["target_node_id"]
         old=_graph_revision(domain,context["graph_revision"])["definition"]
         old_target=_node(domain,context["graph_revision"],target)
-        new_target=_node(domain,domain["graph_revision"],target)
+        new_target=_node(domain,revision+1,target)
         if (join["target_graph_revision"]!=context["graph_revision"] or
             old_target.get("activation_policy","all_parents")!="all_parents" or new_target.get("activation_policy","all_parents")!="all_parents" or
             old_target.get("join_parent_order")!=new_target.get("join_parent_order") or
@@ -132,20 +132,39 @@ def apply_repair(store,c,state,archive,domain,request,context=None):
             adopted=ManagedContinuityRuntime._existing_repaired_join_effect(
                 state["project_id"],sprint,archive,context,to_revision=revision+1,correlation="v3-graph-repair")
             if adopted:
+                # A historical committed integration is adopted only with its
+                # real Git object, not merely an archived list of parent IDs.
+                integration=next((i for i in archive.get("integrations",[]) if i["integration_id"]==adopted[0]),None)
+                if integration and integration["status"]=="COMMITTED":
+                    from .managed_v3_publication import bundle_repo
+                    from .managed_git_safety import git
+                    head=integration["integration_commit"]
+                    try:
+                        _,artifact,tip=read_source(store,c,state,domain,head,[],1)
+                        with bundle_repo(store.artifacts/(artifact+".bundle"),head=tip,scratch=store.scratch) as (repo,_):
+                            raw=git(repo,"cat-file","-p",head).stdout.split(b"\n\n",1)[0]
+                        parents=[line[7:].decode("ascii") for line in raw.splitlines() if line.startswith(b"parent ")]
+                    except (ValueError,OSError):
+                        error("REPAIR_SOURCE_UNAVAILABLE")
+                    if parents!=[p["commit"] for p in integration["parents"]]:
+                        error("RECOVERY_CONFLICT")
                 # PREPARED integrations still reconcile through the native gate;
                 # committed legacy effects must not be recreated.
                 domain.setdefault("repair_join_effects",{})[repair_id]=list(adopted)
                 return response,repair_id
-        selected=ManagedContinuityRuntime._ready_tokens(domain,target)
-        if [t["token_id"] for t in selected]!=join["trigger_token_ids"]:
-            # A direct native repair may have already dispatched the join.
-            effects=domain.get("native_join_effects",[])
-            effect=next((e for e in effects if e["revision"]==revision+1 and e["target"]==target
-                         and e["tokens"]==join["trigger_token_ids"]),None)
-            if effect is None:
-                error("REPAIR_PATCH_CONFLICT")
+        # A direct native repair may have already dispatched this exact join,
+        # even if a later graph revision now exists.
+        effects=domain.get("native_join_effects",[])
+        effect=next((e for e in effects if e["revision"]==revision+1 and e["target"]==target
+                     and e["tokens"]==join["trigger_token_ids"]),None)
+        if effect:
             domain.setdefault("repair_join_effects",{})[repair_id]=effect["produced_record_ids"]
             return response,repair_id
+        if domain["graph_revision"]!=revision+1:
+            error("RECOVERY_CONFLICT")
+        selected=ManagedContinuityRuntime._ready_tokens(domain,target)
+        if [t["token_id"] for t in selected]!=join["trigger_token_ids"]:
+            error("REPAIR_PATCH_CONFLICT")
         # The scheduler re-materializes the repaired join from these exact
         # tokens. Divergent inputs still must pass the independent merge gate.
         domain["blockers"]=[b for b in domain["blockers"] if not (b.get("target")==target and b.get("tokens")==join["trigger_token_ids"])]

@@ -343,6 +343,13 @@ def _legacy_recovery_sources(state,control,mirror,artifacts):
     metadata,commits=[],set()
     pending=[r for r in state.get("recovery_records",[]) if r.get("status")=="pending" and r.get("action")=="APPLY_REPAIR"]
     commits.update(r["parameters"]["request"]["repair_source_commit"] for r in pending)
+    # Retain actual committed join objects for pending recovery adoption even
+    # if its old host checkout or historical parent checkout was collected.
+    repaired_vectors={(r["parameters"]["request"]["expected_revision"]+1,tuple(r["join_target"]["trigger_token_ids"]))
+                      for r in pending if r.get("join_target")}
+    commits.update(i["integration_commit"] for i in state.get("integrations",[])
+                   if i.get("status")=="COMMITTED" and i.get("integration_commit")
+                   and (i["target_graph_revision"],tuple(i["trigger_token_ids"])) in repaired_vectors)
     if state["status"]=="failed" and state.get("workflow") is None:
         known={a["attempt_id"]:a["status"] for a in state.get("import_attempts",[])}
         records=control.get("start_idempotency_records",[])
@@ -718,7 +725,9 @@ class RuntimeStore:
                          {l["lease_id"] for l in archived["branch_leases"]} ==
                          {l["lease_id"] for l in state["branch_leases"]}, "legacy archive lineage mismatch")
                 c.execute("INSERT INTO sprints VALUES(?,?,?,?,?)", (project, sprint, canonical(state), canonical(archived), sha))
-                if state["legacy_status"] == "active" or (state["legacy_status"]=="failed" and (archived.get("import_attempts") or archived.get("recovery_records"))):
+                if state["legacy_status"] == "active" or (state["legacy_status"]=="failed" and (
+                    any(a.get("status")=="running" for a in archived.get("import_attempts",[]))
+                    or any(r.get("status")=="pending" and r.get("action")=="RETRY_IMPORT" for r in archived.get("recovery_records",[])))):
                     c.execute("INSERT INTO v3_workflow_due(project,sprint) VALUES(?,?)",(project,sprint))
                 for w in state["workspaces"]:
                     if w["artifact"]:

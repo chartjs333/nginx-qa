@@ -301,14 +301,17 @@ def register_scope_api(host):
             source=verify_source(entry,payload["source"])
             repo,_=host.legacy_scope_source_repository(str(entry.get("git_address") or ""),source["repository_key"])
             from urllib.parse import quote
-            from .managed_git_safety import git,git_tempdir
+            from .managed_git_safety import git,git_tempdir,GitOperationFailed
             from .managed_runtime_v3 import MAX_BUNDLE
             with git_tempdir(prefix="v3-scope-source-") as isolated:
-                git(isolated,"init","--bare","--template=","--object-format="+("sha256" if len(source["commit"])==64 else "sha1"))
-                git(isolated,"fetch","--no-tags",str(repo),source["commit"]+":refs/heads/source")
-                git(isolated,"symbolic-ref","HEAD","refs/heads/source")
                 bundle=isolated/"source.bundle"
-                git(isolated,"bundle","create",str(bundle),"HEAD")
+                try:
+                    git(isolated,"init","--bare","--template=","--object-format="+("sha256" if len(source["commit"])==64 else "sha1"))
+                    git(isolated,"fetch","--no-tags",str(repo),source["commit"]+":refs/heads/source")
+                    git(isolated,"symbolic-ref","HEAD","refs/heads/source")
+                    git(isolated,"bundle","create",str(bundle),"HEAD")
+                except (GitOperationFailed,OSError) as exc:
+                    raise LegacyScopeControlError("SCOPE_SOURCE_UNAVAILABLE","Exact canonical source unavailable",status_code=409) from exc
                 if bundle.stat().st_size>MAX_BUNDLE:
                     raise HTTPException(413,{"error":"SCOPE_SOURCE_TOO_LARGE"})
                 staged=native_call("POST",project,sprint,"/source/"+quote(payload["assignment_id"],safe="")+"/"+source["commit"],

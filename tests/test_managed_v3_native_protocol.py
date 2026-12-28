@@ -215,7 +215,7 @@ class NativeProtocolTests(unittest.TestCase):
             self.assertEqual(c.execute("SELECT archive_json FROM sprints").fetchone()[0],canonical(self.archive))
 
     def test_private_notification_binding_and_exact_canonical_source(self):
-        from nginx_qa.decision_notifications import NotificationStore
+        from nginx_qa.decision_notifications import NotificationStore,NotificationWorker,EmailConfig,binding_matches
         from nginx_qa.decision_notification_runtime import notification_snapshot
         from nginx_qa.scope_workflow import request_list
         # Separate trusted canonical checkout, unrelated to the sprint tip.
@@ -251,10 +251,25 @@ class NativeProtocolTests(unittest.TestCase):
             outbox=NotificationStore(self.root/"notifications.db")
             outbox.initialize()
             notification=outbox.enqueue(snapshot)
-            expired=outbox.enqueue(snapshot,now=0)
-            self.assertEqual(expired,notification)
+            self.assertEqual(outbox.enqueue(snapshot,now=0),notification)
+            delivered=[]
+            class Provider:
+                def send(self,record):
+                    delivered.append(record)
+            config=EmailConfig(enabled=True,pending_decisions=True,database_path=outbox.path,
+                destination="operator@example.test",sender="notifications@example.test",public_base_url="https://qa.example.test")
+            worker=NotificationWorker(config,outbox,Provider())
+            self.assertEqual(worker.run_once(lambda record:binding_matches(record,snapshot))["status"],"delivered")
+            self.assertEqual(delivered[0]["notification_id"],notification["notification_id"])
+            notification=outbox.get(notification["notification_id"])
             decision={"action":"validate","request_id":rid,"payload":cas,"notification":notification}
             self.assertEqual(api.post(base+"/decision",json=decision).status_code,401)
+            stale={**notification,"binding":{**notification["binding"],"execution_revision":999}}
+            self.assertEqual(api.post(base+"/decision",json={**decision,"notification":stale},headers=operator).status_code,409)
+            expired_store=NotificationStore(self.root/"expired.db")
+            expired_store.initialize()
+            expired=expired_store.enqueue(snapshot,now=0)
+            self.assertEqual(api.post(base+"/decision",json={**decision,"notification":expired},headers=operator).status_code,410)
             validation=api.post(base+"/decision",json=decision,headers=operator)
             self.assertEqual(validation.status_code,200,validation.text)
             approve={**cas,"action":"approve","idempotency_key":"email-approve","validation_id":validation.json()["validation_id"]}

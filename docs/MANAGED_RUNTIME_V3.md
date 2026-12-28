@@ -526,6 +526,9 @@ native effect commits, with exact occurrence/assignment/delivery-event or
 integration/workspace IDs (or a new divergence context/event). A divergent
 multi-parent merge preserves the complete ordered parent vector, including
 duplicate parents, and still requires independent verification and review.
+Already committed legacy join adoption verifies the actual immutable commit's
+direct parent vector; older archives with missing objects require exact
+operator source staging before adoption.
 A graph repair cannot remove or replace an actor governed by an existing scope
 amendment. New source bundles can be explicitly staged by an operator:
 
@@ -537,7 +540,8 @@ python -m nginx_qa.managed_runtime_v3 stage-import-plan PROJECT SPRINT ATTEMPT -
 ```
 
 Source staging verifies descent from the frozen workspace source (or the
-exact separately pinned manifest commit during failed import), scans the
+exact separately pinned manifest/require-exact-head commit during failed
+import, or an exact pinned legacy repair source/committed integration), scans the
 whole bundle and retains it through backup and artifact collection. Stage the
 exact object(s) first, then supply a historical heads file if required. It does
 not make an arbitrary network request on behalf of an executor.

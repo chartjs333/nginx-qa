@@ -3,7 +3,7 @@ from copy import deepcopy
 import hashlib
 import sqlite3
 
-from .managed_continuity import _stable_id, _graph_revision, ManagedContinuityError
+from .managed_continuity import _stable_id, _graph_revision, _node, ManagedContinuityError
 from .managed_import import managed_schema_errors
 from .managed_runtime_v3 import _require
 from .managed_v3_workflow import create_assignment, now, record, _bundle_at_commit, save
@@ -34,6 +34,13 @@ def _entry_heads(archive,domain):
         else:
             heads[node["id"]]=policy.get("expected_branch_head")
     return heads
+
+
+def _exact_head_policy(domain,node):
+    definition=_graph_revision(domain,1)["definition"]
+    workspace=_node(domain,1,node)["workspace"]
+    policy=workspace.get("git") or definition["git"]
+    return workspace["access"]=="write" and policy["existing_branch_policy"]=="require_exact_head"
 
 
 def _generation(archive,domain,attempt):
@@ -86,8 +93,9 @@ def stage_plan(store,project,sprint,attempt_id,heads):
             _require(isinstance(head,str) and len(head)==len(source) and all(x in "0123456789abcdef" for x in head)
                      and expected[node] in (None,head),"IMPORT_RECOVERY_PLAN_CONFLICT")
             _,artifact,tip=read_source(store,c,state,domain,head,[],1)
-            with bundle_repo(store.artifacts/(artifact+".bundle"),head=tip,scratch=store.scratch) as (repo,_):
-                git(repo,"merge-base","--is-ancestor",source,head)
+            if not _exact_head_policy(domain,node):
+                with bundle_repo(store.artifacts/(artifact+".bundle"),head=tip,scratch=store.scratch) as (repo,_):
+                    git(repo,"merge-base","--is-ancestor",source,head)
         plan={"attempt_id":attempt_id,"generation":_generation(archive,domain,attempt),"source_commit":source,
               "plans":[{"node_id":node,"initial_head_commit":heads[node]} for node in expected]}
         existing=[p for p in state.get("import_recovery",[])+domain.get("native_import_plans",[]) if p["attempt_id"]==attempt_id]
@@ -122,6 +130,7 @@ def retry_import(store,c,state,archive,domain,context,request,policies):
     attempts.append({**deepcopy(parent),"attempt_id":child_id,"idempotency_key":key,"status":"running",
         "phase":"VALIDATE","recovery_of_attempt_id":parent_id,"recovery_generation":pinned["generation"]+1,
         "prepared_artifact_ids":[],"activation_response":None,"created_at":now(),"updated_at":now()})
+    attempts[-1].pop("recovery_error_code",None)
     domain.setdefault("native_import_plans",[]).append({**deepcopy(pinned),"attempt_id":child_id,"generation":pinned["generation"]+1})
     return [child_id]
 
@@ -154,8 +163,11 @@ def _activate(store,c,state,archive,domain,child,pinned,policies):
         head=plan["initial_head_commit"]
         _,artifact,_=read_source(store,c,state,domain,head,[],1)
         artifact,head=_bundle_at_commit(store,artifact,head)
-        with bundle_repo(store.artifacts/(artifact+".bundle"),head=head,scratch=store.scratch) as (repo,_):
-            git(repo,"merge-base","--is-ancestor",source,head)
+        expected=_entry_heads(archive,domain)[node]
+        _require(expected in (None,head),"IMPORT_RECOVERY_PLAN_CONFLICT")
+        if not _exact_head_policy(domain,node):
+            with bundle_repo(store.artifacts/(artifact+".bundle"),head=head,scratch=store.scratch) as (repo,_):
+                git(repo,"merge-base","--is-ancestor",source,head)
         occurrence=managed_occurrence_id(state["sprint_id"],1,node,1,[])
         aid=create_assignment(store,c,state,archive,domain,node_id=node,occurrence=occurrence,revision=1,
             source_kind="sprint_source",result_keys=[],artifact=artifact,head=head,policy=policies.get(node))
@@ -170,6 +182,7 @@ def _activate(store,c,state,archive,domain,child,pinned,policies):
             "generation":1,"activation_policy":"entry","trigger_token_ids":[],"state":"active",
             "assignment_ids":[aid],"created_at":now(),"completed_at":None})
         assignments.append(aid)
+    child.pop("recovery_error_code",None)
     child.update(status="succeeded",phase="ACTIVATE",
         prepared_artifact_ids=[a["workspace_id"] for a in state["assignments"]],
         activation_response={"sprint_id":state["sprint_id"],"assignment_ids":assignments,"runtime_kind":"native-isolated-pool"},

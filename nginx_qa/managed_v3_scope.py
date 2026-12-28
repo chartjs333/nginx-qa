@@ -150,9 +150,19 @@ def stage_source(store,project,sprint,bundle):
         # Older packages may have pinned the manifest at a separate commit.
         # Accept that exact immutable object, not an arbitrary unrelated tip.
         with bundle_repo(bundle,scratch=store.scratch) as (repo,tip):
-            manifest_commit=archive.get("identity",{}).get("commit")
-            separate_manifest=tip==manifest_commit and state["legacy_status"]=="failed"
-        artifact,head=install_bundle(store,bundle,source_commit=None if separate_manifest else anchor)
+            exact=set()
+            if state["legacy_status"]=="failed" and archive.get("workflow") is None:
+                from .managed_v3_import_recovery import _entry_heads,_exact_head_policy
+                exact.add(archive.get("identity",{}).get("commit"))
+                exact.update(head for node,head in _entry_heads(archive,domain).items() if _exact_head_policy(domain,node))
+            pending=[r for r in archive.get("recovery_records",[]) if r.get("status")=="pending" and r.get("action")=="APPLY_REPAIR"]
+            exact.update(r["parameters"]["request"]["repair_source_commit"] for r in pending)
+            vectors={(r["parameters"]["request"]["expected_revision"]+1,tuple(r["join_target"]["trigger_token_ids"]))
+                     for r in pending if r.get("join_target")}
+            exact.update(i.get("integration_commit") for i in archive.get("integrations",[]) if i.get("status")=="COMMITTED"
+                         and (i["target_graph_revision"],tuple(i["trigger_token_ids"])) in vectors)
+            separate_pinned=tip in exact
+        artifact,head=install_bundle(store,bundle,source_commit=None if separate_pinned else anchor)
         item={"artifact":artifact,"head":head}
         sources=domain.setdefault("source_artifacts",[])
         replay=item in sources

@@ -329,8 +329,12 @@ class NativeImportRecoveryTests(unittest.TestCase):
         self.exercise_retry(old=True)
     def test_old_resume_requires_explicit_frozen_heads(self):
         self.exercise_retry(old=True,resume=True)
+    def test_old_exact_head_policy_does_not_infer_ancestry(self):
+        self.exercise_retry(old=True,exact=True)
+    def test_old_running_attempt_without_plan_fails_atomically_then_retries(self):
+        self.exercise_retry(old=True,running=True)
 
-    def exercise_retry(self,old=False,resume=False):
+    def exercise_retry(self,old=False,resume=False,exact=False,running=False):
         import hashlib
         import tempfile
         from nginx_qa.managed_git_safety import git,git_env
@@ -343,11 +347,20 @@ class NativeImportRecoveryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as name:
             root=Path(name);repo=root/"repo";repo.mkdir()
             git(repo,"init","--initial-branch=base","--template=")
+            exact_head=None
+            if exact:
+                git(repo,"commit","--allow-empty","-m","historical assigned branch",env=dict(git_env(),GIT_AUTHOR_NAME="QA",GIT_AUTHOR_EMAIL="qa@example.invalid",GIT_COMMITTER_NAME="QA",GIT_COMMITTER_EMAIL="qa@example.invalid"))
+                exact_head=git(repo,"rev-parse","HEAD").stdout.decode().strip()
+                exact_bundle=root/"exact.bundle"
+                git(repo,"bundle","create",str(exact_bundle),"HEAD")
+                git(repo,"checkout","--orphan","source")
             service=b"print('managed')\n"
             (repo/"service.py").write_bytes(service)
             manifest=legacy.ManagedImportFixture.manifest_fixture(hashlib.sha256(service).hexdigest())
             if resume:
                 manifest["git"]["existing_branch_policy"]="resume"
+            if exact:
+                manifest["git"].update(existing_branch_policy="require_exact_head",expected_branch_head=exact_head)
             raw=json.dumps(manifest).encode()
             (repo/"manifest.json").write_bytes(raw)
             git(repo,"add",".")
@@ -377,30 +390,44 @@ class NativeImportRecoveryTests(unittest.TestCase):
             if old:
                 state.pop("import_recovery")
                 state.pop("source_artifacts")
+            if running:
+                archive["import_attempts"][0]["status"]="running"
             with store.connect() as c:
                 c.execute("INSERT INTO packages VALUES(?)",("fixture",))
                 c.execute("INSERT INTO sprints VALUES(?,?,?,?,?)",("project","sprint",canonical(state),canonical(archive),"fixture"))
+            if running:
+                # A package from before plan pinning contains a durable
+                # running attempt but no Git artifacts or due-index row.
+                reopened=RuntimeStore(store.root,store.artifacts)
+                self.assertTrue(reconcile_one(reopened,"project","sprint",{}))
+                with reopened.connect() as c:
+                    st,_,dom=load(c,"project","sprint")
+                    self.assertEqual(st["assignments"],[])
+                    self.assertEqual(dom["import_attempts"][0]["recovery_error_code"],"IMPORT_RECOVERY_SOURCE_REQUIRED")
+                    context=dom["coordinator_contexts"][-1]
             request={"action":"RETRY_IMPORT","idempotency_key":"retry-one",
                      "parameters":{"failed_attempt_id":"parent","recovery_idempotency_key":"child-one"}}
             wrong={**request,"parameters":{**request["parameters"],"failed_attempt_id":"unknown"}}
             with self.assertRaises(ValueError):
-                submit_coordinator(store,"project","sprint","retry-context","coordinator",wrong,{})
+                submit_coordinator(store,"project","sprint",context["context_id"],"coordinator",wrong,{})
             self.assertEqual(store.state("project","sprint")["state"],state)
             if old:
                 from nginx_qa.managed_v3_scope import stage_source
                 from nginx_qa.managed_v3_import_recovery import stage_plan
                 if resume:
                     with self.assertRaisesRegex(ManagedContinuityError,"IMPORT_RECOVERY_PLAN_REQUIRED"):
-                        submit_coordinator(store,"project","sprint","retry-context","coordinator",request,{})
+                        submit_coordinator(store,"project","sprint",context["context_id"],"coordinator",request,{})
                 stage_source(store,"project","sprint",bundle)
+                if exact:
+                    stage_source(store,"project","sprint",exact_bundle)
                 if resume:
                     with self.assertRaises(ValueError):
                         stage_plan(store,"project","sprint","parent",{"build":"0"*40})
                     self.assertFalse(stage_plan(store,"project","sprint","parent",{"build":head})["deduplicated"])
                     self.assertTrue(stage_plan(store,"project","sprint","parent",{"build":head})["deduplicated"])
-            result=submit_coordinator(store,"project","sprint","retry-context","coordinator",request,{})
+            result=submit_coordinator(store,"project","sprint",context["context_id"],"coordinator",request,{})
             self.assertEqual(result["status"],"RECOVERY_COMPLETED")
-            self.assertTrue(submit_coordinator(store,"project","sprint","retry-context","coordinator",request,{})["deduplicated"])
+            self.assertTrue(submit_coordinator(store,"project","sprint",context["context_id"],"coordinator",request,{})["deduplicated"])
             # A crash/restart between the child receipt and activation is a
             # normal recovery state. Inject unavailable artifact during the
             # first activation and restore it before retrying the child.
@@ -432,3 +459,6 @@ class NativeImportRecoveryTests(unittest.TestCase):
                 self.assertEqual(domain["graph_revision"],2)
                 self.assertEqual(len(current["branch_leases"]),1)
                 self.assertEqual(len(domain["import_attempts"]),3)
+                if exact:
+                    self.assertEqual(current["assignments"][0]["initial_head_commit"],exact_head)
+                    self.assertEqual(current["assignments"][0]["source_commit"],head)

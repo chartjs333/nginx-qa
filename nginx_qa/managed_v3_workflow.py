@@ -1108,7 +1108,9 @@ def reconcile(store,config,result_root,*,limit=16):
         try:
             progress+=int(reconcile_one(store,project,sprint,policies,config.get("integration")))
         except (ValueError,OSError,RuntimeError) as exc:
-            error="WORKFLOW_RECONCILIATION_FAILED"
+            code=getattr(exc,"code",None)
+            error=code if code in {"IMPORT_RECOVERY_PLAN_REQUIRED","IMPORT_RECOVERY_SOURCE_REQUIRED","RECOVERY_CONFLICT",
+                                   "REPAIR_SOURCE_UNAVAILABLE","REPAIR_SCOPE_AUTHORIZATION_REQUIRED"} else "WORKFLOW_RECONCILIATION_FAILED"
         except Exception as exc:
             import sqlite3
             if not isinstance(exc,sqlite3.IntegrityError):
