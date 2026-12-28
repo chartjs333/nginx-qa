@@ -31,6 +31,10 @@ def main():
     fixture.setUp()
     try:
         fixture.manifest["git_address"]="https://"+fixture.canonical_remote+".git"
+        (fixture.source/"settings.json").write_text('{"left":0,"right":0}\n')
+        fixture.git("add","settings.json",cwd=fixture.source)
+        fixture.git("commit","-m","base JSON",cwd=fixture.source)
+        fixture.git("push",str(fixture.remote),"main",cwd=fixture.source)
         fixture.parallel_graph()
         store,sprint,initial=fixture.migrate()
         project=fixture.project_id
@@ -45,7 +49,7 @@ def main():
             def status():
                 return cli("workflow-status",project,sprint)
             for a in initial["assignments"]:
-                bundle,_=fixture.result_bundle(store,sprint,a["assignment_id"],change=a["node_id"]+"\n")
+                bundle,_=fixture.result_bundle(store,sprint,a["assignment_id"],change=('{"left":1,"right":0}\n' if a["node_id"]=="build" else '{"left":0,"right":2}\n'),filename="settings.json")
                 target=root/"result.bundle";shutil.copyfile(bundle,target);target.chmod(0o644)
                 compose("run","--rm","-T","--no-deps","-v",str(target)+":/result.bundle:ro",
                         "managed-v3","submit-result",project,sprint,a["assignment_id"],"DONE","--bundle","/result.bundle")

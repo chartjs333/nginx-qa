@@ -1,1 +1,1 @@
-{"nodes": {}, "outcomes": {}, "integration": {}}
+{"nodes": {}, "outcomes": {}, "integration": {"resolver": {"job": "merge-resolve-json", "port": 18081, "health_path": "/health", "cpu_percent": 50, "memory_bytes": 268435456, "process_count": 32, "wall_time_seconds": 120, "max_attempts": 1, "startup_seconds": 60, "backoff_seconds": 0}}}

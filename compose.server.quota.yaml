@@ -1,0 +1,33 @@
+# Production overlay: two separately mounted, bounded persistent XFS filesystems.
+# Prepare/qualify the host mounts before starting a *new* deployment.
+# Never replace existing data volumes without a verified migration/backup.
+services:
+  managed-v3-gc:
+    environment:
+      NGINX_QA_REQUIRE_BOUNDED_FILESYSTEM: "1"
+
+volumes:
+  executor-a-work:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: "${NGINX_QA_SLOT_A_MOUNT:?set dedicated slot A filesystem}/work"
+  executor-a-results:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: "${NGINX_QA_SLOT_A_MOUNT:?set dedicated slot A filesystem}/results"
+  executor-b-work:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: "${NGINX_QA_SLOT_B_MOUNT:?set dedicated slot B filesystem}/work"
+  executor-b-results:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: "${NGINX_QA_SLOT_B_MOUNT:?set dedicated slot B filesystem}/results"

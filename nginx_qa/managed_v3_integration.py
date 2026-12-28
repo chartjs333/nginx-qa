@@ -56,7 +56,7 @@ def conflict_seed(store, inputs):
             return install_bundle(store,path,source_commit=head)
 
 
-def open_gate(c,state,domain,target,selected,inputs,artifact,head,*,conflict=False):
+def open_gate(c,state,domain,target,selected,inputs,artifact,head,*,conflict=False,manual=False):
     from .managed_v3_workflow import save
     _require(not active_amendment(domain.get("scope_control") or {}),
              "active scope amendment requires explicit integration authorization")
@@ -67,7 +67,7 @@ def open_gate(c,state,domain,target,selected,inputs,artifact,head,*,conflict=Fal
     gate={"id":iid,"target":target,"revision":domain["graph_revision"],
           "tokens":[t["token_id"] for t in selected],"parents":[h for _,h in inputs],
           "artifact":artifact,"head":head,"phase":"awaiting_resolution" if conflict else "awaiting_verification",
-          "seed":head if conflict else None,"assignment":None,"resolver_job":None,"verifier_job":None}
+          "seed":head if conflict else None,"conflict_resolution":conflict or manual,"assignment":None,"resolver_job":None,"verifier_job":None}
     gates.append(gate)
     save(c,state,domain,{"kind":"MERGE_GATE_OPENED","integration":iid,"phase":gate["phase"]})
     return gate
@@ -142,15 +142,44 @@ def progress_gate(store,c,state,archive,domain,policies,config):
 
 
 def verify_candidate(store,gate,artifact,head):
-    with bundle_repo(store.artifacts/(artifact+".bundle"),head=head,scratch=store.scratch) as (repo,_):
+    path=store.artifacts/(artifact+".bundle")
+    _require(file_digest(path)==artifact,"integration candidate digest mismatch")
+    with bundle_repo(path,head=head,scratch=store.scratch) as (repo,_):
         for parent in gate["parents"]:
             git(repo,"merge-base","--is-ancestor",parent,head)
         # Avoid accepting a committed conflict-marker snapshot as resolution.
         # This conservative text heuristic supplements (never replaces) the
         # independent native verifier and both reviews.
-        if gate["seed"]:
+        if gate.get("seed") or gate.get("conflict_resolution"):
             marker=git(repo,"grep","-I","-E","^(<{7} |>{7} |\\|{7} )",head,"--",allowed=(0,1))
             _require(marker.returncode==1,"unresolved conflict markers remain")
+
+
+
+def require_acceptance(store,c,state,domain,gate):
+    from .managed_v3_workflow import record
+    generation=gate["verification_generation"]
+    row=c.execute("SELECT assignment,phase,snapshot_json FROM attempts WHERE generation=? AND project=? AND sprint=?",
+                  (generation,state["project_id"],state["sprint_id"])).fetchone()
+    _require(row is not None and row[1]=="completed" and row[0]==gate["assignment"],
+             "merge verification native receipt missing")
+    result=c.execute("SELECT head,generation FROM v3_results WHERE project=? AND sprint=? AND assignment=?",
+                     (state["project_id"],state["sprint_id"],row[0])).fetchone()
+    _require(result is not None and tuple(result)==(gate["head"],generation),"merge verification result mismatch")
+    receipt=record(domain["result_receipts"],"result_key",gate["verification_result"])
+    _require(receipt["assignment_id"]==row[0] and receipt["result_commit"]==gate["head"] and
+             receipt.get("internal_role")=="verifier" and receipt.get("generation")==generation,
+             "merge verification receipt identity mismatch")
+    reviews=[record(domain["review_assignments"],"assignment_id",rid) for rid in gate["review_ids"]]
+    _require(len(reviews)==2 and len({r["reviewer_id"] for r in reviews})==2 and
+             len({r["reviewer_phone"] for r in reviews})==2,"merge approval quorum mismatch")
+    for r in reviews:
+        durable=record(domain["reviews"],"assignment_id",r["assignment_id"])
+        _require(r["result_key"]==receipt["result_key"] and r["result_commit"]==gate["head"] and
+                 r["source_assignment_id"]==row[0] and r["status"]=="decided" and
+                 r["decision"]==durable["decision"]=="APPROVE" and durable["result_key"]==receipt["result_key"],
+                 "merge review receipt mismatch")
+    verify_candidate(store,gate,gate["artifact"],gate["head"])
 
 
 def internal_result(store,c,state,archive,domain,a,outcome,*,bundle,result_root,expected_head,request_fingerprint):
@@ -188,7 +217,7 @@ def internal_result(store,c,state,archive,domain,a,outcome,*,bundle,result_root,
     else:
         _require(head==gate["head"],"verifier changed candidate commit")
         reviewers=_graph_revision(domain,gate["revision"])["definition"]["execution"]["reviewers"]
-        _require(len(reviewers)==2 and len({r["id"] for r in reviewers})==2,"two distinct reviewers required")
+        _require(len(reviewers)==2 and len({r["id"] for r in reviewers})==2 and len({r["phone"] for r in reviewers})==2,"two distinct reviewers required")
         for index,reviewer in enumerate(reviewers,1):
             domain["review_assignments"].append({"assignment_id":_stable_id("review",key,index,compact=True),
                 "source_assignment_id":a["assignment_id"],"result_key":key,"result_commit":head,

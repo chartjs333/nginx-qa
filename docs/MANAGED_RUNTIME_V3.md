@@ -609,9 +609,14 @@ rejected reviews and unavailable configuration are fail-closed. A manual
 resolution also passes the same gate. Conflicted frozen legacy/octopus merges
 remain operator-resolved, rather than silently selecting a parent. Historical
 merges already consumed before this release are not retroactively reverified.
-There is no implicit AI/model API or generic semantic conflict solver: the
-operator must install an appropriate resolver and test executable. The CI-only
-native fixture is not a general-purpose production resolver.
+The default separately allowlisted `merge-resolve-json` agent automatically
+merges noncompeting changes to tracked JSON objects (including nested keys)
+using Git's stage 1/2/3 blobs. It refuses conflicting scalar/list changes,
+renames, binary/non-JSON files, duplicate keys and noninteger numbers rather
+than guessing. It does not call an AI/model API. An operator can replace it
+with an appropriate semantic resolver for the project. A project-specific
+independent verifier remains required; the CI-only verifier is not a
+general-purpose production verifier.
 
 Configure `deploy/server/managed-workflow/workflow.json` (or the mounted
 operator policy). Example:
@@ -621,7 +626,7 @@ operator policy). Example:
   "nodes": {},
   "outcomes": {},
   "integration": {
-    "resolver": {"job":"merge-resolve", "port":18081, "health_path":"/health",
+    "resolver": {"job":"merge-resolve-json", "port":18081, "health_path":"/health",
       "cpu_percent":50, "memory_bytes":268435456, "process_count":32,
       "wall_time_seconds":120,"max_attempts":1,"startup_seconds":60,"backoff_seconds":0},
     "verifier": {"job":"merge-test", "port":18082, "health_path":"/health",
@@ -631,7 +636,8 @@ operator policy). Example:
 }
 ```
 
-Both commands must be separately registered in the native immutable job
+The built-in JSON resolver is registered by default; any replaced resolver
+and the verifier must be separately registered in the native trusted job
 allowlist, implement their health endpoint and terminate successfully only
 when their work passes. The verifier runs the repository's actual required
 tests; a mere exit-zero executable is not a meaningful verification policy.
@@ -660,25 +666,47 @@ Referenced history and publication artifacts are never expired automatically.
 | NGINX_QA_STORAGE_RESERVE_BYTES | 256 MiB free disk reserve |
 | NGINX_QA_WORKSPACE_GC_DELAY_SECONDS | 600 seconds |
 | NGINX_QA_ARTIFACT_ORPHAN_GRACE_SECONDS | 86400 seconds |
-| NGINX_QA_REQUIRE_BOUNDED_FILESYSTEM | 0; 1 refuses admission unless work/result filesystems report capacity within slot budget |
+| NGINX_QA_REQUIRE_BOUNDED_FILESYSTEM | 0; 1 refuses admission unless work/result share one dedicated filesystem per slot, distinct slots, capacity within slot budget |
 
 A 2 GiB per-file RLIMIT_FSIZE is also enforced inside workers. Logical and
 allocated byte accounting is conservative; the watchdog stops tracked
 overbudget native generations and refuses new dispatch if the last sample is
 unhealthy or over 15 seconds old. **Sampled limits are not kernel-enforced
-aggregate disk quotas:** for production configure and qualify dedicated
-size-limited filesystems or host project quotas for both work and result
-volumes and enforce the combined slot budget and per-generation quota.
-The strict bounded-filesystem option is an additional admission check, not a
-substitute for those host controls. Artifact history requires external capacity
+aggregate disk quotas:** for production use the supplied `compose.server.quota.yaml` overlay with one
+dedicated, size-limited persistent XFS filesystem per slot, mounted with
+user-quota enforcement. Each generation has a separate unprivileged UID;
+the host helper configures default hard block and inode limits and proves
+actual EDQUOT on aggregate multi-file allocations and inode creation under
+unprivileged UIDs.
+It requires a fresh empty XFS mount and never formats or migrates a disk:
+
+```bash
+sudo bash tools/configure_managed_xfs_quota.sh --confirm-empty /mnt/qa-slot-a --limit-mib 2048 100000
+sudo bash tools/configure_managed_xfs_quota.sh --confirm-empty /mnt/qa-slot-b --limit-mib 2048 100000
+export NGINX_QA_SLOT_A_MOUNT=/mnt/qa-slot-a
+export NGINX_QA_SLOT_B_MOUNT=/mnt/qa-slot-b
+docker compose --env-file .env.server -f compose.server.yaml -f compose.server.quota.yaml up -d
+```
+
+The overlay forces strict admission: both directories of a slot must be on
+the same bounded filesystem and the two slot filesystems must be distinct.
+Provision the mountpoints separately and persist their mounts across host
+restart; never change an existing deployment's volumes without a backup and
+verified transfer. Host quota enforcement must be independently qualified;
+the status file alone cannot prove user-quota settings. CI runs
+`tools/smoke_managed_xfs_quota.sh` against two newly allocated loopback XFS
+filesystems; a missing kernel quota or incorrect EDQUOT fails qualification. 
+Artifact history requires external capacity
 planning and backup retention; failed unarchived work requires operator triage.
-Do not delete directories manually while native processes are active.
+Do not delete directories manually while native processes are active. The
+existing finite monotonic UID range per executor is not recycled by GC;
+plan a fenced executor replacement before `workspace_exhausted`.
 
 Qualification: `tests.test_managed_v3_merge_gate` exercises the Git/SQLite
 contract with explicit native receipt fixtures; `tests.test_managed_v3_storage`
 exercises real accounting/admission, digest-based orphan collection and
 symlink-safe traversal. `tools.smoke_managed_merge_p0` runs the real separate
 native jobs in Docker with a conflicting two-parent fixture, review quorum,
-archive-before-deletion and executor restart. These are additive to the full
+archive-before-deletion and executor restart, using the actual built-in structural resolver. These are additive to the full
 Windows/Linux discovery matrix; production quota-backed volumes and real
 project-specific resolver/verifier policies must be separately qualified.

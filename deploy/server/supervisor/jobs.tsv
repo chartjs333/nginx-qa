@@ -1,2 +1,3 @@
 # Trusted operator allowlist. TAB-separated: job-id, max-attempts, /jobs/executable, optional arguments.
-# Empty by default: no executable may be launched until explicitly configured.
+# Only the reviewed built-in structural resolver is enabled by default.
+merge-resolve-json	1	/jobs/merge-resolver.py

@@ -483,11 +483,12 @@ def schedule_join(store,c,state,archive,domain,*,target,selected,inputs,artifact
     ids=[t["token_id"] for t in selected]
     divergent=len({head for _,head in inputs})>1
     if divergent:
-        from .managed_v3_integration import gate_id
+        from .managed_v3_integration import gate_id, require_acceptance
         gate=record(domain.get("merge_gates",[]),"id",gate_id(state,domain,target,selected))
         _require(gate["phase"]=="accepted" and gate["tokens"]==ids and gate["head"]==head
                  and gate["artifact"]==artifact and gate.get("verification_generation") and
                  len(gate.get("review_ids",[]))==2,"integration has no verified approval gate")
+        require_acceptance(store,c,state,domain,gate)
         gate["phase"]="dispatched"
     occurrences=domain["workflow"]["occurrences"]
     generation=max((o["generation"] for o in occurrences if o["node_id"]==target),default=0)+1
@@ -800,9 +801,13 @@ def reconcile_one(store,project,sprint,policies,integration=None):
                 artifact,head=merge_inputs(store,inputs,frozen=frozen)
             except ValueError as exc:
                 if str(exc)=="INTEGRATION_CONFLICT" and len(inputs)==2 and not frozen:
-                    artifact,head=conflict_seed(store,inputs)
-                    open_gate(c,state,domain,target,selected,inputs,artifact,head,conflict=True)
-                    return True
+                    try:
+                        artifact,head=conflict_seed(store,inputs)
+                    except (ValueError,OSError):
+                        pass  # preserve both tokens for explicit operator resolution
+                    else:
+                        open_gate(c,state,domain,target,selected,inputs,artifact,head,conflict=True)
+                        return True
                 # A durable explicit blocker, never consume tokens or discard
                 # a parent result on Git conflict or unavailable artifact.
                 reason=str(exc) if str(exc) in {"INTEGRATION_CONFLICT","JOIN_COMMIT_DIVERGENCE","INTEGRATION_SCOPE_AUTHORIZATION_REQUIRED"} else "INTEGRATION_ARTIFACT_UNAVAILABLE"
@@ -866,7 +871,8 @@ def resolve_integration(store,project,sprint,target,bundle,*,policy=None):
             save(c,state,domain,{"kind":"MERGE_RESOLUTION_PROPOSED","integration":gate["id"]})
         else:
             domain["blockers"].remove(blockers[0])
-            open_gate(c,state,domain,target,selected,inputs,artifact,head)
+            gate=open_gate(c,state,domain,target,selected,inputs,artifact,head,manual=True)
+            verify_candidate(store,gate,artifact,head)
         return {"integration_head":head,"verification_required":True}
 
 

@@ -9,7 +9,7 @@ RUN g++ -std=c++17 -O2 -Wall -Wextra -Werror -pedantic -D_FORTIFY_SOURCE=2 \
     -static-libstdc++ -static-libgcc managed_pool.cpp -o /managed-pool
 
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/* \
+RUN apt-get update && apt-get install -y --no-install-recommends git python3 && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 qa-control \
     && groupadd --gid 10002 qa-worker \
     && useradd --uid 10002 --gid 10002 --no-create-home --home-dir /work --shell /usr/sbin/nologin qa-worker \

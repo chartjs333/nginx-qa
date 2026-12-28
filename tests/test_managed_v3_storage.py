@@ -78,6 +78,10 @@ class StorageTests(unittest.TestCase):
             self.assertFalse(result["ready"])
             self.assertFalse(result["slots"]["slot-a"]["ready"])
             self.assertTrue(result["slots"]["slot-b"]["ready"])
+            with patch.dict(os.environ,{"NGINX_QA_REQUIRE_BOUNDED_FILESYSTEM":"1"}):
+                # An ordinary shared filesystem never passes strict admission,
+                # even if its reported capacity happens to fit the budget.
+                self.assertFalse(quota_snapshot(self.store.root,roots,results)["ready"])
 
 
 if __name__=="__main__":

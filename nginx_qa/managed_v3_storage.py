@@ -258,6 +258,10 @@ def quota_snapshot(root,work,results, *, stop=None):
         active={g for (g,) in c.execute("SELECT generation FROM attempts WHERE phase NOT IN ('completed','failed','stopped')")}
     info={}
     stop_ids=set()
+    strict=setting("NGINX_QA_REQUIRE_BOUNDED_FILESYSTEM",0,0,1)
+    devices={slot:(work[slot].stat().st_dev,results[slot].stat().st_dev) for slot in SLOTS}
+    bounded_layout=(all(a==b for a,b in devices.values()) and
+                    len({a for a,_ in devices.values()})==len(SLOTS))
     for slot in SLOTS:
         used=0
         generations={}
@@ -288,8 +292,7 @@ def quota_snapshot(root,work,results, *, stop=None):
         # Opt-in strict admission requires a filesystem that actually reports
         # a bounded capacity. This is conservative; it does not configure host
         # project quotas or assert hard per-generation isolation.
-        strict=setting("NGINX_QA_REQUIRE_BOUNDED_FILESYSTEM",0,0,1)
-        if strict and any(d.total>per_slot for d in disks):
+        if strict and (not bounded_layout or any(d.total>per_slot for d in disks)):
             healthy=False
             stop_ids.update(g for g in generations if g in active)
         if used>=per_slot or free<reserve:

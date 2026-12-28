@@ -84,7 +84,7 @@ jobs:
           gcc -std=c11 -Wall -Wextra -Werror -O2 -static tests/native_pool_probe.c -o deploy/server/supervisor/jobs/pool-probe
           chmod 755 deploy/server/supervisor/jobs/pool-probe
           printf 'pool-escape\t3\t/jobs/pool-probe\tescape\npool-isolate\t3\t/jobs/pool-probe\tisolate\npool-fail-once\t3\t/jobs/pool-probe\tfail-once\npool-unhealthy\t3\t/jobs/pool-probe\tunhealthy\npool-cpu\t3\t/jobs/pool-probe\tcpu\npool-ram\t3\t/jobs/pool-probe\tram\npool-v3\t3\t/jobs/pool-probe\tv3\npool-v3-complete\t3\t/jobs/pool-probe\tv3-complete\n' >> deploy/server/supervisor/jobs.tsv
-          printf 'pool-merge-resolver\t3\t/jobs/pool-probe\tmerge-resolver\npool-merge-verifier\t3\t/jobs/pool-probe\tmerge-verifier\n' >> deploy/server/supervisor/jobs.tsv
+          printf 'pool-merge-resolver\t1\t/jobs/merge-resolver.py\npool-merge-verifier\t3\t/jobs/pool-probe\tmerge-verifier\n' >> deploy/server/supervisor/jobs.tsv
           python - <<'PYCI'
           import json
           from pathlib import Path

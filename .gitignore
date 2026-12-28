@@ -53,3 +53,4 @@ Thumbs.db
 # Operator-installed native supervisor jobs are deployment data.
 /deploy/server/supervisor/jobs/*
 !/deploy/server/supervisor/jobs/README.md
+!/deploy/server/supervisor/jobs/merge-resolver.py
