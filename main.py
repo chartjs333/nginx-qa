@@ -39881,6 +39881,8 @@ import sys as _scope_api_sys
 register_scope_api(_scope_api_sys.modules[__name__])
 from nginx_qa.prompt_archive_api import register_prompt_archive_api
 register_prompt_archive_api(_scope_api_sys.modules[__name__])
+from nginx_qa.temporal_twin_api import register_temporal_twin_api
+register_temporal_twin_api(_scope_api_sys.modules[__name__])
 
 
 if __name__ == "__main__":

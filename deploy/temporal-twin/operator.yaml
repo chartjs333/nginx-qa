@@ -1,0 +1,102 @@
+# Apply in a dedicated restricted namespace, after installing the CRD.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: temporal-twin-operator
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: temporal-twin-operator
+rules:
+  - apiGroups: ["twins.nginx-qa.io"]
+    resources: ["temporaltwins"]
+    verbs: ["get", "list"]
+  - apiGroups: ["twins.nginx-qa.io"]
+    resources: ["temporaltwins/status"]
+    verbs: ["patch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "create", "update", "delete"]
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["get", "list", "create", "update", "delete"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["get", "list", "create", "update", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: temporal-twin-operator
+subjects:
+  - kind: ServiceAccount
+    name: temporal-twin-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: temporal-twin-operator
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: temporal-twin-operator
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: temporal-twin-operator
+  template:
+    metadata:
+      labels:
+        app: temporal-twin-operator
+    spec:
+      serviceAccountName: temporal-twin-operator
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: operator
+          # Substitute a privately built, scanned, digest-pinned image before applying.
+          image: example.invalid/nginx-qa-temporal-twin-operator:unconfigured
+          args: ["-m", "nginx_qa.temporal_twin_operator"]
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: NGINX_QA_TWIN_ENGINE_URL
+              value: https://engine.example.invalid
+            - name: NGINX_QA_TWIN_ALLOWED_IMAGES
+              value: '[]'
+            - name: NGINX_QA_TWIN_ARTIFACT_PVCS
+              value: '{}'
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+          volumeMounts:
+            - name: engine-token
+              mountPath: /run/twin-engine
+              readOnly: true
+      volumes:
+        - name: engine-token
+          secret:
+            secretName: temporal-twin-engine-token
+            defaultMode: 0440

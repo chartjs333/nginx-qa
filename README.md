@@ -445,3 +445,11 @@ queue state.
 
 The app creates local runtime JSON files as needed. Do not commit live
 credentials, queue history, screenshots, or evidence artifacts.
+
+## Experimental P0: Temporal Digital Twin Engine
+
+An opt-in universal evolving-system model, with immutable temporal snapshots,
+consented source synchronization, reviewed Managed Sprint transitions, detached
+forecast scenarios and a namespace-scoped Kubernetes Operator. See the
+[architecture, configuration and qualification gates](docs/TEMPORAL_DIGITAL_TWIN_P0.md).
+Disabled by default; no production or clinical qualification is claimed.
