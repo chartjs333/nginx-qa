@@ -15,6 +15,7 @@ from nginx_qa.temporal_twin import TwinError
 from nginx_qa import temporal_twin_development as life
 from nginx_qa.temporal_twin_organs import MODELS
 from nginx_qa.temporal_twin_client import Client
+from nginx_qa.temporal_twin_http import Policy
 from nginx_qa.temporal_twin_operator import credential_name, OWNER, tag
 from tools.render_temporal_twin import render
 from tools.sync_temporal_twin import sync_once
@@ -143,6 +144,7 @@ def setup(root):
     tokens = {}
     for role, ident, extra in (
         ("admin", "admin", {}), ("operator", "operator", {}), ("player", "player", {}),
+        ("player", "life-player", {}),
         ("source", "source", {"scope": {"a": ["signal"], "b": ["signal"]}}),
         ("module", "node-a", {"scope": ["a"], "branches": ["actual", "forecast", "sim"], "game_scenarios": True}),
         ("module", "node-b", {"scope": ["b"], "branches": ["actual", "forecast", "sim"], "game_scenarios": True}),
@@ -155,8 +157,10 @@ def setup(root):
         path.write_text(token); path.chmod(0o600)
         tokens[ident] = path
         actors[ident] = {"role": role, "enabled": True,
-                         "twins": [LIFE_TWIN] if ident.startswith("life-") else ([TWIN,LIFE_TWIN] if role in ("admin","operator","player") else [TWIN]),
+                         "twins": [LIFE_TWIN] if ident.startswith("life-") else ([TWIN,LIFE_TWIN] if role in ("admin","operator") else [TWIN]),
                          "sha256": hashlib.sha256(token.encode()).hexdigest(), **extra}
+    # Fail fast before publishing the credential policy or starting pods.
+    Policy({"actors": actors})
     password = (root / "password").read_text().strip()
     secret("temporal-twin-db", {"dsn": f"postgresql://postgres:{password}@{os.environ['TWIN_TEST_DB_IP']}:5432/postgres"})
     secret("temporal-twin-policy", {"policy.json": json.dumps({"actors": actors})})
@@ -323,7 +327,15 @@ def main():
         model_b = admin.call("GET", path + "/snapshots/" + selected["snapshot"] + "/nodes/lung")["organ_model"]
         assert model_a["outputs"] != model_b["outputs"] and not model_a["validated"]
         assert admin.call("GET", path + "/branches/actual/head")["id"] == retired
-        life_report=deploy_life(admin,player,api)
+        life_player=cli(port,tokens["life-player"])
+        for restricted, other in ((player,LIFE_TWIN),(life_player,TWIN)):
+            try:
+                restricted.call("GET", "/v1/twins/"+other+"/game/scenarios")
+            except TwinError as exc:
+                assert exc.status==403
+            else:
+                raise AssertionError("player crossed twin scope")
+        life_report=deploy_life(admin,life_player,api)
     assert wait(lambda: len(pods("api")) == 2)
     actual_cr = get("temporaltwin", "actual")
     deployments = get("deployments", "-l", OWNER + "=" + tag(actual_cr["metadata"]["uid"]))["items"]
