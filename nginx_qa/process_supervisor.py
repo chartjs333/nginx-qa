@@ -1714,6 +1714,86 @@ def _pid_definitely_dead(pid: int) -> bool:
         ) from exc
 
 
+def _windows_cycle_has_newer_parent(
+    cycle: tuple[int, ...], births: dict[int, int]
+) -> bool:
+    """A complete birth-time proof of at least one impossible parent edge."""
+
+    if len(cycle) < 2 or len(set(cycle)) != len(cycle):
+        return False
+    if set(births) != set(cycle) or any(
+        type(tick) is not int or tick <= 0 for tick in births.values()
+    ):
+        return False
+    return any(
+        births[parent] > births[child]
+        for child, parent in zip(cycle, cycle[1:] + cycle[:1])
+    )
+
+
+def _windows_reused_ancestry_cycle(cycle: tuple[int, ...]) -> bool:
+    """Prove stale Windows parent PIDs, while keeping every visited PID protected.
+
+    Toolhelp records numeric parent IDs, not process births. Microsoft documents
+    that a later process can reuse an exited parent's PID. Pin all candidate
+    process objects by handles before comparing their exact creation FILETIMEs.
+    A missing/inaccessible handle, self-cycle or equal timestamps is not proof.
+    """
+
+    if len(cycle) < 2 or len(set(cycle)) != len(cycle):
+        return False
+    handles: dict[int, Any] = {}
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.GetProcessId.argtypes = [wintypes.HANDLE]
+        kernel32.GetProcessId.restype = wintypes.DWORD
+        kernel32.GetProcessTimes.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+        ]
+        kernel32.GetProcessTimes.restype = wintypes.BOOL
+        try:
+            # Pin every process object throughout the proof; no signal rights.
+            for pid in cycle:
+                handle = kernel32.OpenProcess(0x1000, False, pid)
+                if not handle:
+                    return False
+                handles[pid] = handle
+                if int(kernel32.GetProcessId(handle)) != pid:
+                    return False
+            births: dict[int, int] = {}
+            for pid, handle in handles.items():
+                creation = wintypes.FILETIME()
+                exit_time = wintypes.FILETIME()
+                kernel_time = wintypes.FILETIME()
+                user_time = wintypes.FILETIME()
+                if not kernel32.GetProcessTimes(
+                    handle,
+                    ctypes.byref(creation),
+                    ctypes.byref(exit_time),
+                    ctypes.byref(kernel_time),
+                    ctypes.byref(user_time),
+                ):
+                    return False
+                births[pid] = (creation.dwHighDateTime << 32) | creation.dwLowDateTime
+            return _windows_cycle_has_newer_parent(cycle, births)
+        finally:
+            for handle in handles.values():
+                kernel32.CloseHandle(handle)
+    except (AttributeError, OSError, OverflowError, TypeError, ValueError):
+        return False
+
+
 def service_protected_pids() -> frozenset[int]:
     """Return the complete service ancestry or fail closed.
 
@@ -1723,10 +1803,12 @@ def service_protected_pids() -> frozenset[int]:
     """
 
     protected: set[int] = set()
+    lineage: list[int] = []
     current = os.getpid()
     parents = _windows_parent_map() if os.name == "nt" else None
     while current > 0 and current not in protected:
         protected.add(current)
+        lineage.append(current)
         if parents is not None:
             parent = parents.get(current)
         else:
@@ -1746,11 +1828,16 @@ def service_protected_pids() -> frozenset[int]:
             )
         current = parent
     if current > 0:
-        raise ManagedProcessSupervisorError(
-            PROCESS_STATE_CONFLICT,
-            "service process ancestry contains a cycle",
-            process_id=str(current),
-        )
+        # Windows parent PID reuse can make Toolhelp's numeric ancestry cyclic.
+        # Only accept a strictly proven stale edge, and NEVER discard any PID
+        # reached through the snapshot. Genuine/unverifiable cycles fail closed.
+        cycle = tuple(lineage[lineage.index(current):])
+        if parents is None or not _windows_reused_ancestry_cycle(cycle):
+            raise ManagedProcessSupervisorError(
+                PROCESS_STATE_CONFLICT,
+                "service process ancestry contains a cycle",
+                process_id=str(current),
+            )
     return frozenset(protected)
 
 

@@ -1716,3 +1716,18 @@ only approved topology transitions, not arbitrary code or clinical decisions.
 The Kubernetes Operator follows the resulting observed snapshot and provisions
 its graph independently. Forecasts remain separate, on-demand snapshots;
 hypothetical new topology can be tested by forking a simulation branch.
+
+### Windows regression hardening discovered during Temporal Twin qualification
+
+The matrix exposed an intermittent legacy supervisor failure: the Windows
+Toolhelp parent-ID snapshot can contain a cycle after reuse of an exited
+parent's PID. Windows documents that a numeric parent ID can refer to a newer
+process, and creation times distinguish that case. The supervisor still
+rejects incomplete and unverifiable ancestry, including self-cycles; it now
+accepts a multi-PID cycle only when all process objects are pinned by query
+handles and exact creation FILETIMEs prove a parent younger than its child.
+**Every PID visited in the original snapshot remains protected**; no signal
+permission or protected PID is removed, and the Linux path is unchanged.
+Tests cover missing/equal timestamps, self-cycles, the verified stale-ID
+case, the unproven case, and real service ancestry. Reference:
+https://learn.microsoft.com/windows/win32/cimwin32prov/win32-process#properties

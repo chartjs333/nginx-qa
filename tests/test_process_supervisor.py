@@ -49,6 +49,7 @@ class ProtectedProcessDiscoveryTests(unittest.TestCase):
         protected = service_protected_pids()
         current = os.getpid()
         expected: set[int] = set()
+        lineage: list[int] = []
         parent_map = (
             process_supervisor_module._windows_parent_map()
             if os.name == "nt"
@@ -56,6 +57,7 @@ class ProtectedProcessDiscoveryTests(unittest.TestCase):
         )
         while current > 0 and current not in expected:
             expected.add(current)
+            lineage.append(current)
             parent = (
                 parent_map.get(current)
                 if parent_map is not None
@@ -68,7 +70,10 @@ class ProtectedProcessDiscoveryTests(unittest.TestCase):
                 current = 0
                 break
             current = parent
-        self.assertEqual(current, 0)
+        if current > 0:
+            self.assertIsNotNone(parent_map)
+            cycle = tuple(lineage[lineage.index(current):])
+            self.assertTrue(process_supervisor_module._windows_reused_ancestry_cycle(cycle))
         self.assertEqual(protected, frozenset(expected))
 
     def test_incomplete_ancestry_fails_closed(self) -> None:
@@ -80,6 +85,34 @@ class ProtectedProcessDiscoveryTests(unittest.TestCase):
             process_supervisor_module,
             helper,
             return_value=incomplete,
+        ):
+            with self.assertRaises(ManagedProcessSupervisorError):
+                service_protected_pids()
+
+    def test_windows_parent_birth_proof_rejects_incomplete_equal_and_self_cycles(self) -> None:
+        proof = process_supervisor_module._windows_cycle_has_newer_parent
+        self.assertTrue(proof((1, 2), {1: 10, 2: 20}))
+        self.assertFalse(proof((1, 2), {1: 10}))
+        self.assertFalse(proof((1, 2), {1: 10, 2: 10}))
+        self.assertFalse(proof((1, 2), {1: 0, 2: 20}))
+        self.assertFalse(proof((1,), {1: 20}))
+        self.assertFalse(proof((1, 1), {1: 20}))
+
+    def test_windows_reused_pid_cycle_retains_all_protected_pids(self) -> None:
+        current = os.getpid()
+        first, second = current + 1, current + 2
+        parents = {current: first, first: second, second: first}
+        with patch.object(process_supervisor_module.os, "name", "nt"), patch.object(
+            process_supervisor_module, "_windows_parent_map", return_value=parents
+        ), patch.object(
+            process_supervisor_module, "_windows_reused_ancestry_cycle", return_value=True
+        ) as proof:
+            self.assertEqual(service_protected_pids(), frozenset(parents))
+            proof.assert_called_once_with((first, second))
+        with patch.object(process_supervisor_module.os, "name", "nt"), patch.object(
+            process_supervisor_module, "_windows_parent_map", return_value=parents
+        ), patch.object(
+            process_supervisor_module, "_windows_reused_ancestry_cycle", return_value=False
         ):
             with self.assertRaises(ManagedProcessSupervisorError):
                 service_protected_pids()
