@@ -3,6 +3,8 @@ name: Server Edition Compose qualification
 on:
   push:
     paths:
+      - "tools/*temporal_twin*.py"
+      - "tests/*temporal_twin*.py"
       - compose.server.yaml
       - Dockerfile.server
       - Dockerfile.supervisor

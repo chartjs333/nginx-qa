@@ -14,7 +14,8 @@ from fastapi.testclient import TestClient
 from nginx_qa.temporal_twin import Store, TwinError, decode, digest
 from nginx_qa.temporal_twin_http import Policy, create_app
 from tools.sync_temporal_twin import sync_once
-from tools.advance_temporal_twin import advance_once, rules
+from tools.advance_temporal_twin import advance_once, inspect_next, rules, unmet_conditions
+from tools.demo_temporal_twin_organism import run_scenario
 
 
 def stamp(seconds=0):
@@ -40,6 +41,17 @@ class StoreContract:
 
     def observe(self, event_id, seconds, value, node="a"):
         return self.store.observe("demo", "source", event(event_id, seconds, value, node))
+
+    def test_synthetic_organism_end_to_end(self):
+        # The same scenario is inherited by the real PostgreSQL test class.
+        with tempfile.TemporaryDirectory() as directory:
+            result = run_scenario(self.store, Path(directory))
+        self.assertEqual([stage["nodes"] for stage in result["stages"]], [1, 3, 5, 8, 10])
+        self.assertEqual(result["actual_snapshots"], 9)
+        self.assertEqual(result["rendered_deployments"], 10)
+        self.assertEqual(result["replay"], "PASS")
+        self.assertEqual(result["scope_checks"], "PASS")
+        self.assertFalse(result["forecast"]["validated"])
 
     def test_immutable_history_and_exact_replay(self):
         first = self.observe("1", 10, 1)
@@ -291,6 +303,50 @@ class ApiTests(unittest.TestCase):
                                "to_graph": graph("a", "b"), "conditions": []})
         with self.assertRaisesRegex(TwinError, "INVALID_RULE_CHAIN"):
             rules(cycle)
+
+    def test_diagnostic_is_read_only_and_matches_controller(self):
+        client, headers = self.client, self.auth("admin")
+        class Adapter:
+            def call(self, method, path, body=None):
+                response = client.request(method, path, headers=headers, json=body)
+                if response.status_code != 200:
+                    raise TwinError(response.json()["error"], response.status_code)
+                return response.json()
+        policy = {"twin": "demo", "steps": [{"id": "growth", "not_before": stamp(10),
+                   "from_graph": graph("a", "b"), "to_graph": graph("a", "b", "c"),
+                   "conditions": [{"node": "a", "metric": "signal", "source": "source",
+                                   "unit": "units", "operation": "gte", "value": 5, "max_age_seconds": 2}]}]}
+        adapter = Adapter()
+        self.assertEqual(inspect_next(adapter, policy)["status"], "WAITING_TIME")
+        self.assertEqual(inspect_next(adapter, policy)["requests"][0]["reason"], "MISSING")
+        self.assertEqual(self.store.head("demo", "actual")["id"], self.base)
+        self.store.observe("demo", "source", event("low", 12, 4))
+        before = self.store.head("demo", "actual")["id"]
+        result = inspect_next(adapter, policy)
+        self.assertEqual(result["status"], "WAITING_EVIDENCE")
+        self.assertEqual(result["requests"][0]["reason"], "CONDITION_NOT_MET")
+        self.assertNotIn("value", result["requests"][0])
+        self.assertEqual(self.store.head("demo", "actual")["id"], before)
+        self.assertIsNone(advance_once(adapter, policy))
+        self.store.observe("demo", "source", event("high", 13, 8))
+        self.assertEqual(inspect_next(adapter, policy)["status"], "READY")
+        advance_once(adapter, policy)
+        self.assertEqual(inspect_next(adapter, policy)["status"], "COMPLETE")
+        self.store.evolve("demo", "admin", "actual", {"request_id": "other", "expected_head":
+                          self.store.head("demo", "actual")["id"], "time": stamp(14), "graph": graph("a")})
+        self.assertEqual(inspect_next(adapter, policy)["status"], "UNPLANNED_GRAPH")
+
+    def test_evidence_reasons(self):
+        checks = [{"node": "a", "metric": "signal", "source": "source", "unit": "units",
+                   "operation": "gte", "value": 5, "max_age_seconds": 2}]
+        good = {"source": "source", "unit": "units", "value": 6, "observed_at": stamp(10)}
+        for patch, reason in [({"source": "other"}, "SOURCE_MISMATCH"), ({"unit": "other"}, "UNIT_MISMATCH"),
+                              ({"value": "none"}, "NONNUMERIC"), ({"observed_at": stamp(1)}, "STALE"),
+                              ({"value": 4}, "CONDITION_NOT_MET"), ({}, None)]:
+            with self.subTest(reason=reason):
+                state = {"nodes": {"a": {"metrics": {"signal": {**good, **patch}}}}}
+                result = unmet_conditions(state, checks, stamp(11))
+                self.assertEqual(result[0]["reason"] if result else None, reason)
 
     def test_rule_cas_loses_to_newer_observation(self):
         client, headers = self.client, self.auth("admin")

@@ -1731,3 +1731,48 @@ permission or protected PID is removed, and the Linux path is unchanged.
 Tests cover missing/equal timestamps, self-cycles, the verified stale-ID
 case, the unproven case, and real service ancestry. Reference:
 https://learn.microsoft.com/windows/win32/cimwin32prov/win32-process#properties
+
+### Synthetic organism continuity qualification
+
+The integration branch descends from the existing distributed runtime and
+Temporal Twin authority (commit `9db6cbd6b57caedfd7d9b0ed09c5d58267f41b0d`).
+It deliberately does not replace the PostgreSQL authority or the production
+Operator with the independently developed SQLite implementation in draft
+PR #21. SQLite is limited to the standalone local qualification.
+
+Run after installing `requirements-dev.txt`:
+
+```sh
+python -m tools.demo_temporal_twin_organism --directory ./synthetic-person-run
+```
+
+The output directory must not exist. The scenario uses real existing
+authenticated API handlers, the JSONL spool bridge and the reviewed rule
+controller over in-process test transport. Four synthetic observations drive
+five software graph stages (1, 3, 5, 8 and 10 nodes), creating nine immutable
+actual snapshots. SHA-256 artifact references are checked against local
+synthetic files; replay, historical simulation fork, separate forecast,
+least-privilege projections and reopening the local authority are checked.
+The production workload compiler renders ten Deployment documents; it does
+not apply them to a cluster. CI also executes the scenario against real
+PostgreSQL through the inherited StoreContract, and retains the existing
+kind/K3s production-image reconciliation and failover smoke.
+
+The controller now exposes a read-only diagnostic through
+`python -m tools.advance_temporal_twin --inspect --endpoint ... --rules ...
+--token-file ...`. It reports `WAITING_TIME`, `WAITING_EVIDENCE`, `READY`,
+`COMPLETE` or `UNPLANNED_GRAPH`; missing/incompatible/stale evidence is
+described by required source, metric, unit and freshness, without returning
+measurement values. The diagnostic is not authorization or automatic
+notification delivery. `advance_once` uses the same evaluation and still
+requires the compare-and-swap against the observed head.
+
+Limitations: the named organ components and logical dates are illustrative,
+not a model of human biology. The forecast is unvalidated synthetic
+two-point extrapolation. No medical data or physical-world actuation is
+used. A SHA reference is not an artifact storage service. A `sprint_ref`
+is provenance, not evidence of two independent native Review decisions;
+an automated proven native-sprint-to-twin publication gate, actual agents,
+clinical validation (if ever applicable), real original data and protected
+artifact delivery remain separate qualifications. No claim of production
+readiness follows from this synthetic run.

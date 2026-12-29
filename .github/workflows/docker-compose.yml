@@ -3,6 +3,8 @@ name: Docker Compose qualification
 on:
   push:
     paths:
+      - "tools/*temporal_twin*.py"
+      - "tests/*temporal_twin*.py"
       - Dockerfile
       - .dockerignore
       - compose.yaml
