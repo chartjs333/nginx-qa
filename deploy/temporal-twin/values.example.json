@@ -1,0 +1,9 @@
+{
+  "namespace": "temporal-twin",
+  "server_image": "registry.example.invalid/nginxqa-server:reviewed-release",
+  "authority_id": "1d916297-0a94-43e1-8ecd-984e184bd393",
+  "database_cidrs": ["192.0.2.10/32"],
+  "kube_api_cidrs": ["192.0.2.20/32", "192.0.2.21/32"],
+  "kube_api_ports": [443, 6443],
+  "ingress_namespaces": []
+}

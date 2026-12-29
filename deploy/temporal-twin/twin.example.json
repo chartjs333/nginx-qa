@@ -1,0 +1,13 @@
+{
+  "apiVersion": "twins.nginxqa.io/v1alpha1",
+  "kind": "TemporalTwin",
+  "metadata": {
+    "name": "demo",
+    "namespace": "temporal-twin"
+  },
+  "spec": {
+    "twinId": "demo-001",
+    "branch": "actual",
+    "suspend": false
+  }
+}

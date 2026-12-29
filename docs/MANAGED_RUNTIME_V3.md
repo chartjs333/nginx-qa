@@ -1514,3 +1514,175 @@ Pod is removed. The final Git result and review quorum must be preserved.
 A physical multi-machine cluster, independent storage/database failover, real
 Telegram credentials and the organization's Git remotes still require
 environment-specific acceptance. No new external LLM API key is required.
+
+## P0 — Temporal Digital Twin Engine (optional)
+
+Temporal twins are an independent, additive subsystem. Existing Compose, native
+workers, Coordinator, Git registry and Kubernetes managed-cluster entry points
+are not replaced. The twin engine models a graph of independently deployable
+modules; it is not a simulator of human physiology or a medical diagnostic tool.
+
+### Authority, timeline and evidence
+
+- The distributed authority is PostgreSQL, schema `qa_temporal_twin`, pinned to
+  an explicitly generated authority UUID. Initialization is explicit and refuses
+  an unrecognized existing schema. SQLite is available **only** as a local
+  single-file development authority. No silent fallback or shared SQLite PVC.
+- Each operation creates a SHA-256 content-addressed snapshot with parent ID,
+  logical event time, recorded time, actor and graph. Reads verify the digest.
+  Graph evolution requires the expected head, rejects dangling links and
+  preserves the history, including retired modules and their artifact references.
+- The `actual` branch accepts observations from authenticated, scoped sources.
+  Observation time and ingestion time are distinct. Late observations are
+  recorded, but cannot replace a newer measurement or resurrect a removed node.
+  Ordering is deterministic by observation time, source ID and event ID.
+  Retries with the same request/event identity return the original snapshot;
+  conflicting reuse is rejected. The engine does not claim external source
+  accuracy or authenticity beyond its credential and validation checks.
+- Simulation branches fork a designated snapshot; forecasts create distinct,
+  immutable branches. Neither can replace actual observations. The initial
+  deterministic baseline is two-point linear extrapolation on numeric
+  same-source, same-unit evidence from the same node incarnation. It uses at most
+  16 requested targets, scans at most 64 ancestors per target, caps the future
+  horizon at 30 days, reports the model and evidence IDs, and marks predictions
+  unvalidated with unquantified uncertainty. Insufficient or incompatible data
+  fails closed. It does not require an OpenAI key or claim biological accuracy.
+- Per-twin snapshot, graph, branch and request limits bound operations. The
+  append-only history does not silently delete evidence. Operators must plan
+  database storage, backup/restore and retention externally; these limits are
+  not a complete medical records retention or cryptographic audit-signing system.
+
+### Local API and live ingestion
+
+Set `TWIN_AUTHORITY_ID` (new UUID), `TWIN_SQLITE_PATH` (absolute path) or
+`TWIN_DB_DSN_FILE` (absolute path containing PostgreSQL DSN), and
+`TWIN_POLICY_FILE` (absolute path to policy JSON). Run:
+
+```sh
+python -m nginx_qa.temporal_twin_http init
+python -m nginx_qa.temporal_twin_http serve --host 127.0.0.1 --port 8085
+```
+
+The policy contains an `actors` object. Each named actor has `role` (admin,
+reader, source, operator or module), `enabled`, `twins` (explicit twin IDs)
+and `sha256` (hash of a unique, random bearer token, not the plaintext token).
+Optional `expires_at` is UTC. A source also requires a `scope` mapping node IDs
+to allowed metric IDs; module credentials require one node in `scope` and
+allowed `branches`. Tokens must be at least 32 characters. Do not put private
+measurements, secrets or identifying medical information in Git, Kubernetes
+spec/status, ConfigMaps, command lines or logs.
+
+Authenticated API paths (relative to `/v1/twins/{twin}`):
+
+| Method and path | Purpose |
+| --- | --- |
+| POST root | Create observed graph: request_id, time, graph |
+| POST /branches/{branch}/evolve | CAS graph evolution: request_id, expected_head, time, graph |
+| POST /observations | Source-scoped event: event_id, observed_at, node, measurements, optional expected_head |
+| POST /fork | Create simulation branch: request_id, base, branch |
+| POST /forecast | Create forecast branch: request_id, base, branch, time, targets |
+| GET /branches/{branch}/head | Read current immutable snapshot ID |
+| GET /branches/{branch}/history | Paginated lineage |
+| GET /snapshots/{id} | Read snapshot |
+| GET /branches/{branch}/plan | Operator-safe plan of module aliases and snapshot ID |
+| GET /snapshots/{id}/nodes/{node} | Scoped model projection, not the full twin |
+
+Example graph and observation (synthetic data only):
+
+```json
+{"nodes":[{"id":"sensor","kind":"model","module":"reference","params":{"version":1}},{"id":"analysis","kind":"model","module":"reference","params":{}}],"edges":[{"from":"sensor","to":"analysis","relation":"feeds"}]}
+```
+
+```json
+{"event_id":"sample-001","observed_at":"2025-01-01T00:00:00Z","node":"sensor","measurements":{"signal":{"value":10,"unit":"units"}}}
+```
+
+Graph parameters and optional artifact/sprint refs describe input/provenance;
+they are not code, commands, proof of review, or credentials. Existing agents
+can publish approved graph revisions using an authorized admin adapter. Normal
+source adapters may only submit observations, not mutate architecture.
+
+The generic JSONL source adapter accepts one complete event per newline, resumes
+from an atomically saved cursor, binds its cursor to the spool identity, twin
+and endpoint, and replays safely after interruption. Partial lines wait for
+completion; rotated/truncated spool files are blocked. Use a separate spool and
+cursor per source stream; rotate offline with a verified delivery checkpoint.
+The producer must be trusted, authenticated, consented and responsible for
+format conversion, validation and anonymization of its sensor, text, visual or
+medical-file inputs. No external source is configured by default.
+
+```sh
+python -m tools.sync_temporal_twin --watch --endpoint https://twin.example.invalid \
+  --twin demo-001 --token-file /private/source-token \
+  --spool /private/observations.jsonl --cursor /private/observations.cursor
+```
+
+Use TLS for any external link. There is no write-back/actuation path to the
+original, no automatic treatment, no unreviewed ingestion of sensitive files,
+and no automatic medical prediction. Use authorized data sources and protect
+the database, backup storage, source spool and API with appropriate access
+controls and encryption.
+
+### Kubernetes Operator (Kubernetes and K3s)
+
+The declarative `TemporalTwin` custom resource
+(`twins.nginxqa.io/v1alpha1`) selects a twin, branch and optionally a pinned
+snapshot. Without a pin, it follows the branch head. Reconciliation is
+idempotent and converges after process loss. Deployments are namespaced,
+owner-UID scoped, and each module receives its own least-data snapshot
+projection and credential. Removed nodes cause their owned Deployments to be
+deleted; old immutable snapshots remain queryable. Unrecognized module aliases
+block reconciliation; observations cannot supply executable images, mounts,
+commands or privilege flags. CR status reports target and active snapshot and
+readiness; readiness is deployment health, not scientific validation.
+
+Copy `deploy/temporal-twin/values.example.json` to a private site-specific
+config, generate a fresh authority UUID, set reviewed image references
+(prefer digest-pinned images), actual database/API CIDRs and ports, and select
+the namespace. The database must be provisioned separately. Apply in phases:
+
+```sh
+python -m tools.render_temporal_twin --config values.json --phase namespace | kubectl apply -f -
+# Provision immutable, versioned DB (dsn), policy (policy.json),
+# operator (token), node (token) Secrets and catalog (modules.json) ConfigMap.
+python -m tools.render_temporal_twin --config values.json --phase bootstrap | kubectl apply -f -
+kubectl -n temporal-twin wait --for=condition=complete job/temporal-twin-bootstrap --timeout=180s
+python -m tools.render_temporal_twin --config values.json | kubectl apply -f -
+# Create the twin through authorized API first, then apply the CR.
+kubectl apply -f deploy/temporal-twin/twin.example.json
+```
+
+The default names are in the renderer; each node Secret name is computed
+by `credential_name(twin_id, node_id)` in `temporal_twin_operator.py`. The
+catalog example describes a read-only reference worker. Its only function is
+to fetch the pinned projected state and expose health; real model containers
+must implement the desired simulation/model functionality, expose the approved
+health endpoint and be reviewed before catalog admission. The catalog, CR write
+permissions, namespace administrators and operator image are privileged trust
+boundaries. RBAC alone does not sandbox a compromised Deployment creator; use
+admission controls, trusted signed images and namespace isolation in production.
+No operator direct Secret-list/read or arbitrary Pod-create permission; module
+pods do not mount Kubernetes service account tokens. NetworkPolicy effectiveness
+depends on CNI support; the renderer provides deny-by-default rules and explicit
+allowed traffic. Internal API traffic uses plaintext in the private namespace;
+use a properly configured authenticated encrypted ingress/service mesh for
+production sensitive data. Policy/catalog changes require coordinated trusted
+rollout (including all API replicas) for consistent revocation; drain in-flight
+requests before changing authority credentials. API replicas share PostgreSQL;
+DB high availability/backup and infrastructure capacity remain deployment
+responsibilities. Operator is one reconciler replica restarted by Kubernetes,
+not an independent consensus service.
+
+### Qualification
+
+`tests/test_temporal_twin.py`, `tests/test_postgres_temporal_twin.py`, and
+`tests/test_temporal_twin_operator.py` cover ledger, concurrency/replay,
+auditability, source scope, branch isolation, forecast bounds, spool and
+reconciliation. `.github/workflows/temporal-twin.yml` includes a dedicated
+real PostgreSQL job and disposable three-node Kubernetes (kind) and K3s (k3d)
+jobs with the actual Server Edition image. The smoke exits on failed assertions,
+including API replacement/replay, operator replacement, dynamic modules,
+unapproved aliases, forecast separation, and restricted credentials. It never
+uses real personal data or production credentials. Existing matrix and security
+workflows remain required; record their results for the exact candidate SHA
+before considering integration.

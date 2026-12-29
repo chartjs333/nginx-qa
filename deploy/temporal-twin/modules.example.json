@@ -1,0 +1,7 @@
+{
+  "reference": {
+    "image": "registry.example.invalid/nginxqa-server:reviewed-release",
+    "command": ["python", "-m", "nginx_qa.temporal_twin_worker"],
+    "health_port": 8080
+  }
+}

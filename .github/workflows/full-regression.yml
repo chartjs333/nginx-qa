@@ -111,6 +111,9 @@ jobs:
           $report = Join-Path $env:GITHUB_WORKSPACE "regression-report.json"
           micromamba run -n nginx-qa-regression python -u -m tools.run_regression_shard --shards 6 --index ${{ matrix.shard }} --environment "${{ matrix.os }}" --report $report 2>&1 | Tee-Object -FilePath $log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path -LiteralPath $report)) { throw "Regression report missing" }
+          $result = Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
+          if ($result.success -ne $true -or $result.tests_run -ne $result.selected) { throw "Regression report contains failures or incomplete execution" }
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:

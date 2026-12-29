@@ -1,0 +1,154 @@
+name: Temporal Digital Twin P0 qualification
+on:
+  push:
+    branches: [codex/native-registry-read-index]
+    paths:
+      - nginx_qa/**
+      - tools/*temporal_twin*
+      - tests/*temporal_twin*
+      - deploy/temporal-twin/**
+      - Dockerfile.server
+      - requirements*.txt
+      - .github/workflows/temporal-twin.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: qa-disposable
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      NGINX_QA_TEST_POSTGRES_DSN: postgresql://postgres:qa-disposable@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements-dev.txt -r requirements-postgres.txt
+      - run: python -m unittest discover -s tests -p "*temporal_twin*.py" -v
+  cluster:
+    name: ${{ matrix.cluster }} temporal reconciliation and failover
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        cluster: [kind, k3s]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Prepare disposable database
+        run: |
+          set -euo pipefail
+          export TWIN_TEST_ROOT="$RUNNER_TEMP/qa-twin"
+          mkdir -m 0700 "$TWIN_TEST_ROOT"
+          echo "TWIN_TEST_ROOT=$TWIN_TEST_ROOT" >> "$GITHUB_ENV"
+          echo "KUBECONFIG=$TWIN_TEST_ROOT/kubeconfig" >> "$GITHUB_ENV"
+          docker network create qa-twin-db
+          python - <<'PYCI'
+          import os, secrets, subprocess
+          from pathlib import Path
+          password = secrets.token_hex(24)
+          print("::add-mask::" + password)
+          path = Path(os.environ["TWIN_TEST_ROOT"]) / "password"
+          path.write_text(password)
+          path.chmod(0o600)
+          subprocess.run(["docker", "run", "-d", "--name", "qa-twin-db", "--network", "qa-twin-db",
+                          "-e", "POSTGRES_PASSWORD=" + password, "postgres:16"], check=True)
+          PYCI
+          for i in $(seq 1 60); do docker exec qa-twin-db pg_isready -U postgres && break; sleep 1; done
+          docker exec qa-twin-db pg_isready -U postgres
+      - name: Start real Kubernetes or K3s
+        env:
+          CLUSTER: ${{ matrix.cluster }}
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --retry 3 https://dl.k8s.io/release/v1.32.2/bin/linux/amd64/kubectl -o "$RUNNER_TEMP/kubectl"
+          curl --fail --silent --show-error --location --retry 3 https://dl.k8s.io/release/v1.32.2/bin/linux/amd64/kubectl.sha256 -o "$RUNNER_TEMP/kubectl.sha256"
+          (cd "$RUNNER_TEMP"; echo "$(cat kubectl.sha256)  kubectl" | sha256sum --check)
+          sudo install -m 0755 "$RUNNER_TEMP/kubectl" /usr/local/bin/kubectl
+          if [ "$CLUSTER" = kind ]; then
+            curl --fail --silent --show-error --location --retry 3 https://github.com/kubernetes-sigs/kind/releases/download/v0.27.0/kind-linux-amd64 -o "$RUNNER_TEMP/kind"
+            sudo install -m 0755 "$RUNNER_TEMP/kind" /usr/local/bin/kind
+            cat > "$TWIN_TEST_ROOT/kind.yaml" <<EOF
+          kind: Cluster
+          apiVersion: kind.x-k8s.io/v1alpha4
+          nodes:
+          - role: control-plane
+          - role: worker
+          - role: worker
+          EOF
+            kind create cluster --name qa-twin --config "$TWIN_TEST_ROOT/kind.yaml" --wait 180s
+            kind get kubeconfig --name qa-twin > "$KUBECONFIG"
+            network=kind
+          else
+            curl --fail --silent --show-error --location --retry 3 https://github.com/k3d-io/k3d/releases/download/v5.8.3/k3d-linux-amd64 -o "$RUNNER_TEMP/k3d"
+            sudo install -m 0755 "$RUNNER_TEMP/k3d" /usr/local/bin/k3d
+            k3d cluster create qa-twin --servers 1 --agents 2 --image rancher/k3s:v1.32.2-k3s1 \
+              --k3s-arg "--disable=traefik@server:*" --k3s-arg "--disable=servicelb@server:*" --wait --timeout 180s
+            k3d kubeconfig get qa-twin > "$KUBECONFIG"
+            network=k3d-qa-twin
+          fi
+          chmod 0600 "$KUBECONFIG"
+          kubectl wait --for=condition=Ready nodes --all --timeout=180s
+          docker network connect "$network" qa-twin-db
+          ip=$(docker inspect qa-twin-db --format "{{(index .NetworkSettings.Networks \"$network\").IPAddress}}")
+          test -n "$ip"
+          echo "TWIN_TEST_DB_IP=$ip" >> "$GITHUB_ENV"
+      - name: Build and import the production server image
+        env:
+          CLUSTER: ${{ matrix.cluster }}
+        run: |
+          docker build --platform linux/amd64 --provenance=false --sbom=false -f Dockerfile.server -t nginxqa-server:local .
+          docker image save --platform linux/amd64 --output "$TWIN_TEST_ROOT/server.tar" nginxqa-server:local
+          if [ "$CLUSTER" = kind ]; then
+            kind load image-archive "$TWIN_TEST_ROOT/server.tar" --name qa-twin
+          else
+            k3d image import "$TWIN_TEST_ROOT/server.tar" -c qa-twin
+          fi
+      - name: Exercise original synchronization, graph lifecycle and restart safety
+        env:
+          QA_TWIN_DISPOSABLE: "1"
+        run: |
+          set -o pipefail
+          python -m tools.smoke_temporal_twin | tee temporal-twin-report.jsonl
+      - name: Diagnostics without Secret dumps
+        if: failure()
+        run: |
+          kubectl -n temporal-twin-qualification get pods,deployments,temporaltwins,job -o wide || true
+          kubectl -n temporal-twin-qualification get events --sort-by=.lastTimestamp || true
+          for role in api operator bootstrap module; do
+            kubectl -n temporal-twin-qualification logs -l app.kubernetes.io/component="$role" --all-containers=true --tail=50 || true
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: temporal-twin-${{ matrix.cluster }}
+          path: temporal-twin-report.jsonl
+          if-no-files-found: ignore
+      - name: Clean up disposable resources
+        if: always()
+        env:
+          CLUSTER: ${{ matrix.cluster }}
+        run: |
+          if [ "$CLUSTER" = kind ]; then kind delete cluster --name qa-twin || true
+          else k3d cluster delete qa-twin || true; fi
+          docker rm -f qa-twin-db || true
+          docker network rm qa-twin-db || true
+          if [ -n "${TWIN_TEST_ROOT:-}" ]; then rm -rf -- "$TWIN_TEST_ROOT"; fi
