@@ -1776,3 +1776,125 @@ an automated proven native-sprint-to-twin publication gate, actual agents,
 clinical validation (if ever applicable), real original data and protected
 artifact delivery remain separate qualifications. No claim of production
 readiness follows from this synthetic run.
+
+## P0: Digital Twin Game and reviewed evolution
+
+This is additive to the existing Temporal Twin and Managed Runtime v3;
+it is not a second scheduler, Git registry or database authority. The P0 scope
+includes the following four subsystems:
+
+| Subsystem | Contract |
+|---|---|
+| Game Interface | Same-origin /game; scoped player and separate source; historical selection, structured model editing, scenario status |
+| Evolution Sprint Controller | Deterministic Git task commit, existing cluster Intake, native agent identities/rework, exactly two decided distinct reviewers, terminal Git bundle verification |
+| Organ Model Framework | Dimensionless synthetic genome/heart/lung/neural/liver/kidney/support response functions with synchronous feedback and pinned node projections |
+| Evolution Scenario Registry | Immutable SHA-256 JSON artifacts in existing twin transactions, version lineage, bounded scenario count, approved selection, separate simulation branches |
+
+### Activate
+
+For an existing authority, run the additive migration explicitly:
+
+```sh
+python -m nginx_qa.temporal_twin_http init-game
+TWIN_GAME_ENABLED=1 python -m nginx_qa.temporal_twin_http serve
+```
+
+Use the existing TWIN_AUTHORITY_ID, TWIN_DB_DSN_FILE and TWIN_POLICY_FILE
+configuration. SQLite is a local lab only. The player policy role has exactly
+one twin, an explicit enabled/expiry flag and no authority to write actual
+observations or reviews. Source identities separately authorize exact nodes and
+metrics. Give the player/source credentials only to the authorized person.
+Serve the game behind trusted TLS and a restricted ingress. Tokens stay in
+the browser memory, not cookies, local storage, Git or URL. Do not put
+medical or personal data into this synthetic game or the task project.
+
+For a new local, isolated demonstration (the correction queue remains pending
+unless a real cluster Intake is configured):
+
+```sh
+python -m tools.demo_temporal_twin_game --directory ./synthetic-game
+```
+
+Open http://127.0.0.1:8085/game and read the local player.token / source.token
+files. The game is not exposed publicly by this command.
+
+### Evolution controller and approved private task repository
+
+The bridge runs on the existing trusted control plane, with the same
+/managed-v3, /managed-artifacts, /workflow, /agent-auth, /intake-config and
+/intake-work mounts and cluster authority configuration as Intake. It needs
+the twin authority configuration too. No network credential or model API key
+is sent to a worker by the bridge. Configure a dedicated PRIVATE Git repository
+with a reviewed immutable template commit and allowed repository alias in
+Intake. Use the explicit publication credentials documented in the existing
+publication section. Do not target the product repository or main. Copy
+deploy/temporal-twin/evolution.example.json to a private config; replace all
+placeholders. The template must contain orchestration/sprint.json, one
+write-enabled build node with DONE terminal transition, two independent
+reviewers with distinct IDs and phones, and the normal coordinator contract.
+Use existing managed_workspace_v1 schema and approved native job/phone
+configuration. The template must not already contain twin-evolution-task.json
+or twin-evolution-result.json. The build task instruction must require reading
+the task file, exercising the synthetic organ model and writing the reviewed
+result file with the same scenario, request_sha256 and exact requested graph.
+A review agent must check the artifact and model before authorizing it.
+
+```sh
+python -m tools.run_temporal_twin_evolution \
+  --config /private/evolution.json --policy /private/twin-policy.json --watch
+```
+
+Each synthetic task is an immutable deterministic commit on
+refs/heads/twin-evolution/<scenario digest>, based on the pinned template.
+The importer uses the rewritten source ref, unique agent/reviewer branches
+and pinned task-file SHA; existing history scanner and Intake fences remain
+in force. Unknown commit outcomes replay the same request. A divergent branch
+is not overwritten. Only bounded, structured synthetic organ IDs and numeric
+parameters are exported; the original observation, actual snapshot, actor,
+credentials and medical data are never written to the task repository.
+Existing Managed Runtime has automatic rework on rejection. The bridge reads
+the durable native intake receipt, terminal result, exact bundle digest,
+distinct reviewer decisions and Git task/result marker before an atomic
+simulation append. Revoked/expired player policies stop new dispatch and
+publication; already started native work may finish but will not be published
+by the bridge. As for existing policy, use synchronized rollout and drain
+in-flight requests when revoking access.
+
+A result must exactly match the requested graph. Arbitrary agent-produced code,
+network destinations or images are never automatically executed by the twin
+operator. A new model implementation needs separately reviewed code/image
+qualification and trusted catalog admission. No clinical validity is claimed.
+
+### Scenarios and models in Kubernetes/K3s
+
+Set game_enabled=true in the existing render configuration. After bootstrap
+(or against the preserved authority) render and apply phase game, wait for
+the temporal-twin-game-migration Job, then render phase deploy. The game API
+enables only when the migration is ready. A TemporalTwin CR with
+spec: {twinId: synthetic-person, branch: game, followGame: true} follows only the
+selected, approved simulation snapshot. Existing CRs keep their behavior.
+Use approved catalog entries for each desired organ module, with the existing
+server image and command python -m nginx_qa.temporal_twin_worker; the worker
+recomputes its synthetic outputs before becoming ready. Preprovision each
+node's credential, scoped to that twin and node with branches: [] and
+game_scenarios: true for approved scenario projections only. All catalog and
+credential provisioning is trusted operator work. Missing entries or secrets
+block readiness; no user-supplied Pod specs are accepted. Selection replays an
+older immutable scenario without overwriting history. The operator retains
+its original ownership checks, resource quotas and retirement lifecycle.
+
+### Qualification and limitations
+
+The SQLite and real PostgreSQL suites test missing/invalid data, replay,
+scope, revocation, two-review gate, immutable artifact integrity, lineage,
+feedback cycles, and simulation/actual separation. The dedicated PostgreSQL
+qualification drives a Chromium browser, real Git and real v3 Intake, phone
+discovery and ACK, rejection/rework and two review approvals; worker outputs
+are deterministic synthetic fixtures (no external LLM provider calls).
+The kind/K3s smoke uses a separate explicit trusted test fixture for the
+approved game scenario, then exercises actual operator/reconciler and organ
+workers; this is separate from the native bridge test, not a single combined
+production deployment. Inspect results for the exact commit. Real individual
+data, real independent AI workers, clinical model validation, encrypted
+medical-data storage and production network/identity/consent governance are
+external qualifications, not established by this synthetic P0.

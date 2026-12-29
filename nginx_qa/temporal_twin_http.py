@@ -17,7 +17,7 @@ from .temporal_twin import (MAX_REQUEST, Store, TwinError, decode, exact, instan
                             key, name, now, require, sha)
 
 MAX_POLICY = 1024 * 1024
-ROLES = {"admin", "reader", "source", "operator", "module"}
+ROLES = {"admin", "reader", "source", "operator", "module", "player"}
 
 
 def private_input(path, max_bytes):
@@ -40,7 +40,7 @@ class Policy:
         self.actors = actors
         for actor, info in actors.items():
             name(actor)
-            exact(info, ("sha256", "role", "twins", "enabled"), ("expires_at", "scope", "branches"))
+            exact(info, ("sha256", "role", "twins", "enabled"), ("expires_at", "scope", "branches", "game_scenarios"))
             secret = sha(info["sha256"])
             require(secret not in seen and info["role"] in ROLES and type(info["enabled"]) is bool,
                     "INVALID_POLICY", 503)
@@ -53,6 +53,7 @@ class Policy:
             if "expires_at" in info:
                 instant(info["expires_at"])
             role = info["role"]
+            require("game_scenarios" not in info or (role == "module" and type(info["game_scenarios"]) is bool), "INVALID_POLICY", 503)
             if role == "source":
                 require(len(twins) == 1 and "scope" in info and "branches" not in info, "INVALID_POLICY", 503)
                 scope = info["scope"]
@@ -65,12 +66,14 @@ class Policy:
                     require(len(set(metrics)) == len(metrics), "INVALID_POLICY", 503)
             elif role == "module":
                 require(len(twins) == 1 and isinstance(info.get("scope"), list) and len(info["scope"]) == 1
-                        and isinstance(info.get("branches"), list) and 1 <= len(info["branches"]) <= 64,
+                        and isinstance(info.get("branches"), list) and len(info["branches"]) <= 64
+                        and (info["branches"] or info.get("game_scenarios") is True),
                         "INVALID_POLICY", 503)
                 name(info["scope"][0])
                 for branch in info["branches"]:
                     name(branch)
             else:
+                require(role != "player" or len(twins) == 1, "INVALID_POLICY", 503)
                 require("scope" not in info and "branches" not in info, "INVALID_POLICY", 503)
 
     def authenticate(self, authorization, twin, permitted):
@@ -112,7 +115,7 @@ async def request_body(request):
     return decode(bytes(raw))
 
 
-def create_app(store, load_policy):
+def create_app(store, load_policy, game=None):
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
     @app.middleware("http")
@@ -139,6 +142,8 @@ def create_app(store, load_policy):
     async def health():
         await asyncio.to_thread(store.ready)
         await asyncio.to_thread(load_policy)
+        if game is not None:
+            await asyncio.to_thread(game.ready)
         return {"ready": True}
 
     @app.post("/v1/twins/{twin}")
@@ -201,8 +206,15 @@ def create_app(store, load_policy):
         if info["role"] == "module":
             require(node in info["scope"], "FORBIDDEN", 403)
             snap = await asyncio.to_thread(store.snapshot, twin, ident)
-            require(snap["branch"] in info["branches"], "FORBIDDEN", 403)
+            approved = snap["branch"] in info["branches"]
+            if not approved and game is not None and info.get("game_scenarios") is True:
+                approved = await asyncio.to_thread(game.permits_projection, twin, ident)
+            require(approved, "FORBIDDEN", 403)
         return await asyncio.to_thread(store.projection, twin, ident, node)
+
+    if game is not None:
+        from .temporal_twin_game_http import register
+        register(app, store, game, authorize, request_body)
     return app
 
 
@@ -218,7 +230,7 @@ def configured_store():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("init", "serve"))
+    parser.add_argument("command", choices=("init", "init-game", "serve"))
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", default=8085, type=int)
     args = parser.parse_args()
@@ -226,12 +238,20 @@ def main():
         store = configured_store()
         if args.command == "init":
             store.initialize()
+        elif args.command == "init-game":
+            from .temporal_twin_game import Game
+            Game(store).initialize()
         else:
             import uvicorn
             policy = policy_loader(Path(os.environ.get("TWIN_POLICY_FILE", "")))
             store.ready()
             policy()
-            uvicorn.run(create_app(store, policy), host=args.host, port=args.port,
+            game = None
+            if os.environ.get("TWIN_GAME_ENABLED") == "1":
+                from .temporal_twin_game import Game
+                game = Game(store)
+                game.ready()
+            uvicorn.run(create_app(store, policy, game), host=args.host, port=args.port,
                         access_log=False, log_level="warning")
     except (TwinError, OSError, ValueError, sqlite3.Error):
         parser.exit(1, "temporal twin authority or configuration unavailable\n")

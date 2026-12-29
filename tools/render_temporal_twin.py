@@ -19,12 +19,13 @@ DEFAULT = {"namespace": "temporal-twin", "server_image": "nginxqa-server:local",
            "database_cidrs": [], "database_port": 5432, "kube_api_cidrs": [],
            "kube_api_ports": [443, 6443], "ingress_namespaces": [],
            "database_secret": "temporal-twin-db", "policy_secret": "temporal-twin-policy",
-           "operator_secret": "temporal-twin-operator", "catalog_config": "temporal-twin-catalog"}
+           "operator_secret": "temporal-twin-operator", "catalog_config": "temporal-twin-catalog", "game_enabled": False}
 
 
 def validate(raw):
     require(isinstance(raw, dict) and not set(raw) - set(DEFAULT), "UNKNOWN_DEPLOYMENT_OPTION")
     cfg = {**DEFAULT, **raw}
+    require(type(cfg["game_enabled"]) is bool, "INVALID_GAME_OPTION")
     for k in ("namespace", "database_secret", "policy_secret", "operator_secret", "catalog_config"):
         namespace(cfg[k])
     require(cfg["namespace"] not in {"default", "kube-system", "kube-public", "kube-node-lease", "nginx-qa"},
@@ -65,7 +66,8 @@ def crd(cfg):
         "twinId": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$"},
         "branch": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$"},
         "snapshot": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
-        "suspend": {"type": "boolean", "default": False}}}
+        "suspend": {"type": "boolean", "default": False},
+        "followGame": {"type": "boolean", "default": False}}}
     status = {"type": "object", "properties": {
         "observedGeneration": {"type": "integer", "format": "int64"},
         "phase": {"type": "string", "enum": ["Ready", "Applying", "Blocked", "Suspended"]},
@@ -111,6 +113,8 @@ def pod(cfg, role, *, bootstrap=False):
         if not bootstrap:
             volume("policy", "secret", cfg["policy_secret"], "/policy")
             env.append({"name": "TWIN_POLICY_FILE", "value": "/policy/policy.json"})
+            if cfg["game_enabled"]:
+                env.append({"name":"TWIN_GAME_ENABLED","value":"1"})
     container = {"name": role, "image": cfg["server_image"], "imagePullPolicy": cfg["pull_policy"],
                  "command": command, "args": args, "env": env, "volumeMounts": mounts,
                  "securityContext": security(),
@@ -171,7 +175,14 @@ def render(raw, phase="deploy"):
     for account in (PREFIX + "-api", PREFIX + "-operator", SA):
         items.append(obj(cfg, "v1", "ServiceAccount", account, automountServiceAccountToken=False))
     items += policies(cfg)
-    if phase == "bootstrap":
+    if phase == "game":
+        require(cfg["game_enabled"], "GAME_NOT_ENABLED")
+        spec = pod(cfg, "bootstrap", bootstrap=True)
+        spec["containers"][0]["args"] = ["init-game"]
+        items.append(obj(cfg, "batch/v1", "Job", PREFIX + "-game-migration",
+                         spec={"backoffLimit": 0, "activeDeadlineSeconds": 180,
+                               "template": {"metadata": {"labels": labels("bootstrap")}, "spec": spec}}))
+    elif phase == "bootstrap":
         items.append(obj(cfg, "batch/v1", "Job", PREFIX + "-bootstrap",
                          spec={"backoffLimit": 0, "activeDeadlineSeconds": 180,
                                "template": {"metadata": {"labels": labels("bootstrap")},
@@ -207,7 +218,7 @@ def render(raw, phase="deploy"):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--phase", choices=("namespace", "bootstrap", "deploy"), default="deploy")
+    parser.add_argument("--phase", choices=("namespace", "bootstrap", "game", "deploy"), default="deploy")
     args = parser.parse_args()
     try:
         print(json.dumps(render(json.loads(args.config.read_text(encoding="utf-8")), args.phase), indent=2))

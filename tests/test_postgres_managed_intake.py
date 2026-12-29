@@ -305,3 +305,151 @@ class OnlineIntakeTests(unittest.TestCase):
         with sqlite3.connect(target/"managed-runtime-v3.sqlite3") as c:
             rows=c.execute("SELECT status FROM v3_intake_requests ORDER BY status").fetchall()
         self.assertEqual(rows,[("activated",),("pending",)])
+
+    def test_game_evolution_real_intake_phone_result_and_review_gate(self):
+        """Actual PG intake, Git, phone discovery, ACK, two review decisions.
+
+        Worker responses are deterministic fixtures, not an LLM provider call.
+        """
+        import secrets
+        from nginx_qa.temporal_twin_game import Game
+        from nginx_qa.temporal_twin_http import Policy, create_app as twin_app
+        from nginx_qa.temporal_twin_native import GitTaskPublisher, NativeBridge, marker, RESULT
+        from nginx_qa.temporal_twin import canonical
+        from nginx_qa.managed_v3_agent import stage_agent_result
+        from nginx_qa import managed_v3_workflow as workflow
+        from tests.test_postgres_temporal_twin import PostgresTemporalTwinTests
+        from tests.test_temporal_twin_game import TWIN, TIME, GAME, topology, policy_for
+        from tools.managed_sequence_client import SequentialClient, ProtocolError
+
+        twin_store = PostgresTemporalTwinTests.make_store(self)
+        game = Game(twin_store)
+        game.initialize()
+        initial = twin_store.create(TWIN, "admin", {"request_id":"create","time":TIME,
+                                                     "graph":topology("genome")})["snapshot"]
+        token, source_token = secrets.token_hex(32), secrets.token_hex(32)
+        policy = policy_for({"player": token, "source": source_token})
+        app = twin_app(twin_store, lambda: Policy(policy), game)
+        web = TestClient(app)
+        page = None
+        if os.environ.get("QA_TWIN_BROWSER") == "1":
+            from tools.temporal_twin_game_browser import browser_game
+            context = browser_game(app,TWIN,token,source_token)
+            page = context.__enter__()
+            self.addCleanup(context.__exit__,None,None,None)
+            initial = twin_store.head(TWIN,"actual")["id"]
+            page.locator("#node").fill("heart")
+            page.locator("#gain").fill("0.60")
+            page.locator("#input-node").select_option("genome")
+            page.locator("#time").fill("2000-01-02T00:00:00Z")
+            page.get_by_role("button",name="Передать агентам").click()
+            page.get_by_text("Ожидает спринт",exact=False).wait_for()
+            task = game.list(TWIN)[0]
+        else:
+            observation = {"event_id":"original-interaction","observed_at":"2000-01-01T01:00:00Z","node":"genome",
+                           "measurements":{"progress":{"value":0.6,"unit":"synthetic-unit"}}}
+            r=web.post("/v1/twins/"+TWIN+"/observations",json=observation,headers={"Authorization":"Bearer "+source_token})
+            self.assertEqual(r.status_code,200,r.text)
+            initial=r.json()["snapshot"]
+            request = {"request_id":"game-first", "base":initial, "time":"2000-01-02T00:00:00Z",
+                       "graph":topology("genome","heart")}
+            response = web.post(GAME+"/scenarios", json=request, headers={"Authorization":"Bearer "+token})
+            self.assertEqual(response.status_code,200,response.text)
+            task = response.json()
+        publisher = GitTaskPublisher(self.f.canonical_remote, {"url":str(self.f.remote),"allow_create":True},
+                                      "refs/heads/main", self.f.commit, scratch=self.store.scratch, allow_local=True)
+        bridge = NativeBridge(game,self.a_intake,publisher,"9002","main",
+                              lambda t,a: policy["actors"][a]["enabled"])
+        # Same deterministic task commit; no branch overwrite or duplicate sprint.
+        self.assertEqual(publisher.publish(game.get(TWIN,task["id"])),publisher.publish(game.get(TWIN,task["id"])))
+        self.assertEqual(bridge.once(TWIN),1)
+        task = game.get(TWIN,task["id"])
+        sprint = task["binding"]["sprint"]
+        self.assertEqual(self.counts()[0],1)
+        self.assertEqual(bridge.once(TWIN),0)
+        agents = TestClient(agent_app(self.b_protocol))
+        class LocalSequence(SequentialClient):
+            def _request(self,path,credential,payload=None,*,method="POST"):
+                r=agents.request(method,path,json=payload,headers={ROLE_TOKEN_HEADER:credential})
+                if r.status_code!=200:
+                    raise ProtocolError(r.status_code)
+                return r.json()
+        sequence = LocalSequence("http://127.0.0.1",TOKEN,"https://"+self.f.canonical_remote+".git","9002")
+
+        def submit_worker(suffix, data):
+            identity = sequence.whoami()
+            self.assertEqual(identity["agent"]["phone"],"2864")
+            aid=identity["active_task"]["id"]
+            seq=sequence.acknowledge(aid)
+            self.assertTrue(seq["execution_authorized"])
+            state=self.store.state("9002",sprint)["state"]
+            assignment=next(a for a in state["assignments"] if a["assignment_id"]==aid)
+            workspace=next(w for w in state["workspaces"] if w["workspace_id"]==assignment["workspace_id"])
+            repo=self.root/("game-result-"+suffix)
+            self.f.git("clone",str(self.store.artifacts/(workspace["artifact"]+".bundle")),str(repo))
+            self.f.git("checkout","-B",workspace["native_branch"],workspace["head"],cwd=repo)
+            self.f.git("config","user.name","Synthetic agent",cwd=repo)
+            self.f.git("config","user.email","agent@example.invalid",cwd=repo)
+            (repo/RESULT).write_text(canonical(data),encoding="utf-8")
+            self.f.git("add",RESULT,cwd=repo)
+            self.f.git("commit","-m","Synthetic model result",cwd=repo)
+            bundle=self.root/("game-result-"+suffix+".bundle")
+            self.f.git("bundle","create",str(bundle),"HEAD",cwd=repo)
+            commit=self.f.git("rev-parse","HEAD",cwd=repo)
+            stage_agent_result(self.store,"9002",sprint,aid,bundle)
+            result=sequence.submit({"assignment_id":aid,"status":"DONE","result":"Synthetic model result",
+                "from_commit":assignment["initial_head_commit"],"git_commit":commit,"git_branch":workspace["legacy_branch"]})
+            self.assertEqual(result["status"],"REVIEWS_PENDING")
+            return workflow.status(self.store,"9002",sprint)["active_reviews"]
+
+        def decide(review, decision):
+            phone=review["reviewer_phone"]
+            headers={ROLE_TOKEN_HEADER:"test-only-role-"+phone}
+            path="/api/v1/projects/9002/agents/"+phone+"/whoami"
+            identity=agents.post(path,json={"message":"Who am I?"},headers=headers)
+            self.assertEqual(identity.status_code,200,identity.text)
+            self.assertEqual(identity.json()["active_task"]["id"],review["assignment_id"])
+            body={"assignment_id":review["assignment_id"],"status":decision}
+            if decision=="REJECT":
+                body["feedback"]="Correct the synthetic graph result."
+            r=agents.post(path,json=body,headers=headers)
+            self.assertEqual(r.status_code,200,r.text)
+
+        bad={**marker(task),"graph":topology("genome")}
+        reviews=submit_worker("bad",bad)
+        decide(reviews[0],"REJECT")
+        self.assertEqual(bridge.once(TWIN),0)
+        self.assertEqual(game.get(TWIN,task["id"])["status"],"submitted")
+        reviews=submit_worker("corrected",marker(task))
+        self.assertEqual(len(reviews),2)
+        self.assertNotEqual(reviews[0]["reviewer_phone"],reviews[1]["reviewer_phone"])
+        decide(reviews[0],"APPROVE")
+        self.assertEqual(bridge.once(TWIN),0)
+        decide(reviews[1],"APPROVE")
+        self.assertTrue(workflow.reconcile_one(self.store,"9002",sprint,{}))
+        # Revocation prevents publication even after a completed native sprint.
+        policy["actors"]["player"]["enabled"]=False
+        self.assertEqual(bridge.once(TWIN),0)
+        policy["actors"]["player"]["enabled"]=True
+        self.assertEqual(bridge.once(TWIN),1)
+        result=game.get(TWIN,task["id"])["result"]
+        self.assertEqual(twin_store.snapshot(TWIN,result["snapshot"])["mode"],"simulation")
+        self.assertEqual(len(twin_store.snapshot(TWIN,result["snapshot"])["graph"]["nodes"]),2)
+        self.assertEqual(twin_store.head(TWIN,"actual")["id"],initial)
+        self.assertEqual(bridge.once(TWIN),0)
+        self.assertEqual(self.counts()[0],1)
+        if page is not None:
+            page.get_by_role("button",name="Обновить").click()
+            page.get_by_text("Проверено и сохранено",exact=False).wait_for()
+            page.get_by_role("button",name="Открыть историю").click()
+            page.locator("#organ-grid").get_by_text("heart",exact=True).first.wait_for()
+            page.get_by_role("button",name="Запустить сценарий").click()
+            page.get_by_text("Сценарий выбран для оператора.").wait_for()
+            if os.environ.get("QA_TWIN_BROWSER_SCREENSHOT"):
+                page.screenshot(path=os.environ["QA_TWIN_BROWSER_SCREENSHOT"],full_page=True)
+        if os.environ.get("QA_TWIN_GAME_REPORT"):
+            Path(os.environ["QA_TWIN_GAME_REPORT"]).write_text(json.dumps({
+                "synthetic":True,"browser":page is not None,"original_observation":True,
+                "native_sprint":sprint,"native_phones":["2864","2891","2892"],
+                "rejection_and_rework":True,"two_approvals":True,"actual_unchanged_after_correction":True,
+                "final_simulation":result,"organ_components":2,"provider_api_calls":0},indent=2),encoding="utf-8")

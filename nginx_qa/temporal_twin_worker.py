@@ -12,6 +12,7 @@ import uvicorn
 
 from .temporal_twin import TwinError, name, sha
 from .temporal_twin_client import Client
+from .temporal_twin_organs import model
 
 
 def main():
@@ -26,6 +27,12 @@ def main():
             data = client.call("GET", path)
             if data["snapshot"] != snapshot or data["node"] != node:
                 raise TwinError("PROJECTION_MISMATCH")
+            if data["state"]["kind"] == "organ-model":
+                projection = data["organ_model"]
+                if (projection["model"] != "synthetic-organ-v1" or projection["validated"] is not False
+                        or not 1 <= len(projection["inputs"]) <= 32
+                        or [model(data["state"], signal) for signal in projection["inputs"]] != projection["outputs"]):
+                    raise TwinError("ORGAN_MODEL_MISMATCH")
         except (TwinError, KeyError, ValueError):
             return JSONResponse({"ready": False}, status_code=503)
         return {"ready": True}

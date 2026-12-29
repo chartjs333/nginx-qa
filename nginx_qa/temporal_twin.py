@@ -509,6 +509,10 @@ class Store:
         node = name(node)
         n = snap["graph"]["nodes"].get(node)
         require(n is not None, "NODE_NOT_FOUND", 404)
-        return {"snapshot": ident, "mode": snap["mode"], "time": snap["time"], "node": node, "state": n,
-                "edges": [e for e in snap["graph"]["edges"] if node in (e["from"], e["to"])],
-                "predictions": snap["predictions"].get(node, {})}
+        result = {"snapshot": ident, "mode": snap["mode"], "time": snap["time"], "node": node, "state": n,
+                  "edges": [e for e in snap["graph"]["edges"] if node in (e["from"], e["to"])],
+                  "predictions": snap["predictions"].get(node, {})}
+        if n["kind"] == "organ-model":
+            from .temporal_twin_organs import model_projection
+            result["organ_model"] = model_projection(snap["graph"], node)
+        return result

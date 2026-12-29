@@ -16,7 +16,7 @@ permissions:
 jobs:
   postgres:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
     services:
       postgres:
         image: postgres:16
@@ -38,6 +38,24 @@ jobs:
           python-version: "3.12"
       - run: python -m pip install -r requirements-dev.txt -r requirements-postgres.txt
       - run: python -m unittest discover -s tests -p "*temporal_twin*.py" -v
+      - name: Install browser for isolated game qualification
+        run: |
+          python -m pip install playwright==1.51.0
+          python -m playwright install --with-deps chromium
+      - name: Play one synthetic life through real native intake and two phone reviewers
+        env:
+          QA_TWIN_BROWSER: "1"
+          QA_TWIN_BROWSER_SCREENSHOT: ${{ runner.temp }}/game-browser.png
+          QA_TWIN_GAME_REPORT: ${{ runner.temp }}/game-report.json
+        run: python -m unittest tests.test_postgres_managed_intake.OnlineIntakeTests.test_game_evolution_real_intake_phone_result_and_review_gate -v
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: synthetic-game-qualification
+          path: |
+            ${{ runner.temp }}/game-browser.png
+            ${{ runner.temp }}/game-report.json
+          if-no-files-found: ignore
       - name: Run synthetic organism lifecycle on local authority
         run: python -m tools.demo_temporal_twin_organism --directory "${{ runner.temp }}/synthetic-person"
       - uses: actions/upload-artifact@v4

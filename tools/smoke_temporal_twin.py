@@ -134,15 +134,17 @@ def setup(root):
     cfg = {"namespace": NS, "server_image": "nginxqa-server:local", "pull_policy": "Never",
            "authority_id": str(uuid.uuid4()), "database_cidrs": [os.environ["TWIN_TEST_DB_IP"] + "/32"],
            "kube_api_cidrs": sorted({ip + ("/128" if ":" in ip else "/32") for ip in ips}),
-           "kube_api_ports": sorted(set(ports))}
+           "kube_api_ports": sorted(set(ports)), "game_enabled": True}
     apply(render(cfg, "namespace"))
     actors = {}
     tokens = {}
     for role, ident, extra in (
-        ("admin", "admin", {}), ("operator", "operator", {}),
+        ("admin", "admin", {}), ("operator", "operator", {}), ("player", "player", {}),
         ("source", "source", {"scope": {"a": ["signal"], "b": ["signal"]}}),
-        ("module", "node-a", {"scope": ["a"], "branches": ["actual", "forecast", "sim"]}),
-        ("module", "node-b", {"scope": ["b"], "branches": ["actual", "forecast", "sim"]}),
+        ("module", "node-a", {"scope": ["a"], "branches": ["actual", "forecast", "sim"], "game_scenarios": True}),
+        ("module", "node-b", {"scope": ["b"], "branches": ["actual", "forecast", "sim"], "game_scenarios": True}),
+        ("module", "node-heart", {"scope": ["heart"], "branches": [], "game_scenarios": True}),
+        ("module", "node-lung", {"scope": ["lung"], "branches": [], "game_scenarios": True}),
     ):
         token = secrets.token_urlsafe(32)
         path = root / (ident + ".token")
@@ -154,14 +156,17 @@ def setup(root):
     secret("temporal-twin-db", {"dsn": f"postgresql://postgres:{password}@{os.environ['TWIN_TEST_DB_IP']}:5432/postgres"})
     secret("temporal-twin-policy", {"policy.json": json.dumps({"actors": actors})})
     secret("temporal-twin-operator", {"token": tokens["operator"].read_text()})
-    for node in ("a", "b"):
+    for node in ("a", "b", "heart", "lung"):
         secret(credential_name(TWIN, node), {"token": tokens["node-" + node].read_text()})
     apply({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "temporal-twin-catalog", "namespace": NS},
-           "immutable": True, "data": {"modules.json": json.dumps({"reference": {
+           "immutable": True, "data": {"modules.json": json.dumps({module: {
                 "image": "nginxqa-server:local", "pull_policy": "Never",
-                "command": ["python", "-m", "nginx_qa.temporal_twin_worker"], "health_port": 8080}})}})
+                "command": ["python", "-m", "nginx_qa.temporal_twin_worker"], "health_port": 8080}
+                for module in ("reference", "heart", "lung")})}})
     apply(render(cfg, "bootstrap"))
     kube("wait", "--for=condition=complete", "job/temporal-twin-bootstrap", "--timeout=180s", timeout=190)
+    apply(render(cfg, "game"))
+    kube("wait", "--for=condition=complete", "job/temporal-twin-game-migration", "--timeout=180s", timeout=190)
     apply(render(cfg), dry=True)
     apply(render(cfg))
     kube("wait", "--for=condition=Established", "crd/temporaltwins.twins.nginxqa.io", "--timeout=60s")
@@ -235,6 +240,35 @@ def main():
         wait_state("actual", retired)
         assert admin.call("GET", path + "/snapshots/" + first)["graph"]["nodes"].keys() == {"a"}
         assert admin.call("GET", path + "/branches/forecast/head")["id"] == forecast
+        # The native review path is separately exercised with real Runtime v3
+        # in the PostgreSQL job. Here a disposable trusted fixture isolates
+        # actual Kubernetes reconciliation and model-worker readiness.
+        player = cli(port, tokens["player"])
+        organ_graph = {"nodes": [{"id": "heart", "kind": "organ-model", "module": "heart",
+                                 "params": {"level": 0.4, "gain": 0.5}},
+                                {"id": "lung", "kind": "organ-model", "module": "lung",
+                                 "params": {"level": 0.6, "gain": 0.5}}],
+                       "edges": [{"from": "heart", "to": "lung", "relation": "signal"}]}
+        scenario = player.call("POST", path + "/game/scenarios", {"request_id": "game-organ",
+                               "base": retired, "time": timestamp(27), "graph": organ_graph})
+        api = wait(lambda: pods("api"))[0]["metadata"]["name"]
+        kube("exec", api, "--", "python", "-c",
+             "import sys; from nginx_qa.temporal_twin_http import configured_store; "
+             "from nginx_qa.temporal_twin_game import Game; from nginx_qa.temporal_twin_native import marker; "
+             "g=Game(configured_store()); t,i=sys.argv[1:]; "
+             "b={'project':'fixture','sprint':'fixture','intake':'fixture','source_commit':'a'*40}; "
+             "g.bind(t,i,b); g.apply_verified(t,i,{'binding':b,'result_key':'fixture','commit':'b'*40,"
+             "'bundle':'c'*64,'reviewers':['fixture-a','fixture-b'],'marker':marker(g.get(t,i))})",
+             TWIN, scenario["id"])
+        selected = player.call("GET", path + "/game/scenarios")[0]["result"]
+        game_cr = cr("game", "game")
+        game_cr["spec"]["followGame"] = True
+        apply(game_cr)
+        wait_state("game", selected["snapshot"])
+        model_a = admin.call("GET", path + "/snapshots/" + selected["snapshot"] + "/nodes/heart")["organ_model"]
+        model_b = admin.call("GET", path + "/snapshots/" + selected["snapshot"] + "/nodes/lung")["organ_model"]
+        assert model_a["outputs"] != model_b["outputs"] and not model_a["validated"]
+        assert admin.call("GET", path + "/branches/actual/head")["id"] == retired
     assert wait(lambda: len(pods("api")) == 2)
     actual_cr = get("temporaltwin", "actual")
     deployments = get("deployments", "-l", OWNER + "=" + tag(actual_cr["metadata"]["uid"]))["items"]
@@ -253,6 +287,7 @@ def main():
                       "operator_replacement": True, "dynamic_module_lifecycle": True, "automatic_time_state_rules": True,
                       "forecast_isolation": True, "unapproved_image_blocked": True,
                       "pinned_projection": True, "source_scope_and_rbac": True,
+                      "game_follow_synthetic_review_fixture": True, "real_organ_model_workers": True,
                       "actual": retired, "forecast": forecast}), flush=True)
 
 
