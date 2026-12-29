@@ -5,10 +5,11 @@ from pathlib import Path
 import stat
 import tempfile
 import unittest
-from unittest.mock import patch
+from contextlib import nullcontext
+from unittest.mock import Mock
 from types import SimpleNamespace
 
-from nginx_qa.managed_v3_kube import check_artifact_root, prepare, MAX_FILE
+from nginx_qa.managed_v3_kube import check_artifact_root, prepare, MAX_FILE, pinned_ready
 from tools.render_managed_kubernetes import render, validate, LABEL, PART, COMPONENT
 
 BASE = {"database_cidrs": ["192.0.2.1/32"]}
@@ -116,6 +117,29 @@ class DeploymentTests(unittest.TestCase):
                     {**BASE, "intake_secret": "intake", "intake_env": {"OPENAI_API_KEY": {"secret": "key", "key": "key"}}}):
             with self.subTest(raw=raw), self.assertRaises(ValueError):
                 validate(raw)
+
+
+class ReadinessTests(unittest.TestCase):
+    def test_policy_probe_is_read_only_and_never_uses_writer_lock(self):
+        authority = Mock()
+        raw = Mock()
+        authority.raw.return_value = nullcontext(raw)
+        raw.transaction.return_value = nullcontext()
+        raw.execute.return_value.fetchone.return_value = ("digest",)
+        self.assertTrue(pinned_ready(authority, (("workflow", "digest"),)))
+        authority.connect.assert_not_called()
+        authority.check.assert_called_once_with(raw)
+        self.assertIn("READ ONLY", raw.execute.call_args_list[0].args[0])
+
+    def test_missing_or_stale_policy_prevents_readiness(self):
+        for row in (None, ("stale",)):
+            authority = Mock()
+            raw = Mock()
+            authority.raw.return_value = nullcontext(raw)
+            raw.transaction.return_value = nullcontext()
+            raw.execute.return_value.fetchone.return_value = row
+            self.assertFalse(pinned_ready(authority, (("workflow", "expected"),)))
+            authority.connect.assert_not_called()
 
 
 @unittest.skipUnless(os.name == "posix", "POSIX projected volume and permission semantics")

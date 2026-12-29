@@ -151,13 +151,16 @@ jobs:
         env:
           CLUSTER: ${{ matrix.cluster }}
         run: |
-          docker build -f Dockerfile.server -t nginxqa-server:local .
-          docker build -f Dockerfile.supervisor -t nginxqa-supervisor:local .
-          docker pull nginx:1.28-alpine
+          docker build --platform linux/amd64 --provenance=false --sbom=false -f Dockerfile.server -t nginxqa-server:local .
+          docker build --platform linux/amd64 --provenance=false --sbom=false -f Dockerfile.supervisor -t nginxqa-supervisor:local .
+          docker pull --platform linux/amd64 nginx:1.28-alpine
+          # Docker's containerd store may retain an index with missing
+          # foreign-architecture blobs; import an explicit platform archive.
+          docker image save --platform linux/amd64 --output "$CLUSTER_TEST_ROOT/control-images.tar" nginxqa-server:local nginx:1.28-alpine
           if [ "$CLUSTER" = kind ]; then
-            kind load docker-image nginxqa-server:local nginx:1.28-alpine --name qa-kube
+            kind load image-archive "$CLUSTER_TEST_ROOT/control-images.tar" --name qa-kube
           else
-            k3d image import nginxqa-server:local nginx:1.28-alpine -c qa-kube
+            k3d image import "$CLUSTER_TEST_ROOT/control-images.tar" -c qa-kube
           fi
           docker compose -f compose.cluster.node.yaml config --quiet
           set -o pipefail

@@ -107,9 +107,17 @@ def ready(role):
         policy = ("publication", digest(read_json(Path("/publication/targets.json"))))
     else:
         raise ValueError("unknown readiness role")
-    with authority.connect() as connection:
-        for name, expected in (policy, ("secret-scan", SecretPolicy.configured().digest)):
-            row = connection.execute("SELECT digest FROM v3_cluster_policy WHERE name=?", (name,)).fetchone()
+    return pinned_ready(authority, (policy, ("secret-scan", SecretPolicy.configured().digest)))
+
+
+def pinned_ready(authority, checks):
+    # Probes must not take the exclusive normal writer/placement advisory
+    # locks. A read-only snapshot also guarantees they cannot mutate policies.
+    with authority.raw() as raw, raw.transaction():
+        raw.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        authority.check(raw)
+        for name, expected in checks:
+            row = raw.execute("SELECT digest FROM v3_cluster_policy WHERE name=%s", (name,)).fetchone()
             if not row or row[0] != expected:
                 return False
     return True
