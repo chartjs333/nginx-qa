@@ -149,6 +149,7 @@ EXPECTED_SCHEMA_FILES = {
     "scope-change-request-v1.schema.json",
     "scope-human-decision-v1.schema.json",
     "sprint-dispatch-v1.schema.json",
+    "temporal-twin-v1.schema.json",
     "sprint-preflight-report-v1.schema.json",
     "start-sprint-from-git-response-v1.schema.json",
     "start-sprint-from-git-v1.schema.json",
@@ -3254,6 +3255,17 @@ class SprintSchemaContractTests(unittest.TestCase):
             "start-sprint-from-git-response-v1.schema.json": start_response_fixture(),
         }
         cases.update(prompt_archive_migration_schema_fixtures())
+        from nginx_qa.temporal_twin import hash_value
+        twin_snapshot = {
+            "schemaVersion": 1, "project": "1000", "twin": "synthetic",
+            "parent": None, "revision": 1, "logicalTime": "2026-01-01T00:00:00Z",
+            "recordedAt": "2026-01-01T00:00:00Z", "kind": "reconstructed",
+            "observationCursor": 0,
+            "state": {"graph": {"components": [], "edges": []}, "signals": {}, "artifactRefs": []},
+            "evidence": {"type": "initial-model"},
+            "previousArtifacts": {"global": [], "components": {}},
+        }
+        cases["temporal-twin-v1.schema.json"] = {"id": hash_value(twin_snapshot), **twin_snapshot}
         cases["legacy-scope-amendment-v2.schema.json"] = {
             **copy.deepcopy(cases["legacy-scope-amendment-v1.schema.json"]),
             "schema_version": 2,

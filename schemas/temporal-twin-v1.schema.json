@@ -1,0 +1,499 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/chartjs333/nginx-qa/schemas/temporal-twin-v1.schema.json",
+  "title": "Temporal Digital Twin Engine v1 contracts",
+  "description": "Snapshot response and reusable request schemas. Runtime additionally enforces relational, authorization, finite-number, chronology and content-hash invariants.",
+  "$ref": "#/$defs/snapshot",
+  "$defs": {
+    "slug": {
+      "type": "string",
+      "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+    },
+    "digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "time": {
+      "type": "string",
+      "format": "date-time",
+      "maxLength": 40
+    },
+    "signals": {
+      "type": "object",
+      "maxProperties": 128,
+      "propertyNames": {
+        "$ref": "#/$defs/slug"
+      },
+      "additionalProperties": {
+        "oneOf": [
+          {
+            "type": "boolean"
+          },
+          {
+            "type": "number",
+            "minimum": -1e+100,
+            "maximum": 1e+100
+          }
+        ]
+      }
+    },
+    "refs": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/digest"
+      },
+      "minItems": 0,
+      "maxItems": 128,
+      "uniqueItems": true
+    },
+    "component": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/slug"
+        },
+        "image": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9./:_-]{0,180}@sha256:[0-9a-f]{64}$"
+        },
+        "port": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1024,
+          "maximum": 65535
+        },
+        "parameters": {
+          "$ref": "#/$defs/signals"
+        },
+        "artifactRefs": {
+          "$ref": "#/$defs/refs"
+        }
+      },
+      "required": [
+        "id",
+        "image",
+        "port",
+        "parameters",
+        "artifactRefs"
+      ],
+      "additionalProperties": false
+    },
+    "edge": {
+      "type": "object",
+      "properties": {
+        "from": {
+          "$ref": "#/$defs/slug"
+        },
+        "to": {
+          "$ref": "#/$defs/slug"
+        },
+        "channel": {
+          "$ref": "#/$defs/slug"
+        }
+      },
+      "required": [
+        "from",
+        "to",
+        "channel"
+      ],
+      "additionalProperties": false
+    },
+    "graph": {
+      "type": "object",
+      "properties": {
+        "components": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/component"
+          },
+          "minItems": 0,
+          "maxItems": 32
+        },
+        "edges": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/edge"
+          },
+          "minItems": 0,
+          "maxItems": 128
+        }
+      },
+      "required": [
+        "components",
+        "edges"
+      ],
+      "additionalProperties": false
+    },
+    "state": {
+      "type": "object",
+      "properties": {
+        "graph": {
+          "$ref": "#/$defs/graph"
+        },
+        "signals": {
+          "$ref": "#/$defs/signals"
+        },
+        "artifactRefs": {
+          "$ref": "#/$defs/refs"
+        }
+      },
+      "required": [
+        "graph",
+        "signals",
+        "artifactRefs"
+      ],
+      "additionalProperties": false
+    },
+    "snapshot": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/digest"
+        },
+        "schemaVersion": {
+          "const": 1
+        },
+        "project": {
+          "$ref": "#/$defs/slug"
+        },
+        "twin": {
+          "$ref": "#/$defs/slug"
+        },
+        "parent": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/digest"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "revision": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "logicalTime": {
+          "$ref": "#/$defs/time"
+        },
+        "recordedAt": {
+          "$ref": "#/$defs/time"
+        },
+        "observationCursor": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "kind": {
+          "enum": [
+            "reconstructed",
+            "reviewed-model",
+            "observed-update",
+            "forecast"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/state"
+        },
+        "evidence": {
+          "type": "object"
+        },
+        "previousArtifacts": {
+          "type": "object",
+          "properties": {
+            "global": {
+              "$ref": "#/$defs/refs"
+            },
+            "components": {
+              "type": "object",
+              "propertyNames": {
+                "$ref": "#/$defs/slug"
+              },
+              "additionalProperties": {
+                "$ref": "#/$defs/refs"
+              },
+              "maxProperties": 32
+            }
+          },
+          "required": [
+            "global",
+            "components"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "id",
+        "schemaVersion",
+        "project",
+        "twin",
+        "parent",
+        "revision",
+        "logicalTime",
+        "recordedAt",
+        "observationCursor",
+        "kind",
+        "state",
+        "evidence",
+        "previousArtifacts"
+      ],
+      "additionalProperties": false
+    },
+    "create": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "$ref": "#/$defs/slug"
+        },
+        "logicalTime": {
+          "$ref": "#/$defs/time"
+        },
+        "state": {
+          "$ref": "#/$defs/state"
+        }
+      },
+      "required": [
+        "requestId",
+        "logicalTime",
+        "state"
+      ],
+      "additionalProperties": false
+    },
+    "observation": {
+      "type": "object",
+      "properties": {
+        "eventId": {
+          "$ref": "#/$defs/slug"
+        },
+        "measuredAt": {
+          "$ref": "#/$defs/time"
+        },
+        "signals": {
+          "$ref": "#/$defs/signals"
+        },
+        "artifactRefs": {
+          "$ref": "#/$defs/refs"
+        },
+        "informationRequestId": {
+          "$ref": "#/$defs/slug"
+        }
+      },
+      "required": [
+        "eventId",
+        "measuredAt",
+        "signals",
+        "artifactRefs"
+      ],
+      "additionalProperties": false
+    },
+    "consent": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "$ref": "#/$defs/slug"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "autoSync": {
+          "type": "boolean"
+        },
+        "expiresAt": {
+          "$ref": "#/$defs/time"
+        },
+        "signals": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/slug"
+          },
+          "minItems": 0,
+          "maxItems": 128,
+          "uniqueItems": true
+        },
+        "allowArtifacts": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "requestId",
+        "enabled",
+        "autoSync",
+        "expiresAt",
+        "signals",
+        "allowArtifacts"
+      ],
+      "additionalProperties": false
+    },
+    "proposal": {
+      "type": "object",
+      "properties": {
+        "baseSnapshot": {
+          "$ref": "#/$defs/digest"
+        },
+        "logicalTime": {
+          "$ref": "#/$defs/time"
+        },
+        "mode": {
+          "enum": [
+            "advance",
+            "reconstruct"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/state"
+        },
+        "observationRefs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "source": {
+                "$ref": "#/$defs/slug"
+              },
+              "eventId": {
+                "$ref": "#/$defs/slug"
+              }
+            },
+            "required": [
+              "source",
+              "eventId"
+            ],
+            "additionalProperties": false
+          },
+          "minItems": 0,
+          "maxItems": 128
+        },
+        "restoreFrom": {
+          "$ref": "#/$defs/digest"
+        }
+      },
+      "required": [
+        "baseSnapshot",
+        "logicalTime",
+        "mode",
+        "state",
+        "observationRefs"
+      ],
+      "additionalProperties": false
+    },
+    "restore": {
+      "type": "object",
+      "properties": {
+        "baseSnapshot": {
+          "$ref": "#/$defs/digest"
+        },
+        "restoreFrom": {
+          "$ref": "#/$defs/digest"
+        },
+        "logicalTime": {
+          "$ref": "#/$defs/time"
+        }
+      },
+      "required": [
+        "baseSnapshot",
+        "restoreFrom",
+        "logicalTime"
+      ],
+      "additionalProperties": false
+    },
+    "apply": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "$ref": "#/$defs/slug"
+        },
+        "sprintId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+        },
+        "resultKey": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+        }
+      },
+      "required": [
+        "requestId",
+        "sprintId",
+        "resultKey"
+      ],
+      "additionalProperties": false
+    },
+    "bind": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "$ref": "#/$defs/slug"
+        },
+        "sprintId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+        }
+      },
+      "required": [
+        "requestId",
+        "sprintId"
+      ],
+      "additionalProperties": false
+    },
+    "forecast": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "$ref": "#/$defs/slug"
+        },
+        "baseSnapshot": {
+          "$ref": "#/$defs/digest"
+        },
+        "targetTime": {
+          "$ref": "#/$defs/time"
+        },
+        "signals": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/slug"
+          },
+          "minItems": 1,
+          "maxItems": 128,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "requestId",
+        "baseSnapshot",
+        "targetTime",
+        "signals"
+      ],
+      "additionalProperties": false
+    },
+    "informationRequest": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "$ref": "#/$defs/slug"
+        },
+        "signals": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/slug"
+          },
+          "minItems": 1,
+          "maxItems": 128,
+          "uniqueItems": true
+        },
+        "expiresAt": {
+          "$ref": "#/$defs/time"
+        }
+      },
+      "required": [
+        "requestId",
+        "signals",
+        "expiresAt"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

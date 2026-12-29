@@ -1,0 +1,9 @@
+# Synthetic/demo scope; create the matching twin and credential before applying.
+apiVersion: twins.nginx-qa.io/v1alpha1
+kind: TemporalTwin
+metadata:
+  name: demo-twin
+spec:
+  projectId: "1000"
+  twinId: demo
+  paused: true
