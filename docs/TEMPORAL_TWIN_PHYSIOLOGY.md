@@ -115,7 +115,12 @@ uncertainty analysis, consent/privacy and appropriate clinical governance.
 
 Version `physiology-reference-v1` must stay reproducible for pending replay.
 Future equation/format changes must use versioned dispatch, not change the
-historical calculation. No raw PDF content, observations or person identity
+historical calculation. A dense free-form graph may omit the duplicated
+link annotation (explicit link_scope); the original graph retains every edge.
+If embedding the new report would exceed the original artifact quota, the
+compact proposal format 2 binds the same derived reference-v1 challenge
+without increasing the pre-existing proposal envelope. The output report
+and reviewers are still required; no size or authorization gate is disabled. No raw PDF content, observations or person identity
 is put into the new challenge. Original observations remain governed by the
 existing consent/security boundary.
 

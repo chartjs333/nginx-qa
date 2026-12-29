@@ -9,7 +9,7 @@ import re
 from pathlib import Path
 
 from .temporal_twin import TwinError, canonical, decode, name, require, sha
-from .temporal_twin_game import task_marker
+from .temporal_twin_game import expected_physiology, task_marker
 
 TASK = "twin-evolution-task.json"
 RESULT = "twin-evolution-result.json"
@@ -171,10 +171,11 @@ class NativeBridge:
                             "NATIVE_MARKER_MISMATCH", 409)
             except (GitOperationFailed, TwinError, ValueError):
                 raise TwinError("NATIVE_MARKER_MISMATCH", 409) from None
-            if "physiology" in scenario["proposal"]:
+            physiology_report = expected_physiology(scenario["proposal"])
+            if physiology_report is not None:
                 try:
                     calculated = decode(git_blob(git, repo, commit, PHYSIOLOGY_RESULT))
-                    require(canonical(calculated) == canonical(scenario["proposal"]["physiology"]),
+                    require(canonical(calculated) == canonical(physiology_report),
                             "NATIVE_PHYSIOLOGY_RESULT_MISMATCH", 409)
                 except (GitOperationFailed, TwinError, ValueError):
                     raise TwinError("NATIVE_PHYSIOLOGY_RESULT_MISMATCH", 409) from None

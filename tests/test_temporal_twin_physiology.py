@@ -96,6 +96,16 @@ class PhysiologyTests(unittest.TestCase):
         adult=organ_graph(stage_document(9),TIME)
         self.assertTrue(any(e["mechanism"]=="abstract-signal" for e in evaluate(adult,"adult")["links"]))
 
+    def test_dense_generic_snapshot_remains_readable(self):
+        from nginx_qa.temporal_twin import graph
+        ids=["heart-"+str(i)+"x"*50 for i in range(1,129)]
+        doc={"nodes":[{"id":i,"kind":"organ-model","module":"heart"} for i in ids],
+             "edges":[{"from":a,"to":b,"relation":"signal"} for a in ids for b in ids][:1024]}
+        report=evaluate(graph(doc,TIME))
+        self.assertEqual(len(report["nodes"]),128)
+        self.assertEqual(report["link_scope"],"omitted-large-generic-graph")
+        self.assertIsNone(report["profile"])
+
     def test_measurements_and_absolute_time_never_enter_calculation(self):
         d=stage_document(9);s=organ_graph(d,TIME)
         other=organ_graph(d,"2026-12-29T00:00:00.000000Z")

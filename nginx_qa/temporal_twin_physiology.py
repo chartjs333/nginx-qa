@@ -213,7 +213,13 @@ def evaluate(state, stage=None, profile=None):
            "oxygen_path": path, "nodes": nodes, "links": links}
     if profile:
         doc["reference_inputs"] = profile_inputs(profile)
-    canonical(doc, 48*1024)
+    # Dense free-form legacy graphs may have 1,024 arbitrary edges. Keep
+    # their existing graph, but do not duplicate a huge list of abstract
+    # signals in the new report. Curriculum topology is always bounded.
+    if stage is None and len(canonical(doc)) > 48*1024:
+        doc["links"] = []
+        doc["link_scope"] = "omitted-large-generic-graph"
+    canonical(doc)
     return doc
 
 

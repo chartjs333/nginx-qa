@@ -317,6 +317,21 @@ class GameContract:
         inherited=self.certify(self.submit(same))["snapshot"]
         self.assertEqual(self.game.physiology_for_snapshot(TWIN,inherited)["profile"],"activity")
 
+    def test_dense_legacy_graph_retains_quota_and_review_challenge(self):
+        from tools.evaluate_temporal_twin_task import calculate
+        ids=["heart-"+str(i) for i in range(1,33)]
+        doc={"nodes":[organ(i,"heart") for i in ids],
+             "edges":[{"from":a,"to":b,"relation":"signal"} for a in ids for b in ids]}
+        row=self.submit({**self.proposal("dense"),"graph":doc})
+        proposal=self.game.get(TWIN,row["id"])["proposal"]
+        self.assertEqual(proposal["format"],2)
+        task=marker(self.game.get(TWIN,row["id"]))
+        report=calculate(task)
+        self.assertEqual(report["link_scope"],"omitted-large-generic-graph")
+        saved=self.certify(row)["snapshot"]
+        self.assertEqual(self.game.physiology_for_snapshot(TWIN,saved),{**report,"provenance":"reviewed-artifact"})
+        self.assertEqual(len(self.store.snapshot(TWIN,saved)["graph"]["edges"]),1024)
+
     def test_legacy_pending_and_historical_artifact_preserved(self):
         # Emulate a pending v1 registry entry written before physiology existed.
         # This is test DB construction, not a migration or production rewrite.

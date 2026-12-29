@@ -27,14 +27,29 @@ DDL = (
 )
 
 
+def expected_physiology(proposal):
+    """Version 1 stored reports; format 2 compact legacy-sized free graphs.
+
+    Format 2 is pinned to reference-v1 and no adult profile, so the full
+    challenge can be independently reconstructed without enlarging the
+    original proposal envelope or changing its graph/artifact quota.
+    """
+    if "physiology" in proposal:
+        return proposal["physiology"]
+    if proposal.get("format") == 2:
+        return physiology.evaluate(organ_graph(proposal["graph"], proposal["time"]))
+    return None
+
+
 def task_marker(ident, artifact, proposal):
     """Bounded synthetic task; never export the original anchor or dates."""
     value = {"scenario": ident, "request_sha256": artifact, "graph": proposal["graph"]}
     meta = proposal.get("development")
     if meta is not None:
         value["development"] = {k: meta[k] for k in ("course", "stage", "transition")}
-    if "physiology" in proposal:
-        value["physiology_challenge"] = physiology.challenge(proposal["physiology"])
+    report = expected_physiology(proposal)
+    if report is not None:
+        value["physiology_challenge"] = physiology.challenge(report)
     return value
 
 
@@ -185,6 +200,11 @@ class Game:
             proposal["development"] = meta
         stage = meta["stage"] if meta else None
         proposal["physiology"] = physiology.evaluate(state, stage, body.get("physiology_profile"))
+        if stage is None and len(canonical(proposal)) > MAX_ARTIFACT:
+            # New proposal, same-sized envelope as a legacy free graph.
+            # The format marks the mandatory derived native challenge.
+            del proposal["physiology"]
+            proposal["format"] = 2
         artifact = self._put(c, twin, proposal)
         ident = digest([twin, actor, request, artifact])
         c.execute("""INSERT INTO game_scenarios(twin,id,actor,request_id,fingerprint,artifact,status)
@@ -380,8 +400,8 @@ class Game:
             from .temporal_twin import graph
             state = graph(proposal["graph"], proposal["time"], base["graph"])
             calculated = simulate(state)
-            if "physiology" in proposal:
-                previous_report = proposal["physiology"]
+            previous_report = expected_physiology(proposal)
+            if previous_report is not None:
                 updated = physiology.evaluate(state, meta["stage"] if meta else None, previous_report["profile"])
                 require(updated == previous_report, "PHYSIOLOGY_ARTIFACT_MISMATCH", 409)
                 calculated["physiology"] = updated
