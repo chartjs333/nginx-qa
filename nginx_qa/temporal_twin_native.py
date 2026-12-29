@@ -96,7 +96,11 @@ def reviewed_result(state, domain):
     require(len(records) == 1 and records[0]["outcome"] == "DONE", "NATIVE_RESULT_UNVERIFIED", 409)
     receipt = records[0]
     assignments = [a for a in state["assignments"] if a["assignment_id"] == receipt["assignment_id"]]
-    require(len(assignments) == 1 and assignments[0]["status"] == "completed", "NATIVE_ASSIGNMENT_UNVERIFIED", 409)
+    require(len(assignments) == 1 and assignments[0]["status"] == "completed"
+            and tokens[0].get("source_occurrence_id") == assignments[0].get("occurrence_id")
+            and tokens[0].get("source_node_id") == assignments[0].get("node_id")
+            and bool(assignments[0].get("occurrence_id")) and bool(assignments[0].get("node_id")),
+            "NATIVE_ASSIGNMENT_UNVERIFIED", 409)
     reviews = [r for r in domain["review_assignments"] if r["result_key"] == key]
     require(len(reviews) == 2 and len({r["reviewer_id"] for r in reviews}) == 2
             and len({r["reviewer_phone"] for r in reviews}) == 2, "REVIEW_QUORUM_REQUIRED", 409)

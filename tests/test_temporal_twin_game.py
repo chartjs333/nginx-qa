@@ -132,6 +132,10 @@ class GameContract:
         value = self.proposal()
         value["graph"]["nodes"][1]["module"] = "unknown-image"
         self.assertEqual(self.client.post(GAME+"/scenarios", headers=self.auth(), json=value).status_code, 400)
+        value = self.proposal()
+        value["graph"]["nodes"][1]["id"] = "arbitrary-identifier"
+        value["graph"]["edges"][0]["to"] = "arbitrary-identifier"
+        self.assertEqual(self.client.post(GAME+"/scenarios",headers=self.auth(),json=value).status_code,400)
         observation = {"event_id": "one", "observed_at": "2000-01-01T01:00:00Z", "node": "genome",
                        "measurements": {"progress": {"value": 0.6, "unit": "synthetic-unit"}}}
         self.assertEqual(self.client.post(ROOT+"/observations", headers=self.auth("source"), json=observation).status_code, 200)
@@ -159,15 +163,15 @@ class ModelAndProofTests(unittest.TestCase):
         self.assertFalse(first["validated"])
 
     def test_quorum_requires_real_terminal_binding(self):
-        state = {"legacy_status": "completed", "assignments": [{"assignment_id": "build", "status": "completed"}]}
-        domain = {"workflow": {"transition_tokens": [{"status": "terminal", "result_key": "r"}]},
+        state = {"legacy_status": "completed", "assignments": [{"assignment_id": "build", "status": "completed", "occurrence_id": "occ", "node_id": "build"}]}
+        domain = {"workflow": {"transition_tokens": [{"status": "terminal", "result_key": "r", "source_occurrence_id": "occ", "source_node_id": "build"}]},
                   "result_receipts": [{"result_key":"r", "outcome":"DONE", "assignment_id":"build", "result_commit":"a"*40}],
                   "review_assignments": [{"assignment_id": str(i), "result_key": "r", "source_assignment_id": "build",
                   "reviewer_id": str(i), "reviewer_phone": str(i), "status":"decided", "decision":"APPROVE",
                   "result_commit": "a"*40} for i in (1,2)],
                   "reviews": [{"assignment_id":str(i), "result_key":"r", "decision":"APPROVE"} for i in (1,2)]}
         self.assertEqual(reviewed_result(state, domain)[1], ["1","2"])
-        for change in ("phone","decision","commit","missing","terminal"):
+        for change in ("phone","decision","commit","missing","terminal","occurrence"):
             corrupt = copy.deepcopy(domain)
             if change == "phone":
                 corrupt["review_assignments"][0]["reviewer_phone"] = "2"
@@ -177,6 +181,8 @@ class ModelAndProofTests(unittest.TestCase):
                 corrupt["review_assignments"][0]["result_commit"] = "b"*40
             elif change == "missing":
                 corrupt["reviews"].pop()
+            elif change == "occurrence":
+                corrupt["workflow"]["transition_tokens"][0]["source_occurrence_id"] = "different"
             else:
                 corrupt["workflow"]["transition_tokens"].append(corrupt["workflow"]["transition_tokens"][0])
             with self.subTest(change=change), self.assertRaises(TwinError):

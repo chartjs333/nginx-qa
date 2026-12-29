@@ -408,7 +408,8 @@ class OnlineIntakeTests(unittest.TestCase):
             path="/api/v1/projects/9002/agents/"+phone+"/whoami"
             identity=agents.post(path,json={"message":"Who am I?"},headers=headers)
             self.assertEqual(identity.status_code,200,identity.text)
-            self.assertEqual(identity.json()["active_task"]["id"],review["assignment_id"])
+            self.assertEqual(identity.json()["assignment_kind"],"review")
+            self.assertEqual(identity.json()["assignment"]["assignment_id"],review["assignment_id"])
             body={"assignment_id":review["assignment_id"],"status":decision}
             if decision=="REJECT":
                 body["feedback"]="Correct the synthetic graph result."
