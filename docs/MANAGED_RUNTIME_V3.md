@@ -1316,3 +1316,201 @@ operator services over real HTTP along with the existing native node
 failover. Real Telegram/Bot credentials, organization Git repositories,
 and physical multi-machine deployment acceptance remain environment
 qualification gates; they are not required to run the automated tests.
+
+## P0 — Kubernetes / K3s (additional distributed deployment profile)
+
+The optional Kubernetes deployment uses the **same** v3 PostgreSQL authority,
+artifact format, assignment leases, role/phone/session protocol, merge gates,
+intake receipts, review quorum and GC as `compose.cluster.control.yaml`.
+No migration, fallback to SQLite or new registry is performed by a Deployment.
+The existing Docker Compose profiles and commands are unchanged.
+
+```text
+          existing agents / operator UI / Telegram webhook / API
+                                |
+                 authenticated TLS ingress (operator-owned)
+                                |
+               Kubernetes / K3s (trusted control namespace)
+               agent gateway + private socket | intake replicas
+               controller replicas            | optional publisher
+                                |
+                      HA PostgreSQL + shared RWX artifacts
+                                |
+           physical Linux host A             physical Linux host B
+           compose.cluster.node.yaml         compose.cluster.node.yaml
+           isolated native C++ slots         isolated native C++ slots
+```
+
+**Security boundary:** only the trusted control plane runs inside Kubernetes.
+The C++ PID-1 executor/supervisor expects its own PID namespace, finite cgroup
+CPU/memory/PID limits, zero swap and an isolated network namespace. A standard
+Pod, or a NetworkPolicy alone, does not satisfy these proofs. Do not run native
+slots as ordinary/privileged Pods, mount the Docker socket, relax the supervisor,
+or execute a sprint in the trusted controller. Existing native node stacks
+still register with the authority and are distributed/fenced/fail over exactly
+as before. Existing external agents may run on other machines or in their own
+properly isolated execution environments.
+
+### Infrastructure and input contract
+
+- A dedicated Kubernetes namespace with Pod Security Admission `restricted`;
+  Linux nodes, functioning NetworkPolicy enforcement and CoreDNS using the
+  standard `k8s-app=kube-dns` label. The qualification tests exercise actual
+  kind Kubernetes and K3s via k3d (v1.32 API baseline). Deploy production on
+  a maintained Kubernetes/K3s release; do not use the CI cluster for production.
+- A pre-provisioned PostgreSQL HA endpoint, matching authority UUID/schema,
+  TLS certificate validation and a private DSN file, as in distributed Compose.
+  A pre-existing filesystem PVC with **ReadWriteMany** and resilient backing
+  storage, mounted onto the same artifact filesystem on native execution
+  hosts. The volume root must already be `root:10001`, mode `0770`.
+  The init container verifies this without chown/chmod or fsGroup rewriting.
+  K3s's default local-path storage is not a multi-node HA RWX filesystem.
+  A per-Pod SQLite DB, emptyDir artifact store, independent disk copies, or
+  production hostPath PV is not supported. Real infrastructure HA, backups,
+  capacity and restoration remain operator responsibilities.
+- Reviewed server image built from `Dockerfile.server` and the existing
+  NGINX gateway image; pin image digests in production. The profile neither
+  provisions the database nor changes existing data.
+- File-backed Secrets / ConfigMaps below. Use immutable, versioned resource
+  names and trusted operators; private source files outside Git. The server
+  cannot read Secret objects via Kubernetes API. Credentials are materialized
+  from kubelet projections into per-Pod private ordinary files (0400, containing
+  dirs 0700), preserving the existing readers' anti-symlink checks. Changing a
+  Secret/ConfigMap in place is not a live credential rollover; restart Pods
+  from reviewed versioned references after applying the existing policy-change
+  procedure.
+
+| Reference in values | Required keys | Optional keys |
+|---|---|---|
+| authority_secret | authority.json, dsn | ca.pem, client.crt, client.key |
+| workflow_config | workflow.json | — |
+| scan_config | policy.json | — |
+| agent_secret | roles.json | sessions.json |
+| intake_secret (opt-in) | intake.json | bot-token, explicitly listed intake_files |
+| publisher_secret (opt-in) | targets.json | explicitly listed publisher_files |
+
+The authority JSON is unchanged: `authority`, `schema`, `dsn_file`
+(`/cluster-config/dsn`). Any DSN TLS paths refer to the private files in
+`/cluster-config`. The Telegram config's `bot_token_file` points to
+`/intake-config/bot-token`. Publication credentials and known-hosts paths
+refer to `/publication/<filename>`. For intake's existing env-backed Git
+credential reference use `intake_env` with `QA_GIT_*` environment names and
+Secret key references, never values. The operator must configure appropriate
+HTTPS/SSH and Telegram destinations in `git_egress_cidrs`; only intake and
+publisher receive TCP 443/22 egress. Specify database CIDRs and port explicitly.
+The namespace has default-deny ingress/egress, plus scoped DNS, DB and
+specified ingress namespace allowances. No internet egress to an LLM is
+required by this profile.
+
+### Deploy
+
+From the checked-out reviewed commit, copy
+`deploy/kubernetes/values.example.json` to a private operator config. Edit
+image references, existing claim, Secret/ConfigMap names, database CIDRs,
+ingress namespaces and opt-in components. The renderer is standard Python and
+outputs deterministic Kubernetes JSON, with no Helm or cluster credentials.
+
+```bash
+# First verify the active kubeconfig/context; never run startup on an
+# unintended cluster.
+kubectl config current-context
+python -m tools.render_managed_kubernetes --config values.json --phase namespace | kubectl apply -f -
+# Use the namespace and versioned names from values.json.
+kubectl -n nginx-qa get pvc qa-v3-artifacts
+kubectl -n nginx-qa get pvc qa-v3-artifacts -o jsonpath='{.status.phase} {.spec.accessModes} {.spec.volumeMode}'
+kubectl -n nginx-qa create secret generic qa-v3-authority \
+  --from-file=authority.json=/private/authority.json --from-file=dsn=/private/dsn
+kubectl -n nginx-qa create configmap qa-v3-workflow --from-file=workflow.json=/private/workflow.json
+kubectl -n nginx-qa create configmap qa-v3-secret-policy --from-file=policy.json=/private/policy.json
+kubectl -n nginx-qa create secret generic qa-v3-agent-auth --from-file=roles.json=/private/roles.json
+# Optional intake profile as in the example:
+kubectl -n nginx-qa create secret generic qa-v3-intake --from-file=intake.json=/private/intake.json
+```
+
+Include the additional key files when using their features. Mark the
+Secret/ConfigMap objects immutable using your provisioning process; never
+commit rendered secrets or use `kubectl apply` with plaintext Secret manifests
+stored in last-applied annotations. The renderer emits references only.
+
+**New empty authority only:** run the explicit bootstrap Job once, after
+provisioning the claim and authority input. Skip this step entirely when using
+an existing cluster authority.
+
+```bash
+python -m tools.render_managed_kubernetes --config values.json --phase bootstrap | kubectl apply -f -
+kubectl -n nginx-qa wait --for=condition=complete job/qa-v3-bootstrap --timeout=180s
+```
+
+Bootstrap is a single-attempt Job; a failed or interrupted initialization
+requires inspection of both DB and artifact marker before attempting any
+repair. The existing authority is never reset or automatically adopted.
+
+```bash
+python -m tools.render_managed_kubernetes --config values.json --phase deploy | kubectl apply --dry-run=server -f -
+python -m tools.render_managed_kubernetes --config values.json --phase deploy | kubectl apply -f -
+kubectl -n nginx-qa rollout status deployment/qa-v3-controller
+kubectl -n nginx-qa rollout status deployment/qa-v3-agent
+kubectl -n nginx-qa rollout status deployment/qa-v3-intake  # if enabled
+kubectl -n nginx-qa get pods -o wide
+# Local operator access; ClusterIP only by default:
+kubectl -n nginx-qa port-forward svc/qa-v3-intake 8027:8081
+# In another terminal for the unchanged agent API:
+kubectl -n nginx-qa port-forward svc/qa-v3-agent 8025:8080
+```
+
+The existing web UI, HTTP endpoints, role-token session flow and Telegram webhook
+are unchanged. For remote clients use an operator-maintained authenticated TLS
+reverse proxy in an explicitly permitted ingress namespace. Route the operator
+and agent services separately; do not expose the private Unix-socket API or
+bootstrap job. No NodePort, LoadBalancer or public Ingress is created by default.
+Protect Kubernetes Secret storage with encryption at rest and restrict admin
+access (namespace operators can ultimately access the trusted plane).
+
+Controller and publisher readiness verifies the authority marker and pinned
+policy digests. Agent and intake use the existing HTTP health checks; the
+gateway has access to the socket and its own configuration only, not the
+artifact mount, database DSN or agent credentials. All Pods use non-root
+UID/GID 10001, disabled service-account token mounting, dropped capabilities,
+read-only root, RuntimeDefault seccomp and CPU/RAM/ephemeral-storage limits.
+Private scratch is removed with the Pod. These storage limits are scheduling/
+eviction controls, not hard per-process disk quotas; native execution quotas
+remain on the existing Compose execution hosts. The shared artifact budget is
+the existing v3 quota and GC, not multiplied per replica.
+
+Each enabled role defaults to two replicas, with a PodDisruptionBudget and
+preferred host anti-affinity. For required distinct physical scheduling set
+`require_distinct_hosts: true` and supply enough eligible nodes: a rolling
+update then replaces at most one replica at a time without requesting a spare
+node. A single-replica strict placement may briefly be unavailable during a
+planned update. PDBs do not protect against involuntary failure. Multiple Pods
+alone do not make the database, storage, API server or physical hosts HA.
+
+### Upgrade, rollback and coexistence
+
+Use identical reviewed policy content, authority UUID and artifact mount in
+Kubernetes and Compose. The existing policy pins reject mismatches. Safe
+scaling/Pod replacement does not move Git branches or reset assignments.
+When changing pinned policies, stop all writers (including Compose nodes,
+intake, publisher and external admission) and use the existing offline
+`cluster-reconfigure`/snapshot procedures; then deploy the matched
+configuration. Reverse rollout by stopping the Kubernetes Deployments and
+starting the previous compatible Compose control services with the same
+authority. Do not remove the PVC or DB. Skipping an optional service in a new
+render does not delete a previously deployed service: explicitly scale/delete
+that Deployment/Service/PDB if intentional. Never prune the namespace as a
+migration/rollback mechanism.
+
+### Qualification gate
+
+`test_managed_v3_kubernetes.py` checks renderer and projected-file contracts
+on the normal matrix. `.github/workflows/managed-kubernetes.yml` builds the
+real server and native images and runs `tools.smoke_managed_kubernetes` on
+both kind and K3s. The lab uses a disposable PostgreSQL instance and hostPath
+PV shared by simulated nodes on one CI host, **not** a production HA storage
+implementation. The smoke checks actual default-deny network enforcement,
+the private gateway, credential isolation, cross-Pod intake idempotency
+after abrupt Pod loss and real native Compose host failover while a controller
+Pod is removed. The final Git result and review quorum must be preserved.
+A physical multi-machine cluster, independent storage/database failover, real
+Telegram credentials and the organization's Git remotes still require
+environment-specific acceptance. No new external LLM API key is required.

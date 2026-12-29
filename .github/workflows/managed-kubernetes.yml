@@ -1,0 +1,208 @@
+name: Managed v3 Kubernetes and K3s qualification
+on:
+  push:
+    branches: [codex/native-registry-read-index]
+    paths:
+      - nginx_qa/**
+      - native/**
+      - Dockerfile.server
+      - Dockerfile.supervisor
+      - compose.cluster.*.yaml
+      - deploy/**
+      - tools/render_managed_kubernetes.py
+      - tools/smoke_managed_kubernetes.py
+      - tools/smoke_managed_cluster.py
+      - tests/test_managed_v3_kubernetes.py
+      - tests/native_cluster_probe.py
+      - .github/workflows/managed-kubernetes.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  hybrid:
+    name: ${{ matrix.cluster }} control plane and native Compose failover
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        cluster: [kind, k3s]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Validate deployment and prepare disposable authority
+        run: |
+          python -m pip install -r requirements-dev.txt -r requirements-postgres.txt
+          python -m unittest discover -s tests -p test_managed_v3_kubernetes.py -v
+          export CLUSTER_TEST_ROOT="$RUNNER_TEMP/qa-kube"
+          cat >> "$GITHUB_ENV" <<EOF
+          CLUSTER_TEST_ROOT=$CLUSTER_TEST_ROOT
+          KUBECONFIG=$CLUSTER_TEST_ROOT/kubeconfig
+          NGINX_QA_CLUSTER_CONFIG_DIR=$CLUSTER_TEST_ROOT/config
+          NGINX_QA_CLUSTER_ARTIFACT_DIR=$CLUSTER_TEST_ROOT/artifacts
+          NGINX_QA_MANAGED_WORKFLOW_DIR=$CLUSTER_TEST_ROOT/workflow
+          NGINX_QA_MANAGED_AGENT_AUTH_DIR=$CLUSTER_TEST_ROOT/auth
+          NGINX_QA_CLUSTER_JOBS_DIR=$CLUSTER_TEST_ROOT/jobs
+          NGINX_QA_CLUSTER_JOBS=cluster-probe
+          NGINX_QA_CLUSTER_NETWORK=qa-kube-db
+          NGINX_QA_CLUSTER_NODE=cleanup
+          NGINX_QA_WORKSPACE_GC_DELAY_SECONDS=0
+          EOF
+          mkdir -p "$CLUSTER_TEST_ROOT"/{config,workflow,auth,jobs/jobs,artifacts}
+          chmod 0755 "$CLUSTER_TEST_ROOT"
+          sudo chown root:10001 "$CLUSTER_TEST_ROOT/artifacts"
+          sudo chmod 0770 "$CLUSTER_TEST_ROOT/artifacts"
+          cp tests/native_cluster_probe.py "$CLUSTER_TEST_ROOT/jobs/jobs/probe.py"
+          chmod 0755 "$CLUSTER_TEST_ROOT/jobs/jobs/probe.py"
+          printf 'cluster-probe\t3\t/jobs/probe.py\n' > "$CLUSTER_TEST_ROOT/jobs/jobs.tsv"
+          docker network create qa-kube-db
+          python - <<'PYCI'
+          import json,os,secrets,subprocess,uuid
+          from pathlib import Path
+          root=Path(os.environ["CLUSTER_TEST_ROOT"])
+          password=secrets.token_hex(24)
+          print("::add-mask::"+password)
+          (root/"password").write_text(password)
+          (root/"password").chmod(0o600)
+          subprocess.run(["docker","run","-d","--name","qa-kube-db","--network","qa-kube-db",
+                          "-p","127.0.0.1:15432:5432","-e","POSTGRES_PASSWORD="+password,"postgres:16"],check=True)
+          authority=str(uuid.uuid4())
+          for sub,host,port in (("host","127.0.0.1",15432),("node","qa-kube-db",5432)):
+              file=root/("host-dsn" if sub=="host" else "config/dsn")
+              file.write_text(f"postgresql://postgres:{password}@{host}:{port}/postgres")
+              filename=root/"host-authority.json" if sub=="host" else root/"config/authority.json"
+              filename.write_text(json.dumps({"authority":authority,"schema":"cluster_qualification",
+                                             "dsn_file":str(file) if sub=="host" else "/cluster-config/dsn"}))
+          (root/"workflow/workflow.json").write_text(json.dumps({"nodes":{},"outcomes":{"cluster-probe":"DONE"}}))
+          (root/"auth/roles.json").write_text("{}")
+          PYCI
+          sudo chown -R root:10001 "$CLUSTER_TEST_ROOT/config"
+          sudo chmod 0750 "$CLUSTER_TEST_ROOT/config"
+          sudo chmod 0640 "$CLUSTER_TEST_ROOT/config/dsn" "$CLUSTER_TEST_ROOT/config/authority.json"
+          chmod 0600 "$CLUSTER_TEST_ROOT/host-dsn"
+          for i in $(seq 1 60); do docker exec qa-kube-db pg_isready -U postgres && break; sleep 1; done
+          docker exec qa-kube-db pg_isready -U postgres
+      - name: Install pinned cluster tool and start actual Kubernetes or K3s
+        env:
+          CLUSTER: ${{ matrix.cluster }}
+        run: |
+          set -euo pipefail
+          # Match kubectl to the cluster minor version instead of relying on the runner.
+          curl --fail --silent --show-error --location --retry 3 https://dl.k8s.io/release/v1.32.2/bin/linux/amd64/kubectl -o "$RUNNER_TEMP/kubectl"
+          curl --fail --silent --show-error --location --retry 3 https://dl.k8s.io/release/v1.32.2/bin/linux/amd64/kubectl.sha256 -o "$RUNNER_TEMP/kubectl.sha256"
+          (cd "$RUNNER_TEMP"; echo "$(cat kubectl.sha256)  kubectl" | sha256sum --check)
+          sudo install -m 0755 "$RUNNER_TEMP/kubectl" /usr/local/bin/kubectl
+          if [ "$CLUSTER" = kind ]; then
+            curl --fail --silent --show-error --location --retry 3 https://github.com/kubernetes-sigs/kind/releases/download/v0.27.0/kind-linux-amd64 -o "$RUNNER_TEMP/kind"
+            sudo install -m 0755 "$RUNNER_TEMP/kind" /usr/local/bin/kind
+            cat > "$CLUSTER_TEST_ROOT/kind.yaml" <<EOF
+          kind: Cluster
+          apiVersion: kind.x-k8s.io/v1alpha4
+          nodes:
+          - role: control-plane
+            extraMounts:
+            - hostPath: "$CLUSTER_TEST_ROOT/artifacts"
+              containerPath: /qa-artifacts
+          - role: worker
+            extraMounts:
+            - hostPath: "$CLUSTER_TEST_ROOT/artifacts"
+              containerPath: /qa-artifacts
+          - role: worker
+            extraMounts:
+            - hostPath: "$CLUSTER_TEST_ROOT/artifacts"
+              containerPath: /qa-artifacts
+          EOF
+            kind create cluster --name qa-kube --config "$CLUSTER_TEST_ROOT/kind.yaml" --wait 180s
+            kind get kubeconfig --name qa-kube > "$KUBECONFIG"
+            network=kind
+          else
+            curl --fail --silent --show-error --location --retry 3 https://github.com/k3d-io/k3d/releases/download/v5.8.3/k3d-linux-amd64 -o "$RUNNER_TEMP/k3d"
+            sudo install -m 0755 "$RUNNER_TEMP/k3d" /usr/local/bin/k3d
+            k3d cluster create qa-kube --servers 1 --agents 2 --image rancher/k3s:v1.32.2-k3s1 \
+              --volume "$CLUSTER_TEST_ROOT/artifacts:/qa-artifacts@all" \
+              --k3s-arg "--disable=traefik@server:*" --k3s-arg "--disable=servicelb@server:*" --wait --timeout 180s
+            k3d kubeconfig get qa-kube > "$KUBECONFIG"
+            network=k3d-qa-kube
+          fi
+          chmod 0600 "$KUBECONFIG"
+          kubectl wait --for=condition=Ready nodes --all --timeout=180s
+          kubectl get nodes -o wide
+          docker network connect "$network" qa-kube-db
+          db_ip=$(docker inspect qa-kube-db --format "{{(index .NetworkSettings.Networks \"$network\").IPAddress}}")
+          docker run --name qa-kube-deny --network "$network" -d python:3.12-slim-bookworm python -m http.server 8099
+          deny_ip=$(docker inspect qa-kube-deny --format "{{(index .NetworkSettings.Networks \"$network\").IPAddress}}")
+          # Prove the negative test target is actually available.
+          docker run --rm --network "$network" python:3.12-slim-bookworm python -c 'import sys,time,urllib.request
+          for i in range(30):
+              try:
+                  urllib.request.urlopen("http://"+sys.argv[1]+":8099",timeout=2).close()
+                  break
+              except OSError:
+                  time.sleep(1)
+          else:
+              raise RuntimeError("negative control not listening")' "$deny_ip"
+          echo "QA_KUBE_DB_IP=$db_ip" >> "$GITHUB_ENV"
+          echo "QA_KUBE_DENY_IP=$deny_ip" >> "$GITHUB_ENV"
+      - name: Build, import and test actual server and native images
+        env:
+          CLUSTER: ${{ matrix.cluster }}
+        run: |
+          docker build -f Dockerfile.server -t nginxqa-server:local .
+          docker build -f Dockerfile.supervisor -t nginxqa-supervisor:local .
+          docker pull nginx:1.28-alpine
+          if [ "$CLUSTER" = kind ]; then
+            kind load docker-image nginxqa-server:local nginx:1.28-alpine --name qa-kube
+          else
+            k3d image import nginxqa-server:local nginx:1.28-alpine -c qa-kube
+          fi
+          docker compose -f compose.cluster.node.yaml config --quiet
+          set -o pipefail
+          sudo env \
+            PATH="$PATH" KUBECONFIG="$KUBECONFIG" QA_KUBERNETES_DISPOSABLE=1 \
+            QA_KUBE_DB_IP="$QA_KUBE_DB_IP" QA_KUBE_DENY_IP="$QA_KUBE_DENY_IP" \
+            CLUSTER_TEST_ROOT="$CLUSTER_TEST_ROOT" \
+            NGINX_QA_CLUSTER_CONFIG_DIR="$NGINX_QA_CLUSTER_CONFIG_DIR" \
+            NGINX_QA_CLUSTER_ARTIFACT_DIR="$NGINX_QA_CLUSTER_ARTIFACT_DIR" \
+            NGINX_QA_MANAGED_WORKFLOW_DIR="$NGINX_QA_MANAGED_WORKFLOW_DIR" \
+            NGINX_QA_MANAGED_AGENT_AUTH_DIR="$NGINX_QA_MANAGED_AGENT_AUTH_DIR" \
+            NGINX_QA_CLUSTER_JOBS_DIR="$NGINX_QA_CLUSTER_JOBS_DIR" \
+            NGINX_QA_CLUSTER_JOBS="$NGINX_QA_CLUSTER_JOBS" \
+            NGINX_QA_CLUSTER_NETWORK="$NGINX_QA_CLUSTER_NETWORK" \
+            NGINX_QA_CLUSTER_NODE="$NGINX_QA_CLUSTER_NODE" \
+            NGINX_QA_WORKSPACE_GC_DELAY_SECONDS="$NGINX_QA_WORKSPACE_GC_DELAY_SECONDS" \
+            "$(command -v python)" -m tools.smoke_managed_kubernetes | tee kube-report.jsonl
+      - name: Diagnostics (no Secret dumps)
+        if: failure()
+        run: |
+          kubectl -n nginx-qa-qualification get pods,deploy,svc,job,pvc -o wide || true
+          kubectl -n nginx-qa-qualification get events --sort-by=.lastTimestamp || true
+          for role in controller agent intake publisher bootstrap; do
+            kubectl -n nginx-qa-qualification logs -l app.kubernetes.io/component="$role" --all-containers=true --tail=50 || true
+          done
+          for tag in a b; do
+            docker compose -f compose.cluster.node.yaml -p "qa-cluster-node-$tag" ps || true
+            docker compose -f compose.cluster.node.yaml -p "qa-cluster-node-$tag" logs --tail=50 || true
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: managed-kubernetes-${{ matrix.cluster }}
+          path: kube-report.jsonl
+          if-no-files-found: ignore
+      - name: Destroy disposable test infrastructure
+        if: always()
+        env:
+          CLUSTER: ${{ matrix.cluster }}
+        run: |
+          for tag in a b; do
+            docker compose -f compose.cluster.node.yaml -p "qa-cluster-node-$tag" down -v --remove-orphans || true
+          done
+          docker rm -f qa-kube-db qa-kube-deny || true
+          if [ "$CLUSTER" = kind ]; then kind delete cluster --name qa-kube || true
+          else k3d cluster delete qa-kube || true; fi
+          docker network rm qa-kube-db || true
+          if [ -n "$CLUSTER_TEST_ROOT" ]; then sudo rm -rf -- "$CLUSTER_TEST_ROOT"; fi

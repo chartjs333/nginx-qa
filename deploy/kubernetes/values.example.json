@@ -1,0 +1,17 @@
+{
+  "namespace": "nginx-qa",
+  "server_image": "registry.example.invalid/nginxqa-server:reviewed-release",
+  "gateway_image": "nginx:1.28-alpine",
+  "artifact_claim": "qa-v3-artifacts",
+  "authority_secret": "qa-v3-authority",
+  "workflow_config": "qa-v3-workflow",
+  "scan_config": "qa-v3-secret-policy",
+  "agent_secret": "qa-v3-agent-auth",
+  "intake_secret": "qa-v3-intake",
+  "publisher_secret": null,
+  "database_cidrs": ["192.0.2.10/32"],
+  "git_egress_cidrs": [],
+  "ingress_namespaces": [],
+  "replicas": {"controller": 2, "agent": 2, "intake": 2, "publisher": 2},
+  "require_distinct_hosts": false
+}
