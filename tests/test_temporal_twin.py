@@ -65,7 +65,7 @@ class TwinTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.path=Path(self.tmp.name)/"ledger.sqlite3"
+        self.path=Path(self.tmp.name).resolve(strict=True)/"ledger.sqlite3"
         self.now=NOW
         self.store=TwinStore(self.path,lambda:self.now)
         self.first=self.store.create(PROJECT,TWIN,create_body())
@@ -93,6 +93,11 @@ class TwinTests(unittest.TestCase):
         schema=json.loads(path.read_text(encoding="utf-8"))
         jsonschema.Draft202012Validator.check_schema(schema)
         jsonschema.Draft202012Validator(schema,format_checker=jsonschema.FormatChecker()).validate(self.first)
+
+    def test_noncanonical_storage_path_is_rejected(self):
+        aliased=self.path.parent/".."/self.path.parent.name/"other.sqlite3"
+        self.check_error("TWIN_STORAGE_UNSAFE",TwinStore,aliased)
+        self.assertFalse((self.path.parent/"other.sqlite3").exists())
 
     def test_creation_replay_and_restart(self):
         self.assertEqual(self.first,self.store.create(PROJECT,TWIN,create_body()))
@@ -330,7 +335,7 @@ class NativeBridgeTests(unittest.TestCase):
 class APITests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
-        self.path=Path(self.tmp.name)/"twin.sqlite3"
+        self.path=Path(self.tmp.name).resolve(strict=True)/"twin.sqlite3"
         env=patch.dict(os.environ,{"NGINX_QA_SCOPE_CONTROL_ADMIN_TOKEN":ADMIN,"NGINX_QA_TWIN_DATABASE":str(self.path),
           "NGINX_QA_TWIN_SOURCE_REGISTRY":json.dumps({PROJECT+"/"+TWIN+"/sensor":hashlib.sha256(SOURCE.encode()).hexdigest()}),
           "NGINX_QA_TWIN_OPERATOR_REGISTRY":json.dumps({PROJECT+"/"+TWIN:hashlib.sha256(MACHINE.encode()).hexdigest()})})

@@ -2,6 +2,7 @@ name: Temporal Twin P0 qualification
 on:
   push:
     branches: ["codex/temporal-digital-twin-p0"]
+    paths-ignore: ["docs/TEMPORAL_TWIN_QUALIFICATION.md"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -18,8 +19,33 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python -m pip install -r requirements-dev.txt
+      - id: dependencies
+        run: python -m pip install -r requirements-dev.txt
       - name: Temporal Twin targeted tests
         run: python -m unittest tests.test_temporal_twin -v
       - name: Entire repository regression
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: python -m unittest discover -s tests -q
+  kubernetes-api:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements-dev.txt
+      - name: Create isolated kind cluster
+        run: |
+          go install sigs.k8s.io/kind@v0.27.0
+          "$(go env GOPATH)/bin/kind" create cluster --name temporal-twin-p0 --wait 120s
+      - name: Real Kubernetes API qualification
+        env:
+          TEMPORAL_TWIN_KIND_QUALIFICATION: "1"
+        run: python tools/qualify_temporal_twin_kube.py
+      - name: Delete ephemeral cluster
+        if: ${{ always() }}
+        run: |
+          if [ -x "$(go env GOPATH)/bin/kind" ]; then
+            "$(go env GOPATH)/bin/kind" delete cluster --name temporal-twin-p0
+          fi

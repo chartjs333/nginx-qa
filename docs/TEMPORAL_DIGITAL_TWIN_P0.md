@@ -15,7 +15,7 @@ A twin is scoped to the canonical nginx-qa project phone and a pseudonymous twin
 
 ## Configuration (disabled by default)
 
-Set `NGINX_QA_TWIN_DATABASE` to a new absolute SQLite file in an operator-provisioned private directory; POSIX directory/file must not grant group/other access. On Windows provision equivalent ACLs. Use a local durable encrypted disk, protected backups and an appropriate retention/deletion process before sensitive data is considered. The ledger is not encrypted by the application. Never store raw DNA, medical files, personal identities, secrets, or credentials in model parameters, Git, Kubernetes manifests or ConfigMaps. Use pseudonymous IDs, synthetic values, and opaque SHA-256 artifact references. Revocation stops future ingestion/requests/review application using that source but does not erase historical evidence or undo already applied model values. This is a P0 engineering implementation, not consent-law certification.
+Set `NGINX_QA_TWIN_DATABASE` to a new canonical absolute SQLite file in an operator-provisioned private directory (resolve Windows short TEMP aliases before configuration); POSIX directory/file must not grant group/other access. On Windows provision equivalent ACLs. Use a local durable encrypted disk, protected backups and an appropriate retention/deletion process before sensitive data is considered. The ledger is not encrypted by the application. Never store raw DNA, medical files, personal identities, secrets, or credentials in model parameters, Git, Kubernetes manifests or ConfigMaps. Use pseudonymous IDs, synthetic values, and opaque SHA-256 artifact references. Revocation stops future ingestion/requests/review application using that source but does not erase historical evidence or undo already applied model values. This is a P0 engineering implementation, not consent-law certification.
 
 Existing operator admin token/paired session and CSRF protect human routes. Source and Kubernetes machine registries are separate:
 
@@ -91,7 +91,7 @@ Revision-specific NetworkPolicy peers and Service selectors prevent traffic betw
 | Reality synchronization and request/consent lifecycle | Scoped ASGI and domain tests, late/conflicting events and revocation |
 | Native Sprint authority | Exact receipt verification and two-review negative tests; actual native runtime E2E still required |
 | Prediction | Detached two-point scenario tests, watermark and uncertainty |
-| Kubernetes support | CRD, RBAC, Dockerfile, reconciler and fake API tests; real cluster/CNI/CSI/rollout not verified |
+| Kubernetes support | CRD, RBAC, Dockerfile, reconciler and fake API tests; real isolated kind API qualification job provided; production CNI/CSI/model rollout not verified |
 | Full audit and regression | See accompanying qualification record; no production GO based on local failures |
 
 Release gates: full supported-platform regression with exact source, actual native author + two reviewer end-to-end run, real isolated Kubernetes/K3s conformance (CRD admission/RBAC/service DNS/network policies, failure and stale-revision handling, PVC integrity, controlled restart/prune), security/privacy threat review, encrypted protected storage and backup/restore/revocation drill. Medical/biological modeling needs independent scientific validation and authorized data handling. Do not enable real human data, deploy live, or merge main until these gates are satisfied.
