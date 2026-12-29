@@ -59,6 +59,7 @@ jobs:
             ${{ runner.temp }}/game-birth.png
             ${{ runner.temp }}/game-development.png
             ${{ runner.temp }}/game-development-mobile.png
+            ${{ runner.temp }}/game-physiology.png
             ${{ runner.temp }}/game-report.json
           if-no-files-found: ignore
       - name: Run synthetic organism lifecycle on local authority

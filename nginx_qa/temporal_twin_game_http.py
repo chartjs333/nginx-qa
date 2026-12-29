@@ -5,6 +5,7 @@ from fastapi import Request
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from .temporal_twin import TwinError
 from .temporal_twin_organs import simulate
+from .temporal_twin_physiology import SOURCES, PROFILES
 from .temporal_twin_game_ui import HTML, CSS, JS
 
 HEADERS = {"Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
@@ -47,7 +48,13 @@ def register(app, store, game, authorize, body):
             computed = simulate(snap["graph"])
         except TwinError:
             computed = None  # older generic snapshots stay readable
-        return {**snap, "simulation": computed}
+        return {**snap, "simulation": computed, "physiology": await asyncio.to_thread(game.physiology_for_snapshot, twin, ident)}
+
+    @app.get("/v1/twins/{twin}/game/physiology/catalog")
+    async def physiology_catalog(twin: str, request: Request):
+        await authorize(request, twin, {"player", "admin"})
+        return {"sources": {k: {"file": v[0], "pages": v[1], "mechanism_pages": v[2]} for k,v in SOURCES.items()},
+                "profiles": list(PROFILES), "validated": False}
 
     @app.get("/v1/twins/{twin}/game/development/{ident}")
     async def development(twin: str, ident: str, request: Request):

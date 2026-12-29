@@ -276,6 +276,70 @@ class GameContract:
         self.assertEqual(self.post_stage(free_snap,"skip").status_code,409)
         self.assertEqual(self.store.head(TWIN,"actual")["id"],self.initial)
 
+    def test_physiology_artifact_profile_review_and_node_scope(self):
+        from nginx_qa.temporal_twin_physiology import SOURCES
+        base=self.initial
+        self.assertEqual(self.client.get(GAME+"/physiology/catalog",headers=self.auth("reader")).status_code,403)
+        catalog=self.client.get(GAME+"/physiology/catalog",headers=self.auth()).json()
+        self.assertEqual(set(catalog["sources"]),set(SOURCES))
+        # A nonadult or free-form scenario cannot request adult parameters.
+        data={**self.proposal(),"physiology_profile":"activity"}
+        self.assertEqual(self.client.post(GAME+"/scenarios",headers=self.auth(),json=data).status_code,409)
+        for i in range(1,len(life.STAGES)):
+            row=self.post_stage(base,"phys-life-"+str(i)).json();base=self.certify(row)["snapshot"]
+        adult=self.store.snapshot(TWIN,base)
+        rest=self.game.physiology_for_snapshot(TWIN,base)
+        self.assertEqual(rest["provenance"],"reviewed-artifact")
+        self.assertEqual(rest["profile"],"rest")
+        self.assertEqual(rest["nodes"]["heart"]["quantities"]["cardiac_output"]["value"],5.04)
+        body={"request_id":"phys-profile","base":base,"parent":adult["change"]["scenario"],"time":adult["time"],"graph":life.document(adult["graph"]),"physiology_profile":"activity"}
+        bad={**body,"request_id":"bad-profile","physiology_profile":{"patient":"private"}}
+        self.assertEqual(self.client.post(GAME+"/scenarios",headers=self.auth(),json=bad).status_code,409)
+        row=self.submit(body);self.assertEqual(self.submit(body),row)
+        self.assertEqual(self.game.physiology_for_snapshot(TWIN,base),rest)
+        challenge=marker(self.game.get(TWIN,row["id"]))["physiology_challenge"]
+        self.assertEqual(challenge["profile"],"activity")
+        proof=self.proof(row);bad_proof=copy.deepcopy(proof);bad_proof["marker"]["physiology_challenge"]["report_sha256"]="0"*64
+        with self.assertRaisesRegex(TwinError,"NATIVE_PROOF_MISMATCH"):self.game.apply_verified(TWIN,row["id"],bad_proof)
+        result=self.game.apply_verified(TWIN,row["id"],proof)["result"]
+        data=self.client.get(GAME+"/snapshots/"+result["snapshot"],headers=self.auth()).json()
+        self.assertEqual(data["physiology"]["profile"],"activity")
+        self.assertEqual(data["physiology"]["nodes"]["heart"]["quantities"]["cardiac_output"]["value"],8.085)
+        node_api=ROOT+"/snapshots/"+result["snapshot"]+"/nodes/"
+        local=self.client.get(node_api+"heart",headers=self.auth("module")).json()["physiology"]
+        self.assertNotIn("nodes",local);self.assertNotIn("reference_inputs",local)
+        self.assertEqual(self.client.get(node_api+"lung",headers=self.auth("module")).status_code,403)
+        self.assertEqual(self.game.physiology_for_snapshot(TWIN,base),rest)
+        self.assertEqual(self.store.head(TWIN,"actual")["id"],self.initial)
+        # Profile survives another correction; no change to the earlier report.
+        same={**body,"request_id":"phys-inherit","base":result["snapshot"],"parent":row["id"]}
+        del same["physiology_profile"]
+        inherited=self.certify(self.submit(same))["snapshot"]
+        self.assertEqual(self.game.physiology_for_snapshot(TWIN,inherited)["profile"],"activity")
+
+    def test_legacy_pending_and_historical_artifact_preserved(self):
+        # Emulate a pending v1 registry entry written before physiology existed.
+        # This is test DB construction, not a migration or production rewrite.
+        body=self.proposal("legacy-pending")
+        state=organ_graph(body["graph"],body["time"])
+        data={"format":1,"synthetic":True,"base":body["base"],"time":body["time"],"graph":body["graph"],"parent":None,"simulation":simulate(state)}
+        from nginx_qa.temporal_twin import instant
+        data["time"]=instant(data["time"])
+        with self.store.tx(write=True) as c:
+            artifact=self.game._put(c,TWIN,data)
+            ident=digest([TWIN,"player",body["request_id"],artifact])
+            c.execute("INSERT INTO game_scenarios(twin,id,actor,request_id,fingerprint,artifact,status) VALUES(?,?,?,?,?,?,'pending')",(TWIN,ident,"player",body["request_id"],digest(body),artifact))
+        row=self.game.get(TWIN,ident)
+        self.assertNotIn("physiology_challenge",marker(row))
+        result=self.certify(row)
+        saved=self.game.artifact(TWIN,result["artifact"])
+        self.assertNotIn("physiology",saved)
+        self.assertEqual(saved,simulate(state))
+        preview=self.game.physiology_for_snapshot(TWIN,result["snapshot"])
+        self.assertEqual(preview["provenance"],"reference-preview")
+        self.assertIsNone(preview["profile"])
+        self.assertEqual(self.game.artifact(TWIN,artifact),data)
+
     def test_unapproved_model_and_source_channel(self):
         value = self.proposal()
         value["graph"]["nodes"][1]["params"]["level"] = 9

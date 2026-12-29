@@ -1997,3 +1997,15 @@ retirement and immutable actual history. Fixture agents do not call a real
 LLM; clinical validation, real personal-data deployment, and independently
 deployed LLM workers remain separate external qualifications. The local
 demo can queue proposals but cannot approve them without the native Runtime.
+
+
+### Reference physiology (P0 extension)
+
+See [Temporal Twin reference physiology](TEMPORAL_TWIN_PHYSIOLOGY.md) for
+source mappings, equation units, the adult reference laboratory, scientific
+limitations and the external phone-agent qualification command. New game
+scenarios bind an independent versioned physiology calculation to the
+existing native task/commit/two-review gate; historical proposals and
+snapshots remain replayable. The game distinguishes reviewed reference
+artifacts from previews. The numerical models are educational reference
+equations with synthetic inputs, not clinically validated patient models.

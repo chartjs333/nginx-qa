@@ -19,6 +19,7 @@ HTML = """<!doctype html>
   <nav aria-label="Разделы игры" class="nav">
    <button data-view="organism" aria-current="page"><span aria-hidden="true">◎</span> Организм</button>
    <button data-view="development"><span aria-hidden="true">✦</span> Развитие</button>
+   <button data-view="physiology"><span aria-hidden="true">∿</span> Физиология</button>
    <button data-view="history"><span aria-hidden="true">◷</span> Машина времени</button>
    <button data-view="scenarios"><span aria-hidden="true">◇</span> Сценарии <span id="pending-count" class="count" hidden></span></button>
    <button data-view="observe"><span aria-hidden="true">＋</span> Наблюдения</button>
@@ -46,7 +47,7 @@ HTML = """<!doctype html>
        <form id="edit">
         <label for="model">Тип модели</label><select id="model"><option value="genome">Геном</option><option value="heart">Сердце</option><option value="lung">Лёгкие</option><option value="neural">Нервная система</option><option value="liver">Печень</option><option value="kidney">Почки</option><option value="support">Опорная система</option></select>
         <details id="node-details"><summary>Идентификатор модели</summary><label for="node">Узел</label><input id="node" required pattern="[a-z0-9][a-z0-9_-]{0,62}" value="genome" spellcheck="false"></details>
-        <label for="level">Исходный сигнал (0–1)</label><div class="value-row"><input id="level-slider" aria-label="Исходный сигнал, ползунок" type="range" min="0" max="1" step="0.01" value="0.5"><input id="level" type="number" min="0" max="1" step="0.01" value="0.5" required></div>
+        <label for="level">Условный сигнал прежней модели (0–1)</label><div class="value-row"><input id="level-slider" aria-label="Исходный сигнал, ползунок" type="range" min="0" max="1" step="0.01" value="0.5"><input id="level" type="number" min="0" max="1" step="0.01" value="0.5" required></div>
         <label for="gain">Влияние связей (0–1)</label><div class="value-row"><input id="gain-slider" aria-label="Влияние связей, ползунок" type="range" min="0" max="1" step="0.01" value="0.5"><input id="gain" type="number" min="0" max="1" step="0.01" value="0.5" required></div>
         <label for="input-node">Добавить входящий сигнал от</label><select id="input-node"><option value="">Не добавлять</option></select>
         <label for="time">Логическое время (UTC)</label><div class="date-row"><input id="time" required aria-describedby="time-help" spellcheck="false"><button id="day" type="button" class="secondary">+ 1 день</button></div><small id="time-help">ISO 8601, не раньше выбранного снимка.</small>
@@ -64,6 +65,14 @@ HTML = """<!doctype html>
       <p class="fine">Рисунки и логический возраст условны. Не медицинский прогноз.</p><button id="development-models" class="secondary" type="button">Посмотреть модели организма</button></div></div>
     <div class="panel"><h2>Машина развития</h2><p class="muted">Открывай сохранённые этапы. Новый этап появляется только после выполнения спринта и двух независимых проверок.</p><div id="development-roadmap" class="life-roadmap"></div></div>
     <div class="panel" id="development-plan"><h2>Следующий этап</h2><div id="development-preview"></div><p id="development-status" role="status"></p><button id="development-next" class="primary" type="button" disabled>Развить дальше →</button></div>
+   </section>
+   <section id="view-physiology" class="view" hidden aria-labelledby="physiology-title">
+    <div class="view-title"><div><h1 id="physiology-title" tabindex="-1">Как работает организм</h1><p id="physiology-stage" class="muted"></p></div><span class="tag">Научно ориентированная учебная модель</span></div>
+    <div class="panel"><h2>Лаборатория</h2><p id="physiology-scope"></p><p class="fine">Результаты относятся к вымышленному учебному примеру. Они не оценивают здоровье, не предсказывают болезни и не являются медицинскими данными.</p>
+      <form id="physiology-form" hidden><label for="physiology-profile">Учебный эксперимент взрослого организма</label><select id="physiology-profile"><option value="rest">Покой</option><option value="activity">Движение</option><option value="warm-room">Теплообмен</option><option value="absorption">Всасывание питательных веществ</option></select><button class="primary">Передать эксперимент агентам →</button></form>
+      <p id="physiology-path" class="notice"></p></div>
+    <div id="physiology-models"></div>
+    <details class="panel"><summary>Источники из 18 учебных PDF</summary><div id="physiology-sources"></div></details>
    </section>
    <section id="view-history" class="view" hidden aria-labelledby="history-title"><div class="view-title"><div><span class="kicker">Время и состояние</span><h1 id="history-title" tabindex="-1">Машина времени</h1></div></div>
     <div class="panel"><h2>История оригинала</h2><p class="muted">Снимки, записанные в журнале. Выбор не изменяет оригинал.</p><div id="history-list"></div><p id="history-limit" class="fine"></p></div>
@@ -130,7 +139,7 @@ const models={
 };
 const pinNames={genome:'ДНК',neural:'Мозг',lung:'Лёгкие',heart:'Сердце',liver:'Печень',kidney:'Почки',support:'Опора'};
 const labels={pending:'Ожидает спринт',submitted:'Спринт и Review',applied:'Проверено и сохранено',blocked:'Заблокировано'};
-let twin='',token='',selected=null,development=null,stageDraft=null,scenarios=[],history=[],choices=[],selectedNode=null,selectedModel='genome',view='organism',busy=false,editingId=null,draftId=null,observationId=null;
+let twin='',token='',selected=null,development=null,stageDraft=null,physiologyDraft=null,physiologyCatalog=null,scenarios=[],history=[],choices=[],selectedNode=null,selectedModel='genome',view='organism',busy=false,editingId=null,draftId=null,observationId=null;
 const root=()=>'/v1/twins/'+encodeURIComponent(twin)+'/game';
 const status=(s,err=false)=>{q('status').textContent=s;q('status').classList.toggle('error',err);};
 const element=(tag,text,cls)=>{const e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(cls)e.className=cls;return e;};
@@ -158,11 +167,11 @@ function showView(name,focus=true){
 }
 for(const b of document.querySelectorAll('.nav button'))b.onclick=wrapped(()=>showView(b.dataset.view));
 function resetSession(){
- twin='';token='';selected=null;development=null;stageDraft=null;scenarios=[];history=[];choices=[];selectedNode=null;selectedModel='genome';editingId=null;draftId=null;observationId=null;
+ twin='';token='';selected=null;development=null;stageDraft=null;physiologyDraft=null;physiologyCatalog=null;scenarios=[];history=[];choices=[];selectedNode=null;selectedModel='genome';editingId=null;draftId=null;observationId=null;
  q('workspace').hidden=true;q('login').hidden=false;q('twin').value='synthetic-person';q('token').value='';q('source-token').value='';q('admin-token').value='';
- for(const id of ['organ-grid','hotspots','organ-detail','links','scenarios','history-list','simulation-list','compare-result','technical','technical-graph','architecture-result','timeline-track','development-roadmap','development-preview','development-counts','history','compare-a','compare-b','source-node','input-node','technical-scenario'])q(id).replaceChildren();
- for(const id of ['session-name','snapshot-time','detail','mode','node-count','pending-count','history-limit','development-current','development-description','development-status','development-progress','development-shortcut-title'])q(id).textContent='';
- q('edit').reset();q('observe').reset();q('architecture').reset();q('editor').hidden=true;q('node-details').open=false;
+ for(const id of ['physiology-models','physiology-sources','organ-grid','hotspots','organ-detail','links','scenarios','history-list','simulation-list','compare-result','technical','technical-graph','architecture-result','timeline-track','development-roadmap','development-preview','development-counts','history','compare-a','compare-b','source-node','input-node','technical-scenario'])q(id).replaceChildren();
+ for(const id of ['physiology-stage','physiology-scope','physiology-path','session-name','snapshot-time','detail','mode','node-count','pending-count','history-limit','development-current','development-description','development-status','development-progress','development-shortcut-title'])q(id).textContent='';
+ q('physiology-form').reset();q('physiology-form').hidden=true;q('edit').reset();q('observe').reset();q('architecture').reset();q('editor').hidden=true;q('node-details').open=false;
 }
 function setValuePair(id,value){q(id).value=value;q(id+'-slider').value=value;}
 for(const id of ['gain','level','signal']){
@@ -207,20 +216,47 @@ function renderOrgan(){
  const box=q('organ-detail');box.replaceChildren();
  const n=selectedNode?selected.graph.nodes[selectedNode]:null;const model=models[selectedModel];
  const title=element('div',undefined,'organ-head');title.append(element('span',model?.[1]||'◇','organ-icon'),element('h3',n?nodeName(selectedNode,n):modelName(selectedModel)));box.append(title);
- box.append(element('p',model?.[2]||'Сохранённый компонент прежнего формата.','muted'));
+ const knowledge=n&&selected.physiology?.nodes?.[selectedNode];
+ box.append(element('p',knowledge?.mechanism||model?.[2]||'Сохранённый компонент прежнего формата.','muted'));
+ if(knowledge){box.append(physiologyMetrics(knowledge),button('Открыть физиологию',()=>showView('physiology')));}
  if(!n){box.append(element('p','В этом снимке модель ещё не существует.','notice'),button('＋ Добавить эту модель',()=>startEdit(selectedModel),'primary'));return;}
  const values=selected.simulation?.ticks;const last=values?.[values.length-1]?.[selectedNode];
  const metrics=element('div',undefined,'metrics');
  for(const [key,value] of [['Исходный сигнал',n.params?.level],['Влияние связей',n.params?.gain]]){
   const m=element('div',undefined,'metric');m.append(element('small',key),element('strong',fraction(value)));metrics.append(m);
  }
- box.append(metrics);
+ const legacy=element('details');legacy.append(element('summary','Прежняя модель условных сигналов'),metrics);box.append(legacy);
  if(typeof last==='number'){
-  box.append(element('h3','Расчётный сигнал: '+fraction(last)));const meter=element('progress',undefined,'meter');meter.max=1;meter.value=last;meter.setAttribute('aria-label','Расчётный сигнал');box.append(meter);
-  const ticks=element('div',undefined,'ticks');for(const [i,row] of values.entries()){const cell=element('div',undefined,'tick-cell');const bar=element('progress');bar.max=1;bar.value=row[selectedNode];bar.title='Шаг '+i+': '+fraction(row[selectedNode]);bar.setAttribute('aria-label',bar.title);cell.append(element('small',fraction(row[selectedNode])),bar);ticks.append(cell);}box.append(ticks,element('small','Условные шаги расчёта · без медицинских единиц.'));
- }else box.append(element('p','Расчётный сигнал недоступен для этого снимка.','muted'));
+  legacy.append(element('h3','Расчётный сигнал: '+fraction(last)));const meter=element('progress',undefined,'meter');meter.max=1;meter.value=last;meter.setAttribute('aria-label','Расчётный сигнал');legacy.append(meter);
+  const ticks=element('div',undefined,'ticks');for(const [i,row] of values.entries()){const cell=element('div',undefined,'tick-cell');const bar=element('progress');bar.max=1;bar.value=row[selectedNode];bar.title='Шаг '+i+': '+fraction(row[selectedNode]);bar.setAttribute('aria-label',bar.title);cell.append(element('small',fraction(row[selectedNode])),bar);ticks.append(cell);}legacy.append(ticks,element('small','Условные шаги расчёта · без медицинских единиц.'));
+ }else legacy.append(element('p','Расчётный сигнал недоступен для этого снимка.','muted'));
  if(model&&n.kind==='organ-model')box.append(button('Предложить исправление',()=>startEdit(selectedModel,selectedNode),'primary'));
 }
+const physLabels={heart_rate:'Частота сокращений',stroke_volume:'Объём одного сокращения',cardiac_output:'Объём крови за минуту',ejection_fraction:'Доля изгнания',mean_pressure:'Среднее давление в модели',arterial_oxygen_content:'Содержание кислорода в артериальной крови',oxygen_delivery:'Доставка кислорода',venous_oxygen_content:'Содержание кислорода в венозной крови',oxygen_extraction:'Доля извлечённого кислорода',minute_ventilation:'Минутная вентиляция',alveolar_ventilation:'Альвеолярная вентиляция',renal_plasma_flow:'Поток плазмы через почки',filtration:'Фильтрация',water_return:'Обратное всасывание воды',urine_flow:'Поток мочи в модели',water_balance:'Баланс воды в модели',initial_nutrient:'Количество вещества в кишечнике',absorbed:'Всосавшееся вещество',remaining_in_gut:'Осталось в кишечнике',stored_glucose_equivalent:'Условное хранение глюкозного эквивалента',released_glucose_equivalent:'Условный выход глюкозного эквивалента',illustrative_regulatory_drive:'Условная обратная связь',illustrative_tissue_transfer:'Условный перенос в ткани',reference_pool_remaining:'Осталось в условном резервуаре',skin_heat_loss:'Теплоотдача кожи',net_heat:'Баланс тепла',reference_force:'Сила',joint_moment:'Момент силы',reference_section_stress:'Напряжение в условном сечении'};
+const physProfiles={rest:'Покой',activity:'Движение','warm-room':'Теплообмен',absorption:'Всасывание питательных веществ'};
+function physiologyMetrics(node){
+ const block=element('div');const rows=Object.entries(node.quantities||{});
+ if(!rows.length){block.append(element('p','Качественный механизм: численная модель для этого состояния пока не валидирована.','fine'));return block;}
+ const grid=element('div',undefined,'metrics');for(const [key,qv] of rows){const item=element('div',undefined,'metric');item.append(element('small',physLabels[key]||key),element('strong',Number(qv.value).toLocaleString('ru-RU',{maximumFractionDigits:4})+' '+qv.unit));grid.append(item);}block.append(grid);return block;
+}
+function renderPhysiology(){
+ const report=selected.physiology;const box=q('physiology-models');box.replaceChildren();q('physiology-sources').replaceChildren();
+ q('physiology-stage').textContent=development?.current?.title||'Свободная симуляция';
+ q('physiology-form').hidden=development?.current?.id!=='adult';
+ if(!report){q('physiology-scope').textContent='Физиологический отчёт недоступен.';q('physiology-path').textContent='';return;}
+ q('physiology-scope').textContent=report.profile?'Учебный эксперимент: '+physProfiles[report.profile]+'. '+(report.provenance==='reviewed-artifact'?'Артефакт проверен и сохранён.':'Предпросмотр.'):'Механизмы соответствуют текущему этапу. Численные взрослые параметры здесь не применяются.';
+ if(report.profile&&Object.hasOwn(physProfiles,report.profile))q('physiology-profile').value=report.profile;
+ q('physiology-path').textContent=report.oxygen_path==='placental'?'Источник обмена газов в учебном графе: плацентарная связь.':report.oxygen_path==='pulmonary'?'Источник обмена газов в учебном графе: лёгкие.':'До формирования системы газообмена или вне определённого этапа.';
+ for(const [id,node] of Object.entries(report.nodes||{})){const article=element('section',undefined,'panel');article.append(element('h2',modelName(node.module)),element('p',node.mechanism),physiologyMetrics(node));const src=element('details');src.append(element('summary','Основание и уравнения'));for(const key of node.sources||[]){const item=physiologyCatalog?.sources?.[key];if(item)src.append(element('p',item.file+' · стр. '+item.mechanism_pages,'fine'));}for(const [key,v] of Object.entries(node.quantities||{}))src.append(element('p',(physLabels[key]||key)+': '+v.formula,'fine'));article.append(src);box.append(article);}
+ for(const item of Object.values(physiologyCatalog?.sources||{}))q('physiology-sources').append(element('p',item.file+' · '+item.pages+' стр.','fine'));
+}
+q('physiology-form').onsubmit=wrapped(async()=>{
+ requireClosedEditor();if(development?.current?.id!=='adult')throw Error('PHYSIOLOGY_ADULT_REQUIRED');
+ const parent=scenarios.find(s=>s.result?.snapshot===selected.id&&s.status==='applied');if(!parent)throw Error('SCENARIO_NOT_APPLIED');
+ const graph={nodes:Object.entries(selected.graph.nodes).map(([key,n])=>({id:key,kind:n.kind,module:n.module,params:n.params})),edges:[...selected.graph.edges]};
+ const body={base:selected.id,graph,time:selected.time,parent:parent.id,physiology_profile:q('physiology-profile').value};
+ physiologyDraft=retryId(physiologyDraft,body);await call(root()+'/scenarios','POST',{...body,request_id:physiologyDraft.id});physiologyDraft=null;await refresh();showView('scenarios');status('Учебный эксперимент передан агентам.');
+});
 function renderLinks(){const box=q('links');box.replaceChildren();if(!selected.graph.edges.length){box.append(element('p','Связей пока нет. Их можно добавить вместе с новой моделью.','muted'));return;}
  for(const edge of selected.graph.edges){const a=selected.graph.nodes[edge.from],b=selected.graph.nodes[edge.to];box.append(element('div',nodeName(edge.from,a)+' → '+nodeName(edge.to,b),'connection'));}}
 function renderTechnical(){
@@ -239,7 +275,7 @@ async function loadSnapshot(id){
  selectedModel=selectedNode?nodes[selectedNode].module:'genome';q('editor').hidden=true;
  q('input-node').replaceChildren();option(q('input-node'),'','Не добавлять');
  for(const [key,node] of Object.entries(nodes))option(q('input-node'),key,nodeName(key,node));
- renderMap();renderOrganList();renderOrgan();renderLinks();renderTechnical();renderTimeline();renderDevelopment();
+ renderMap();renderOrganList();renderOrgan();renderLinks();renderTechnical();renderTimeline();renderDevelopment();renderPhysiology();
 }
 const stageLabels={cell:'Одна клетка',division:'Деление клеток',embryo:'Ранний эмбрион',organs:'Формирование органов',fetus:'Развитие плода',birth:'Рождение',infancy:'Младенчество',child:'Детство',teen:'Подростковый этап',adult:'Взрослый организм'};
 function stageAge(day){const years=Math.round((day-266)/365);return day===0?'Старт':day<266?'Учебный день '+day:day===266?'Рождение':'≈ '+years+(years===1?' год':' лет')+' после рождения';}
@@ -336,7 +372,7 @@ async function refresh({forceLatest=false}={}){
 // Login takes an ephemeral copy before resetting any existing session.
 q('connect').onsubmit=wrapped(async()=>{
  const name=q('twin').value,credential=q('token').value;resetSession();twin=name;token=credential;
- try{await refresh({forceLatest:true});}catch(e){resetSession();q('twin').value=name;throw Error('SESSION_FAILED');}
+ try{physiologyCatalog=await call(root()+'/physiology/catalog');await refresh({forceLatest:true});}catch(e){resetSession();q('twin').value=name;throw Error('SESSION_FAILED');}
  q('session-name').textContent=twin;q('login').hidden=true;q('workspace').hidden=false;showView('organism');status('Двойник подключён.');
 });
 q('disconnect').onclick=wrapped(()=>{resetSession();status('Сеанс завершён. Ключи удалены из памяти страницы.');q('token').focus();});

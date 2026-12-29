@@ -13,6 +13,7 @@ from .temporal_twin_game import task_marker
 
 TASK = "twin-evolution-task.json"
 RESULT = "twin-evolution-result.json"
+PHYSIOLOGY_RESULT = "twin-physiology-result.json"
 MANIFEST = "orchestration/sprint.json"
 OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 
@@ -47,7 +48,7 @@ class GitTaskPublisher:
                 remote_git(repo, "fetch", "--no-tags", "--", url, self.ref + ":refs/heads/template", env=env)
                 head = git(repo, "rev-parse", "refs/heads/template").stdout.decode().strip()
                 require(head == self.commit, "TEMPLATE_MOVED", 409)
-                for path in (TASK, RESULT):
+                for path in (TASK, RESULT, PHYSIOLOGY_RESULT):
                     require(not git(repo, "ls-tree", head, "--", path).stdout, "TEMPLATE_PATH_COLLISION", 409)
                 manifest = decode(git_blob(git, repo, head, MANIFEST, 256 * 1024))
                 # Existing importer validates all roles, hashes and workflow.
@@ -170,6 +171,13 @@ class NativeBridge:
                             "NATIVE_MARKER_MISMATCH", 409)
             except (GitOperationFailed, TwinError, ValueError):
                 raise TwinError("NATIVE_MARKER_MISMATCH", 409) from None
+            if "physiology" in scenario["proposal"]:
+                try:
+                    calculated = decode(git_blob(git, repo, commit, PHYSIOLOGY_RESULT))
+                    require(canonical(calculated) == canonical(scenario["proposal"]["physiology"]),
+                            "NATIVE_PHYSIOLOGY_RESULT_MISMATCH", 409)
+                except (GitOperationFailed, TwinError, ValueError):
+                    raise TwinError("NATIVE_PHYSIOLOGY_RESULT_MISMATCH", 409) from None
         return {"binding": binding, "result_key": receipt["result_key"], "commit": commit,
                 "bundle": artifact, "reviewers": reviewers, "marker": expected}
 

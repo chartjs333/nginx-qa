@@ -6,6 +6,7 @@ is never rewritten. The public game API cannot bind or approve a native job.
 from .temporal_twin import canonical, decode, digest, exact, instant, key, name, require, sha
 from .temporal_twin_organs import organ_graph, simulate
 from . import temporal_twin_development as development
+from . import temporal_twin_physiology as physiology
 
 MAX_SCENARIOS = 48
 MAX_ARTIFACT = 64 * 1024
@@ -32,6 +33,8 @@ def task_marker(ident, artifact, proposal):
     meta = proposal.get("development")
     if meta is not None:
         value["development"] = {k: meta[k] for k in ("course", "stage", "transition")}
+    if "physiology" in proposal:
+        value["physiology_challenge"] = physiology.challenge(proposal["physiology"])
     return value
 
 
@@ -180,6 +183,8 @@ class Game:
                     "graph": body["graph"], "parent": body.get("parent"), "simulation": simulate(state)}
         if meta is not None:
             proposal["development"] = meta
+        stage = meta["stage"] if meta else None
+        proposal["physiology"] = physiology.evaluate(state, stage, body.get("physiology_profile"))
         artifact = self._put(c, twin, proposal)
         ident = digest([twin, actor, request, artifact])
         c.execute("""INSERT INTO game_scenarios(twin,id,actor,request_id,fingerprint,artifact,status)
@@ -197,7 +202,7 @@ class Game:
 
     def propose(self, twin, actor, body):
         twin, actor = name(twin), name(actor)
-        exact(body, ("request_id", "base", "time", "graph"), ("parent",))
+        exact(body, ("request_id", "base", "time", "graph"), ("parent", "physiology_profile"))
         request, base, at = key(body["request_id"]), sha(body["base"]), instant(body["time"])
         state = organ_graph(body["graph"], at)
         canonical(body, MAX_ARTIFACT)
@@ -214,6 +219,15 @@ class Game:
                 require(previous["status"] == "applied" and previous["result"]["snapshot"] == base,
                         "SCENARIO_PARENT_MISMATCH", 409)
             meta = self._correction_metadata(c, twin, snap, state, at, parent)
+            if "physiology_profile" in body:
+                require(meta is not None and meta["stage"] == "adult" and body["physiology_profile"] in physiology.PROFILES,
+                        "INVALID_PHYSIOLOGY_PROFILE", 409)
+            elif meta and meta["stage"] == "adult" and snap["mode"] == "simulation":
+                # A correction retains the parent reference experiment unless
+                # the player explicitly chooses a new fictional profile.
+                previous = self._get(c, twin, snap["change"]["artifact"]).get("physiology")
+                if previous:
+                    body = {**body, "physiology_profile": previous["profile"]}
             return self._insert_proposal(c, twin, actor, request, fingerprint, body, at, state, meta)
 
     def propose_development(self, twin, actor, body):
@@ -279,6 +293,32 @@ class Game:
                 info["next"] = following
             return info
 
+    def physiology_for_snapshot(self, twin, ident, node=None):
+        """Read stored reviewed physiology; old snapshots are explicit previews.
+
+        No observations are passed to the reference calculation or exported.
+        Module readers receive only the authorised node, not the full report.
+        """
+        with self.store.tx() as c:
+            snap = self.store._snap(c, twin, ident)
+            report = None
+            provenance = "reference-preview"
+            if snap["change"].get("kind") == "reviewed-scenario":
+                row = self._row(c, twin, snap["change"]["scenario"])
+                require(row["status"] == "applied" and row["result"]["snapshot"] == ident
+                        and row["result"]["artifact"] == snap["change"]["artifact"], "PHYSIOLOGY_ARTIFACT_MISMATCH", 409)
+                report = self._get(c, twin, row["result"]["artifact"]).get("physiology")
+                if report is not None:
+                    provenance = "reviewed-artifact"
+            if report is None:
+                context = self._development_context(c, twin, snap)
+                stage = development.STAGES[context[1]][0] if context else None
+                # No numerical reference values for a legacy adult snapshot:
+                # the user must create a new reviewed experiment to get them.
+                report = physiology.evaluate(snap["graph"], stage if stage != "adult" else None)
+            data = physiology.local_report(report, node) if node is not None else report
+            return {**data, "provenance": provenance}
+
     def bind(self, twin, ident, binding):
         exact(binding, ("project", "sprint", "intake", "source_commit"))
         for value in binding.values():
@@ -339,7 +379,15 @@ class Game:
             # Preserve current incarnation metadata when a compatible node persists.
             from .temporal_twin import graph
             state = graph(proposal["graph"], proposal["time"], base["graph"])
-            output = self._put(c, twin, simulate(state))
+            calculated = simulate(state)
+            if "physiology" in proposal:
+                previous_report = proposal["physiology"]
+                updated = physiology.evaluate(state, meta["stage"] if meta else None, previous_report["profile"])
+                require(updated == previous_report, "PHYSIOLOGY_ARTIFACT_MISMATCH", 409)
+                calculated["physiology"] = updated
+            # Older pending proposals have no physiology challenge and retain
+            # their original result contract rather than retroactive approval.
+            output = self._put(c, twin, calculated)
             proof_id = self._put(c, twin, proof)
             branch = "scenario-" + ident[:48]
             receipt = self.store._append(c, twin, branch, "simulation", base["id"], proposal["time"], state,

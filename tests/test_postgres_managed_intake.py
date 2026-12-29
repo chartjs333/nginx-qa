@@ -315,8 +315,9 @@ class OnlineIntakeTests(unittest.TestCase):
         from nginx_qa.temporal_twin_game import Game
         from nginx_qa import temporal_twin_development as life
         from nginx_qa.temporal_twin_http import Policy, create_app as twin_app
-        from nginx_qa.temporal_twin_native import GitTaskPublisher, NativeBridge, marker, RESULT
-        from nginx_qa.temporal_twin import canonical
+        from nginx_qa.temporal_twin_native import GitTaskPublisher, NativeBridge, marker, RESULT, TASK, PHYSIOLOGY_RESULT
+        from nginx_qa.temporal_twin import canonical, decode
+        from tools.evaluate_temporal_twin_task import calculate
         from nginx_qa.managed_v3_agent import stage_agent_result
         from nginx_qa import managed_v3_workflow as workflow
         from tests.test_postgres_temporal_twin import PostgresTemporalTwinTests
@@ -379,7 +380,7 @@ class OnlineIntakeTests(unittest.TestCase):
                 return r.json()
         sequence = LocalSequence("http://127.0.0.1",TOKEN,"https://"+self.f.canonical_remote+".git","9002")
 
-        def submit_worker(suffix, data):
+        def submit_worker(suffix, data, *, corrupt_physiology=False):
             identity = sequence.whoami()
             self.assertEqual(identity["agent"]["phone"],"2864")
             aid=identity["active_task"]["id"]
@@ -394,7 +395,11 @@ class OnlineIntakeTests(unittest.TestCase):
             self.f.git("config","user.name","Synthetic agent",cwd=repo)
             self.f.git("config","user.email","agent@example.invalid",cwd=repo)
             (repo/RESULT).write_text(canonical(data),encoding="utf-8")
-            self.f.git("add",RESULT,cwd=repo)
+            independently_calculated=calculate(decode((repo/TASK).read_bytes()))
+            if corrupt_physiology:
+                independently_calculated["validated"]=True
+            (repo/PHYSIOLOGY_RESULT).write_text(canonical(independently_calculated),encoding="utf-8")
+            self.f.git("add",RESULT,PHYSIOLOGY_RESULT,cwd=repo)
             self.f.git("commit","-m","Synthetic model result",cwd=repo)
             bundle=self.root/("game-result-"+suffix+".bundle")
             self.f.git("bundle","create",str(bundle),"HEAD",cwd=repo)
@@ -420,7 +425,7 @@ class OnlineIntakeTests(unittest.TestCase):
             self.assertEqual(r.status_code,200,r.text)
 
         bad={**marker(task),"graph":topology("genome")}
-        reviews=submit_worker("bad",bad)
+        reviews=submit_worker("bad",bad,corrupt_physiology=True)
         decide(reviews[0],"REJECT")
         self.assertEqual(bridge.once(TWIN),0)
         self.assertEqual(game.get(TWIN,task["id"])["status"],"submitted")
@@ -524,6 +529,10 @@ class OnlineIntakeTests(unittest.TestCase):
             self.assertEqual(snap["parent"],base)
             self.assertEqual(twin_store.head(TWIN,"actual")["id"],initial)
             self.assertEqual(game.plan(TWIN)["snapshot"],snap["id"])
+            physiology_report=game.physiology_for_snapshot(TWIN,snap["id"])
+            self.assertEqual(physiology_report["provenance"],"reviewed-artifact")
+            self.assertEqual(physiology_report["stage"],stage)
+            self.assertEqual(physiology_report["profile"],"rest" if stage=="adult" else None)
             base=snap["id"]
             life_results.append({"stage":stage,"snapshot":base,"models":len(nodes),"links":len(links),
                                  "native_sprint":sprint,"artifact":result["artifact"],"proof":result["proof"]})
@@ -544,6 +553,14 @@ class OnlineIntakeTests(unittest.TestCase):
                 page.set_viewport_size({"width":390,"height":844})
                 self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"))
                 page.screenshot(path=str(screenshot.with_name("game-development-mobile.png")),full_page=True)
+            page.get_by_role("button",name="Физиология",exact=True).click()
+            expect(page.locator("#physiology-scope")).to_contain_text("Учебный эксперимент: Покой")
+            expect(page.locator("#physiology-models")).to_contain_text("Объём крови за минуту")
+            expect(page.locator("#physiology-models")).to_contain_text("5,04 L/min")
+            if os.environ.get("QA_TWIN_BROWSER_SCREENSHOT"):
+                page.set_viewport_size({"width":1280,"height":900})
+                page.screenshot(path=str(screenshot.with_name("game-physiology.png")),full_page=True)
+            page.get_by_role("button",name="Развитие",exact=True).click()
             # Reopen the cell; next points to the prior reviewed division, not
             # a new sprint. History remains navigable after completing adulthood.
             page.locator("#development-roadmap button").first.click()
@@ -552,10 +569,45 @@ class OnlineIntakeTests(unittest.TestCase):
             page.get_by_role("button",name="Выйти",exact=True).click()
             page.locator("#login").wait_for(state="visible")
             self.assertEqual(page.locator("#technical").inner_text(),"")
+        # A second, reviewed reference experiment uses the adult SNAPSHOT as
+        # parent but never modifies the adult baseline or the observed source.
+        resting=game.physiology_for_snapshot(TWIN,base)
+        self.assertEqual(resting["nodes"]["heart"]["quantities"]["cardiac_output"]["value"],5.04)
+        adult=snap
+        response=web.post(GAME+"/scenarios",headers={"Authorization":"Bearer "+token},json={
+            "request_id":"physiology-activity","base":base,"parent":adult["change"]["scenario"],
+            "time":adult["time"],"graph":life.document(adult["graph"]),"physiology_profile":"activity"})
+        self.assertEqual(response.status_code,200,response.text)
+        experiment=response.json();self.assertEqual(bridge.once(TWIN),1)
+        task=game.get(TWIN,experiment["id"]);sprint=task["binding"]["sprint"]
+        reviews=submit_worker("physiology-activity",marker(task));decide(reviews[0],"APPROVE")
+        self.assertEqual(bridge.once(TWIN),0);decide(reviews[1],"APPROVE")
+        self.assertTrue(workflow.reconcile_one(self.store,"9002",sprint,{}));self.assertEqual(bridge.once(TWIN),1)
+        activity=game.get(TWIN,experiment["id"])["result"]
+        active=game.physiology_for_snapshot(TWIN,activity["snapshot"])
+        self.assertEqual(active["profile"],"activity")
+        self.assertGreater(active["nodes"]["heart"]["quantities"]["cardiac_output"]["value"],5.04)
+        self.assertEqual(game.physiology_for_snapshot(TWIN,base),resting)
+        self.assertEqual(twin_store.head(TWIN,"actual")["id"],initial)
+        # Even two mistaken approvals cannot publish a modified calculation.
+        bad_response=web.post(GAME+"/scenarios",headers={"Authorization":"Bearer "+token},json={
+            "request_id":"physiology-invalid-evidence","base":base,"parent":adult["change"]["scenario"],
+            "time":adult["time"],"graph":life.document(adult["graph"]),"physiology_profile":"warm-room"})
+        self.assertEqual(bad_response.status_code,200,bad_response.text)
+        bad_row=bad_response.json();self.assertEqual(bridge.once(TWIN),1)
+        task=game.get(TWIN,bad_row["id"]);sprint=task["binding"]["sprint"]
+        reviews=submit_worker("physiology-invalid-evidence",marker(task),corrupt_physiology=True)
+        for review in reviews:decide(review,"APPROVE")
+        self.assertTrue(workflow.reconcile_one(self.store,"9002",sprint,{}));self.assertEqual(bridge.once(TWIN),1)
+        rejected=game.get(TWIN,bad_row["id"])
+        self.assertEqual(rejected["status"],"blocked")
+        self.assertEqual(rejected["error"],"NATIVE_PHYSIOLOGY_RESULT_MISMATCH")
+        self.assertEqual(game.plan(TWIN)["snapshot"],activity["snapshot"])
         if os.environ.get("QA_TWIN_GAME_REPORT"):
             Path(os.environ["QA_TWIN_GAME_REPORT"]).write_text(json.dumps({
                 "synthetic":True,"browser":page is not None,"original_observation":True,
-                "native_sprint":sprint,"native_phones":["2864","2891","2892"],
+                "native_sprint":life_results[-1]["native_sprint"],"native_phones":["2864","2891","2892"],
                 "rejection_and_rework":True,"two_approvals":True,"actual_unchanged_after_correction":True,
                 "final_simulation":result,"organ_components":len(life.topology(len(life.STAGES)-1)[0]),
-                "life_stages":life_results,"all_development_transitions_native_reviewed":True,"provider_api_calls":0},indent=2),encoding="utf-8")
+                "life_stages":life_results,"all_development_transitions_native_reviewed":True,
+                "physiology_experiment":activity,"physiology_reference":active,"invalid_physiology_blocked":True,"provider_api_calls":0},indent=2),encoding="utf-8")

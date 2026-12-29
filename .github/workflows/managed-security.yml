@@ -19,9 +19,9 @@ jobs:
           python-version: "3.12"
       - run: python -m pip install bandit pip-audit
       - name: Full static findings (report)
-        run: python -m bandit -r nginx_qa tools/managed_sequence_client.py tools/advance_temporal_twin.py tools/demo_temporal_twin_organism.py tools/run_temporal_twin_evolution.py tools/temporal_twin_game_browser.py tools/demo_temporal_twin_game.py tools/render_temporal_twin_life.py -f json -o bandit.json --exit-zero
+        run: python -m bandit -r nginx_qa tools/managed_sequence_client.py tools/advance_temporal_twin.py tools/demo_temporal_twin_organism.py tools/run_temporal_twin_evolution.py tools/temporal_twin_game_browser.py tools/demo_temporal_twin_game.py tools/render_temporal_twin_life.py tools/evaluate_temporal_twin_task.py tools/qualify_temporal_twin_agents.py -f json -o bandit.json --exit-zero
       - name: Gate high-severity, high-confidence findings
-        run: python -m bandit -r nginx_qa tools/managed_sequence_client.py tools/advance_temporal_twin.py tools/demo_temporal_twin_organism.py tools/run_temporal_twin_evolution.py tools/temporal_twin_game_browser.py tools/demo_temporal_twin_game.py tools/render_temporal_twin_life.py -lll -iii
+        run: python -m bandit -r nginx_qa tools/managed_sequence_client.py tools/advance_temporal_twin.py tools/demo_temporal_twin_organism.py tools/run_temporal_twin_evolution.py tools/temporal_twin_game_browser.py tools/demo_temporal_twin_game.py tools/render_temporal_twin_life.py tools/evaluate_temporal_twin_task.py tools/qualify_temporal_twin_agents.py -lll -iii
       - name: Audit resolved application dependency sets
         if: always()
         run: python -m pip_audit --strict -r requirements-dev.txt -r requirements-postgres.txt -f json -o pip-audit.json

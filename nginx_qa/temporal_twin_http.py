@@ -210,7 +210,10 @@ def create_app(store, load_policy, game=None):
             if not approved and game is not None and info.get("game_scenarios") is True:
                 approved = await asyncio.to_thread(game.permits_projection, twin, ident)
             require(approved, "FORBIDDEN", 403)
-        return await asyncio.to_thread(store.projection, twin, ident, node)
+        result = await asyncio.to_thread(store.projection, twin, ident, node)
+        if game is not None and result["state"]["kind"] == "organ-model":
+            result["physiology"] = await asyncio.to_thread(game.physiology_for_snapshot, twin, ident, node)
+        return result
 
     if game is not None:
         from .temporal_twin_game_http import register

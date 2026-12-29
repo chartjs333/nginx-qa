@@ -13,6 +13,7 @@ import uvicorn
 from .temporal_twin import TwinError, name, sha
 from .temporal_twin_client import Client
 from .temporal_twin_organs import model
+from .temporal_twin_physiology import check_local
 
 
 def main():
@@ -33,6 +34,8 @@ def main():
                         or not 1 <= len(projection["inputs"]) <= 32
                         or [model(data["state"], signal) for signal in projection["inputs"]] != projection["outputs"]):
                     raise TwinError("ORGAN_MODEL_MISMATCH")
+                if "physiology" in data:
+                    check_local(data["physiology"], node, data["state"]["module"])
         except (TwinError, KeyError, ValueError):
             return JSONResponse({"ready": False}, status_code=503)
         return {"ready": True}
