@@ -9,7 +9,7 @@ import time
 @contextmanager
 def browser_game(app, twin, player, source):
     import uvicorn
-    from playwright.sync_api import sync_playwright
+    from playwright.sync_api import expect, sync_playwright
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         sock.listen()
@@ -56,10 +56,12 @@ def browser_game(app, twin, player, source):
                     page.get_by_text("Наблюдение получено.").wait_for()
                     assert page.locator("#source-token").input_value() == ""
                     latest = page.locator("#history").input_value()
+                    earlier = page.locator("#history option").nth(1).get_attribute("value")
+                    assert earlier != latest and earlier is not None
                     page.get_by_role("button",name="Предыдущий снимок").click()
-                    page.wait_for_function("(id) => document.querySelector('#history').value !== id", arg=latest)
+                    expect(page.locator("#history")).to_have_value(earlier)
                     page.get_by_role("button",name="Следующий снимок").click()
-                    page.wait_for_function("(id) => document.querySelector('#history').value === id", arg=latest)
+                    expect(page.locator("#history")).to_have_value(latest)
                     page.get_by_role("button",name="Машина времени",exact=True).click()
                     page.get_by_role("button",name="Сравнить",exact=True).click()
                     page.locator("#compare-result .difference").wait_for()
