@@ -18,6 +18,7 @@ HTML = """<!doctype html>
  <div class="layout">
   <nav aria-label="Разделы игры" class="nav">
    <button data-view="organism" aria-current="page"><span aria-hidden="true">◎</span> Организм</button>
+   <button data-view="development"><span aria-hidden="true">✦</span> Развитие</button>
    <button data-view="history"><span aria-hidden="true">◷</span> Машина времени</button>
    <button data-view="scenarios"><span aria-hidden="true">◇</span> Сценарии <span id="pending-count" class="count" hidden></span></button>
    <button data-view="observe"><span aria-hidden="true">＋</span> Наблюдения</button>
@@ -30,6 +31,7 @@ HTML = """<!doctype html>
     <div class="timeline panel"><div class="timeline-head"><div><span class="kicker">Время и состояние</span><strong id="snapshot-time"></strong></div><div class="time-controls"><button id="previous" class="secondary" type="button" aria-label="Предыдущий снимок">←</button><button id="next" class="secondary" type="button" aria-label="Следующий снимок">→</button></div></div>
      <label for="history" class="sr">Снимок времени</label><select id="history"></select><div id="timeline-track" class="timeline-track" aria-label="Хронология наблюдений"></div>
      <div class="timeline-foot"><span id="detail"></span><button id="all-history" class="text-button" type="button">Вся история →</button></div></div>
+    <div id="development-shortcut" class="panel growth-shortcut"><div><span class="kicker">Путь развития</span><strong id="development-shortcut-title"></strong></div><button id="open-development" class="primary" type="button">Открыть этап →</button></div>
     <div class="body-layout">
      <section class="panel atlas"><div class="section-heading"><div><h2>Карта организма</h2><p>Выбери модель, чтобы узнать о ней больше.</p></div><span id="node-count" class="tag"></span></div>
       <div class="body-map"><img src="/game/body.webp" alt="Условный анатомический ориентир; фактические модели отмечены кнопками." width="768" height="1152">
@@ -54,6 +56,14 @@ HTML = """<!doctype html>
       <div class="connections"><h3>Связи моделей</h3><div id="links"></div></div>
      </section>
     </div>
+   </section>
+   <section id="view-development" class="view" hidden aria-labelledby="development-title">
+    <div class="view-title"><div><span class="kicker">Один организм · много состояний</span><h1 id="development-title" tabindex="-1">Развитие</h1></div><span class="tag">Учебная модель</span></div>
+    <div class="panel life-hero"><div id="development-art" role="img" aria-label="Иллюстрация этапа" class="life-art life-cell"></div>
+     <div class="life-summary"><span id="development-progress" class="kicker"></span><h2 id="development-current"></h2><p id="development-description"></p><div id="development-counts" class="metrics"></div>
+      <p class="fine">Рисунки и логический возраст условны. Не медицинский прогноз.</p><button id="development-models" class="secondary" type="button">Посмотреть модели организма</button></div></div>
+    <div class="panel"><h2>Машина развития</h2><p class="muted">Открывай сохранённые этапы. Новый этап появляется только после выполнения спринта и двух независимых проверок.</p><div id="development-roadmap" class="life-roadmap"></div></div>
+    <div class="panel" id="development-plan"><h2>Следующий этап</h2><div id="development-preview"></div><p id="development-status" role="status"></p><button id="development-next" class="primary" type="button" disabled>Развить дальше →</button></div>
    </section>
    <section id="view-history" class="view" hidden aria-labelledby="history-title"><div class="view-title"><div><span class="kicker">Время и состояние</span><h1 id="history-title" tabindex="-1">Машина времени</h1></div></div>
     <div class="panel"><h2>История оригинала</h2><p class="muted">Снимки, записанные в журнале. Выбор не изменяет оригинал.</p><div id="history-list"></div><p id="history-limit" class="fine"></p></div>
@@ -92,6 +102,9 @@ form{display:grid;gap:8px;min-width:0}label{font-size:13px;font-weight:700;margi
 @media(max-width:1120px){.app{padding:0 22px 22px}.layout{grid-template-columns:156px minmax(0,1fr);gap:14px}.nav button{padding:8px;gap:6px;font-size:13px}.panel{padding:16px}.body-layout{gap:12px;grid-template-columns:minmax(0,1fr) minmax(245px,1fr)}.body-map{max-width:335px}}
 @media(max-width:850px){.layout{display:block}.nav{position:static;display:flex;flex-direction:row;overflow-x:auto;padding:0 0 8px;gap:6px}.nav button{white-space:nowrap;min-height:42px}.nav-note{display:none}.body-layout{grid-template-columns:minmax(0,1fr) minmax(240px,1fr)}.login-card{padding:30px}.login-intro{padding:24px}.login-intro img{right:-20px}}
 @media(max-width:620px){.app{padding:0 12px 18px}.top{height:66px}.brand{font-size:14px}.brand-mark{width:32px;height:32px;border-radius:10px}.brand small{font-size:10px}.top>.tag{font-size:10px;white-space:normal;text-align:center}.login{display:block;margin:18px 0}.login-intro{min-height:250px;padding:24px}.login-intro h1{font-size:42px}.login-intro p{max-width:58%;font-size:13px}.login-intro img{height:100%;right:0;bottom:-12px;opacity:.6}.login-card{padding:24px;max-width:none}.body-layout{display:block}.inspector{margin-top:12px}.body-map{max-width:320px}.view-title{margin:10px 0 12px}.view-title h1{font-size:29px}.panel{padding:14px}.timeline-foot{align-items:flex-start;flex-wrap:wrap}.session{padding:12px 0}.session-actions button{padding:8px;font-size:12px}.session .kicker{font-size:10px}.timeline-head strong{font-size:15px}.nav button{min-height:44px}.hotspot{min-width:44px;min-height:44px}.record-actions{width:100%}dl{grid-template-columns:1fr;gap:3px}dd{margin-bottom:6px}}
+.growth-shortcut{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px}.growth-shortcut strong{display:block;font-size:19px}.growth-shortcut .primary{margin:0}.life-hero{display:grid;grid-template-columns:minmax(180px,0.85fr) minmax(0,1fr);gap:22px;align-items:center}.life-art{aspect-ratio:1;max-width:340px;width:100%;margin:auto;border-radius:14px;background:#091b2b url("/game/development.webp") no-repeat;background-size:300% 200%}.life-cell{background-position:0 0}.life-division{background-position:50% 0}.life-embryo{background-position:100% 0}.life-fetus{background-position:0 100%}.life-newborn{background-position:50% 100%}.life-child{background-position:100% 100%}.life-adult{background-image:url("/game/body.webp");background-size:contain;background-position:center}.life-summary h2{font-size:clamp(25px,3vw,34px);margin:8px 0 14px}.life-roadmap{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:8px}.life-step{display:flex;flex-direction:column;align-items:flex-start;text-align:left;background:#f3f7f7;border:1px solid #dbe6e9;min-height:90px;padding:12px;gap:4px}.life-step.done{background:#e0f2ed;border-color:#b3d9cf}.life-step[aria-current=step]{border:2px solid var(--teal);padding:11px}.life-step:disabled{opacity:1;color:#566f78;background:#f1f5f7;cursor:default}.life-step small{font-weight:500}.life-chips{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0 16px}.life-chips .tag{white-space:normal}.life-links{max-height:220px;overflow:auto;padding:0 0 0 20px;font-size:13px}.life-preview-head{font-size:21px;margin-bottom:6px}#development-status{font-weight:650;margin:12px 0}.life-preview-counts{display:flex;gap:12px;flex-wrap:wrap;color:var(--muted);font-size:13px}.life-retired{background:#fcebe6;color:#8c3025;border-color:#e7c7be}.life-roadmap button:not(:disabled):hover{border-color:var(--teal)}
+@media(max-width:850px){.nav{flex-wrap:wrap;overflow:visible}.nav button{flex:0 1 auto}.nav-note{display:none}}
+@media(max-width:620px){.life-hero{grid-template-columns:1fr;gap:12px}.life-art{max-width:240px}.growth-shortcut{flex-wrap:wrap}.growth-shortcut .primary{width:100%}.life-roadmap{grid-template-columns:repeat(2,minmax(0,1fr))}.life-step{min-height:80px}.nav button{font-size:12px;padding:6px 8px}}
 @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;animation:none!important;transition:none!important}}"""
 
 JS = r"""'use strict';
@@ -103,23 +116,34 @@ const models={
  heart:['Сердце','♥','Преобразует сигнал по нелинейной функции учебной модели.'],
  liver:['Печень','◆','Сглаживает сигнал по условной функции насыщения.'],
  kidney:['Почки','◐','Ослабляет условный сигнал в зависимости от параметра связи.'],
- support:['Опорная система','▥','Усредняет входящий и внутренний сигналы.']
+ support:['Опорная система','▥','Усредняет входящий и внутренний сигналы.'],
+ cellular:['Группа клеток','✣','Условная модель роста группы клеток.'],
+ placenta:['Плацентарная связь','◉','Временная модель поддержки до рождения.'],
+ circulation:['Кровообращение','↔','Модель обмена сигналами между компонентами.'],
+ digestive:['Пищеварительная система','◈','Условная модель преобразования входа.'],
+ skin:['Кожа','◇','Условная модель барьера.'],
+ muscle:['Мышцы','◆','Условная модель реакции на движение.'],
+ immune:['Иммунная система','✚','Условная модель обратной связи защиты.'],
+ endocrine:['Эндокринная система','✧','Условная модель регуляции сигналов.'],
+ sensory:['Органы чувств','◉','Условная модель восприятия входящих сигналов.'],
+ reproductive:['Репродуктивная система','◌','Условная модель взаимодействия с регуляцией.']
 };
 const pinNames={genome:'ДНК',neural:'Мозг',lung:'Лёгкие',heart:'Сердце',liver:'Печень',kidney:'Почки',support:'Опора'};
 const labels={pending:'Ожидает спринт',submitted:'Спринт и Review',applied:'Проверено и сохранено',blocked:'Заблокировано'};
-let twin='',token='',selected=null,scenarios=[],history=[],choices=[],selectedNode=null,selectedModel='genome',view='organism',busy=false,editingId=null,draftId=null,observationId=null;
+let twin='',token='',selected=null,development=null,stageDraft=null,scenarios=[],history=[],choices=[],selectedNode=null,selectedModel='genome',view='organism',busy=false,editingId=null,draftId=null,observationId=null;
 const root=()=>'/v1/twins/'+encodeURIComponent(twin)+'/game';
 const status=(s,err=false)=>{q('status').textContent=s;q('status').classList.toggle('error',err);};
 const element=(tag,text,cls)=>{const e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(cls)e.className=cls;return e;};
 function option(select,value,label){const o=element('option',label);o.value=value;select.append(o);}
 function button(text,fn,cls='secondary'){const b=element('button',text,cls);b.type='button';b.onclick=wrapped(fn);return b;}
 function modelName(module){return models[module]?.[0]||module;}
+for(const [module,[label]] of Object.entries(models))if(!Array.from(q('model').options).some(o=>o.value===module))option(q('model'),module,label);
 function nodeName(id,node){return modelName(node.module)+(id===node.module?'':' · '+id);}
 function snapshotLabel(s){return (s.mode==='observed'?'Наблюдение':'Симуляция')+' · '+formatTime(s.time);}
 function formatTime(s){const date=new Date(s);return Number.isNaN(+date)?s:date.toLocaleString('ru-RU',{timeZone:'UTC',dateStyle:'medium',timeStyle:'short'})+' UTC';}
 function fraction(v){return typeof v==='number'&&Number.isFinite(v)?v.toFixed(2):'—';}
 function addDay(s){const date=new Date(s);if(Number.isNaN(+date))throw Error('INVALID_TIME');date.setUTCDate(date.getUTCDate()+1);return date.toISOString();}
-const diagnostic={UNAUTHORIZED:'Ключ отсутствует, отозван или недействителен.',FORBIDDEN:'Этому ключу не разрешён запрошенный доступ.',INVALID_TIME:'Проверь дату и время UTC.',INVALID_SCENARIO_BASE:'Выбери время не раньше исходного снимка.',OBSERVATION_OUTSIDE_SCOPE:'Ключ источника не разрешает эту модель.',SCENARIO_NOT_APPLIED:'Сценарий ещё не прошёл проверки.',GAME_SCENARIO_QUOTA:'Достигнут лимит сценариев.',NO_REVIEWED_SCENARIO:'Пока нет утверждённого сценария.',SYNTHETIC_NODE_ID_REQUIRED:'Идентификатор должен соответствовать типу модели.',UNAPPROVED_ORGAN:'Эта модель не поддерживает игровые изменения.',UNAPPROVED_ORGAN_LINK:'Эта связь не поддерживается в учебной модели.',SESSION_FAILED:'Не удалось открыть двойника. Проверь ключ и идентификатор.',NETWORK_ERROR:'Связь с сервером прервана. Можно повторить запрос.'};
+const diagnostic={DEVELOPMENT_ALREADY_REQUESTED:'Этот этап уже передан агентам. Обнови состояние.',DEVELOPMENT_BASE_REQUIRED:'Выбери начальную клетку или проверенный этап курса.',DEVELOPMENT_COMPLETE:'Все этапы курса пройдены.',DEVELOPMENT_TIME_PAST:'Время исправления вышло за границы следующего этапа.',UNAUTHORIZED:'Ключ отсутствует, отозван или недействителен.',FORBIDDEN:'Этому ключу не разрешён запрошенный доступ.',INVALID_TIME:'Проверь дату и время UTC.',INVALID_SCENARIO_BASE:'Выбери время не раньше исходного снимка.',OBSERVATION_OUTSIDE_SCOPE:'Ключ источника не разрешает эту модель.',SCENARIO_NOT_APPLIED:'Сценарий ещё не прошёл проверки.',GAME_SCENARIO_QUOTA:'Достигнут лимит сценариев.',NO_REVIEWED_SCENARIO:'Пока нет утверждённого сценария.',SYNTHETIC_NODE_ID_REQUIRED:'Идентификатор должен соответствовать типу модели.',UNAPPROVED_ORGAN:'Эта модель не поддерживает игровые изменения.',UNAPPROVED_ORGAN_LINK:'Эта связь не поддерживается в учебной модели.',SESSION_FAILED:'Не удалось открыть двойника. Проверь ключ и идентификатор.',NETWORK_ERROR:'Связь с сервером прервана. Можно повторить запрос.'};
 async function call(path,method='GET',body=null,credential=token){
  let r;try{r=await fetch(path,{method,headers:{Authorization:'Bearer '+credential,...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{}),cache:'no-store',redirect:'error'});}catch(e){throw Error('NETWORK_ERROR');}
  let data;try{data=await r.json();}catch(e){throw Error('REQUEST_FAILED');}
@@ -134,10 +158,10 @@ function showView(name,focus=true){
 }
 for(const b of document.querySelectorAll('.nav button'))b.onclick=wrapped(()=>showView(b.dataset.view));
 function resetSession(){
- twin='';token='';selected=null;scenarios=[];history=[];choices=[];selectedNode=null;selectedModel='genome';editingId=null;draftId=null;observationId=null;
+ twin='';token='';selected=null;development=null;stageDraft=null;scenarios=[];history=[];choices=[];selectedNode=null;selectedModel='genome';editingId=null;draftId=null;observationId=null;
  q('workspace').hidden=true;q('login').hidden=false;q('twin').value='synthetic-person';q('token').value='';q('source-token').value='';q('admin-token').value='';
- for(const id of ['organ-grid','hotspots','organ-detail','links','scenarios','history-list','simulation-list','compare-result','technical','technical-graph','architecture-result','timeline-track','history','compare-a','compare-b','source-node','input-node','technical-scenario'])q(id).replaceChildren();
- for(const id of ['session-name','snapshot-time','detail','mode','node-count','pending-count','history-limit'])q(id).textContent='';
+ for(const id of ['organ-grid','hotspots','organ-detail','links','scenarios','history-list','simulation-list','compare-result','technical','technical-graph','architecture-result','timeline-track','development-roadmap','development-preview','development-counts','history','compare-a','compare-b','source-node','input-node','technical-scenario'])q(id).replaceChildren();
+ for(const id of ['session-name','snapshot-time','detail','mode','node-count','pending-count','history-limit','development-current','development-description','development-status','development-progress','development-shortcut-title'])q(id).textContent='';
  q('edit').reset();q('observe').reset();q('architecture').reset();q('editor').hidden=true;q('node-details').open=false;
 }
 function setValuePair(id,value){q(id).value=value;q(id+'-slider').value=value;}
@@ -157,7 +181,7 @@ function startEdit(module,ident=null){
  q('editor').hidden=false;q('edit-title').textContent=source?'Предложить исправление':'Добавить модель';
  q('model').disabled=Boolean(source);q('model').value=module;q('node').value=source?ident:nextId(module);q('node').readOnly=Boolean(source);
  q('node-details').open=false;setValuePair('level',source?.params.level??0.5);setValuePair('gain',source?.params.gain??0.5);
- q('input-node').value='';q('time').value=addDay(selected.time);(source?q('level'):q('model')).focus();
+ q('input-node').value='';q('time').value=development?.current&&source?selected.time:addDay(selected.time);(source?q('level'):q('model')).focus();
 }
 q('model').onchange=()=>{if(!q('model').disabled&&selected)q('node').value=nextId(q('model').value);};
 q('cancel-edit').onclick=wrapped(()=>{q('editor').hidden=true;q('organ-detail').querySelector('button')?.focus();});
@@ -165,7 +189,8 @@ q('add-model').onclick=wrapped(()=>{const module=Object.keys(models).find(m=>!Ob
 q('day').onclick=wrapped(()=>{q('time').value=addDay(q('time').value);});
 function renderMap(){
  const box=q('hotspots');box.replaceChildren();
- for(const [module,[name]] of Object.entries(models)){
+ for(const module of Object.keys(pinNames)){
+  const name=models[module][0];
   const ids=Object.keys(selected.graph.nodes).filter(id=>selected.graph.nodes[id].module===module);
   const b=button(pinNames[module],()=>selectModel(module,ids.includes(selectedNode)?selectedNode:ids[0]||null,'hotspots'),'hotspot '+module+(ids.length?' present':''));
   b.title=name+(ids.length?' · '+ids.length+' модель(и)':' · можно добавить');b.setAttribute('aria-label',name+(ids.length?' — модель есть':' — можно добавить'));b.setAttribute('aria-pressed',String(selectedModel===module));box.append(b);
@@ -205,17 +230,66 @@ function renderTechnical(){
  q('technical-graph').textContent=JSON.stringify(selected.graph,null,2);q('architecture-result').replaceChildren();
 }
 async function loadSnapshot(id){
- requireClosedEditor(); const snap=await call(root()+'/snapshots/'+encodeURIComponent(id));selected=snap;
+ requireClosedEditor(); const [snap,life]=await Promise.all([call(root()+'/snapshots/'+encodeURIComponent(id)),call(root()+'/development/'+encodeURIComponent(id))]);selected=snap;development=life;
  q('history').value=id;q('snapshot-time').textContent=formatTime(snap.time);q('mode').textContent=snap.mode==='observed'?'Оригинал · наблюдение':'Отдельная симуляция';
  q('detail').textContent=snap.mode==='observed'?'Наблюдаемое состояние':'Проверенный сценарий';
- q('node-count').textContent=Object.keys(snap.graph.nodes).length+' моделей';
+ q('node-count').textContent='Моделей: '+Object.keys(snap.graph.nodes).length;
  const nodes=snap.graph.nodes;
  if(!selectedNode||!nodes[selectedNode])selectedNode=Object.keys(nodes)[0]||null;
  selectedModel=selectedNode?nodes[selectedNode].module:'genome';q('editor').hidden=true;
  q('input-node').replaceChildren();option(q('input-node'),'','Не добавлять');
  for(const [key,node] of Object.entries(nodes))option(q('input-node'),key,nodeName(key,node));
- renderMap();renderOrganList();renderOrgan();renderLinks();renderTechnical();renderTimeline();
+ renderMap();renderOrganList();renderOrgan();renderLinks();renderTechnical();renderTimeline();renderDevelopment();
 }
+const stageLabels={cell:'Одна клетка',division:'Деление клеток',embryo:'Ранний эмбрион',organs:'Формирование органов',fetus:'Развитие плода',birth:'Рождение',infancy:'Младенчество',child:'Детство',teen:'Подростковый этап',adult:'Взрослый организм'};
+function stageAge(day){const years=Math.round((day-266)/365);return day===0?'Старт':day<266?'Учебный день '+day:day===266?'Рождение':'≈ '+years+(years===1?' год':' лет')+' после рождения';}
+function renderDevelopment(){
+ const current=development.current, next=development.next, list=q('development-roadmap'), preview=q('development-preview');
+ list.replaceChildren();preview.replaceChildren();q('development-counts').replaceChildren();
+ q('development-shortcut-title').textContent=current?current.title:'Свободная симуляция';
+ q('development-current').textContent=current?current.title:'Свободная симуляция';
+ q('development-description').textContent=current?current.summary:'Выбери исходный снимок с одной клеткой в Машине времени, чтобы начать последовательное развитие.';
+ q('development-progress').textContent=current?'Этап '+(development.stages.findIndex(s=>s.id===current.id)+1)+' из '+development.stages.length:'Вне учебного курса';
+ const art=current?.illustration; q('development-art').className='life-art life-'+(['cell','division','embryo','fetus','newborn','child','adult'].includes(art)?art:'adult');
+ q('development-art').setAttribute('aria-label',current?'Учебный рисунок: '+current.title:'Условный анатомический ориентир');
+ for(const [label,value] of [['Моделей',Object.keys(selected.graph.nodes).length],['Связей',selected.graph.edges.length]]){
+  const m=element('div',undefined,'metric');m.append(element('small',label),element('strong',String(value)));q('development-counts').append(m);
+ }
+ for(const [i,s] of development.stages.entries()){
+  const saved=development.lineage.find(l=>l.stage===s.id);
+  const b=button('',async()=>{if(saved){await loadSnapshot(saved.snapshot);showView('development',false);}},'life-step'+(saved?' done':''));
+  b.disabled=!saved; b.append(element('small',(i+1)+'. '+stageAge(s.day)),element('strong',s.title),element('small',saved?'Сохранён':'Запланирован'));
+  if(current?.id===s.id)b.setAttribute('aria-current','step');list.append(b);
+ }
+ const action=q('development-next');action.disabled=true;action.textContent='Развить дальше →';
+ if(!current){q('development-status').textContent='Для этого снимка автоматический курс недоступен.';return;}
+ if(!next){q('development-status').textContent='Взрослый этап сохранён. Все этапы курса пройдены.';action.textContent='Курс завершён';return;}
+ preview.append(element('h3',next.title,'life-preview-head'),element('p',next.summary),element('p',stageAge(next.day)+' · '+formatTime(next.time),'muted'));
+ const count=element('div',undefined,'life-preview-counts');count.append(element('span','Моделей: '+next.models),element('span','Связей: '+next.links));preview.append(count);
+ for(const [title,ids,cls] of [['Новые модели',next.added,''],['Уходящие модели',next.retired,'life-retired']]){
+  if(ids.length){preview.append(element('h3',title));const chips=element('div',undefined,'life-chips');for(const id of ids)chips.append(element('span',modelName(id),'tag '+cls));preview.append(chips);}
+ }
+ if(next.links_added.length||next.links_retired.length){
+  const details=element('details');details.append(element('summary','Изменения связей: +'+next.links_added.length+' / −'+next.links_retired.length));const edges=element('ul',undefined,'life-links');
+  for(const [a,b] of next.links_added)edges.append(element('li','+ '+modelName(a)+' → '+modelName(b)));
+  for(const [a,b] of next.links_retired)edges.append(element('li','− '+modelName(a)+' → '+modelName(b)));
+  details.append(edges);preview.append(details);
+ }
+ const messages={ready:'Готов к передаче агентам.',pending:'Ожидает спринт. Нажми «Обновить», чтобы проверить статус.',submitted:'Спринт и две проверки ещё выполняются.',applied:'Этап проверен и сохранён.',blocked:'Этап заблокирован. Можно повторить после устранения причины.'};
+ q('development-status').textContent=(messages[next.status]||next.status)+(next.error?' · '+next.error:'');
+ if(next.status==='applied'){action.disabled=false;action.textContent='Открыть следующий этап →';}
+ if(next.status==='ready'||next.status==='blocked'){action.disabled=false;action.textContent=next.status==='blocked'?'Повторить этап →':'Развить дальше →';}
+}
+q('open-development').onclick=wrapped(()=>showView('development'));
+q('development-models').onclick=wrapped(()=>showView('organism'));
+q('development-next').onclick=wrapped(async()=>{
+ requireClosedEditor();const next=development.next;if(!next)return;
+ if(next.status==='applied'){const id=next.result.snapshot;await refresh();await loadSnapshot(id);showView('development',false);status('Открыт проверенный этап.');return;}
+ if(!['ready','blocked'].includes(next.status))return;
+ const body={base:selected.id};if(next.status==='blocked')stageDraft=null;stageDraft=retryId(stageDraft,body);
+ await call(root()+'/development','POST',{...body,request_id:stageDraft.id});stageDraft=null;
+ await refresh();showView('development',false);status('Следующий этап передан агентам.');
+});
 function renderTimeline(){
  const track=q('timeline-track');track.replaceChildren();const actual=[...history].reverse();
  const index=actual.findIndex(s=>s.id===selected?.id);
@@ -234,12 +308,12 @@ function renderRecords(){
  const applied=scenarios.filter(s=>s.status==='applied'&&s.result);
  q('pending-count').textContent=scenarios.filter(s=>['pending','submitted'].includes(s.status)).length;
  q('pending-count').hidden=q('pending-count').textContent==='0';
- for(const s of applied)sim.append(record('Сценарий '+s.id.slice(0,8),'Сохранён отдельно от оригинала',[['Открыть снимок',()=>openHistory(s.result.snapshot)]]));
+ for(const s of applied)sim.append(record((s.development?stageLabels[s.development.stage]+' · ':'Сценарий ')+s.id.slice(0,8),'Сохранён отдельно от оригинала',[['Открыть снимок',()=>openHistory(s.result.snapshot)]]));
  if(!applied.length)sim.append(element('p','Пока нет проверенных симуляций.','muted'));
  for(const s of scenarios){
   const actions=s.result&&s.status==='applied'?[['Открыть историю',()=>openHistory(s.result.snapshot)],['Запустить сценарий',async()=>{await call(root()+'/scenarios/'+s.id+'/select','POST',{});status('Сценарий выбран для оператора.');}]]:[];
   const note=s.error?(diagnostic[s.error]||s.error):s.status==='pending'?'Ожидает передачи в Runtime.':s.status==='submitted'?'Решение двух проверяющих ещё не опубликовано.':s.status==='applied'?'Две проверки подтверждены. Сценарий сохранён.':'Проверь диагностику.';
-  box.append(record('Сценарий '+s.id.slice(0,8),note,actions,[labels[s.status]||s.status,'state-'+s.status]));
+  box.append(record((s.development?stageLabels[s.development.stage]+' · ':'Сценарий ')+s.id.slice(0,8),note,actions,[labels[s.status]||s.status,'state-'+s.status]));
  }
  if(!scenarios.length)box.append(element('p','Пока нет предложений. Выбери модель на карте и предложи изменение.','muted'));
 }
@@ -247,7 +321,7 @@ async function refresh({forceLatest=false}={}){
  const [data,rows]=await Promise.all([call(root()+'/history'),call(root()+'/scenarios')]);
  if(!data.snapshots.length)throw Error('NO_SNAPSHOT');
  history=data.snapshots;scenarios=rows;
- choices=[...history.map(s=>[s.id,snapshotLabel(s)]),...rows.filter(s=>s.status==='applied'&&s.result).map(s=>[s.result.snapshot,'Проверенный сценарий '+s.id.slice(0,8)])];
+ choices=[...history.map(s=>[s.id,snapshotLabel(s)]),...rows.filter(s=>s.status==='applied'&&s.result).map(s=>[s.result.snapshot,(s.development?stageLabels[s.development.stage]+' · ':'Проверенный сценарий ')+s.id.slice(0,8)])];
  const old=selected?.id;
  for(const id of ['history','compare-a','compare-b']){const select=q(id);select.replaceChildren();for(const [v,l] of choices)option(select,v,l);}
  q('compare-b').value=choices[choices.length-1][0];q('compare-result').replaceChildren();

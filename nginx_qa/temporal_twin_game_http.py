@@ -25,6 +25,11 @@ def register(app, store, game, authorize, body):
         return FileResponse(Path(__file__).with_name("temporal_twin_body.webp"),
                             media_type="image/webp", headers=HEADERS)
 
+    @app.get("/game/development.webp")
+    async def development_image():
+        return FileResponse(Path(__file__).with_name("temporal_twin_development.webp"),
+                            media_type="image/webp", headers=HEADERS)
+
     @app.get("/game/app.js")
     async def script():
         return Response(JS, media_type="application/javascript", headers=HEADERS)
@@ -44,6 +49,17 @@ def register(app, store, game, authorize, body):
             computed = None  # older generic snapshots stay readable
         return {**snap, "simulation": computed}
 
+    @app.get("/v1/twins/{twin}/game/development/{ident}")
+    async def development(twin: str, ident: str, request: Request):
+        await authorize(request, twin, {"player", "admin"})
+        return await asyncio.to_thread(game.development_info, twin, ident)
+
+    @app.post("/v1/twins/{twin}/game/development")
+    async def advance_development(twin: str, request: Request):
+        actor, _ = await authorize(request, twin, {"player"})
+        row = await asyncio.to_thread(game.propose_development, twin, actor, await body(request))
+        return {k: row[k] for k in ("id", "artifact", "status", "result", "error")}
+
     @app.post("/v1/twins/{twin}/game/scenarios")
     async def propose(twin: str, request: Request):
         actor, _ = await authorize(request, twin, {"player"})
@@ -52,9 +68,8 @@ def register(app, store, game, authorize, body):
     @app.get("/v1/twins/{twin}/game/scenarios")
     async def scenarios(twin: str, request: Request):
         await authorize(request, twin, {"player", "admin"})
-        rows = await asyncio.to_thread(game.list, twin)
         # The native binding and reviewer identities stay in the operator plane.
-        return [{k: row[k] for k in ("id", "artifact", "status", "result", "error")} for row in rows]
+        return await asyncio.to_thread(game.public_list, twin)
 
     @app.post("/v1/twins/{twin}/game/scenarios/{ident}/select")
     async def select(twin: str, ident: str, request: Request):

@@ -5,6 +5,7 @@ is never rewritten. The public game API cannot bind or approve a native job.
 """
 from .temporal_twin import canonical, decode, digest, exact, instant, key, name, require, sha
 from .temporal_twin_organs import organ_graph, simulate
+from . import temporal_twin_development as development
 
 MAX_SCENARIOS = 48
 MAX_ARTIFACT = 64 * 1024
@@ -23,6 +24,15 @@ DDL = (
         twin TEXT PRIMARY KEY REFERENCES twins(id), scenario TEXT NOT NULL,
         FOREIGN KEY(twin,scenario) REFERENCES game_scenarios(twin,id))""",
 )
+
+
+def task_marker(ident, artifact, proposal):
+    """Bounded synthetic task; never export the original anchor or dates."""
+    value = {"scenario": ident, "request_sha256": artifact, "graph": proposal["graph"]}
+    meta = proposal.get("development")
+    if meta is not None:
+        value["development"] = {k: meta[k] for k in ("course", "stage", "transition")}
+    return value
 
 
 class Game:
@@ -85,6 +95,19 @@ class Game:
             return [self._row(c, twin, row[0]) for row in c.execute(
                 "SELECT id FROM game_scenarios WHERE twin=? ORDER BY id LIMIT ?", (name(twin), MAX_SCENARIOS))]
 
+    def public_list(self, twin):
+        with self.store.tx() as c:
+            result = []
+            for ident, artifact in c.execute("SELECT id,artifact FROM game_scenarios WHERE twin=? ORDER BY id LIMIT ?",
+                                             (name(twin), MAX_SCENARIOS)):
+                row = self._row(c, twin, ident)
+                public = {k: row[k] for k in ("id", "artifact", "status", "result", "error")}
+                meta = self._get(c, twin, artifact).get("development")
+                if meta:
+                    public["development"] = {k: meta[k] for k in ("course", "stage", "transition")}
+                result.append(public)
+            return result
+
     @staticmethod
     def _select(c, twin, ident):
         c.execute("""INSERT INTO game_selection(twin,scenario) VALUES(?,?)
@@ -112,6 +135,66 @@ class Game:
     def permits_projection(self, twin, snapshot):
         return any(row["status"] == "applied" and row["result"]["snapshot"] == snapshot for row in self.list(twin))
 
+    def _development_context(self, c, twin, snap):
+        meta = snap["change"].get("development")
+        if meta is None:
+            return (snap, 0) if development.root(snap) else None
+        exact(meta, ("course", "origin", "stage", "transition"))
+        require(meta["course"] == development.COURSE and meta["stage"] in development.INDEX
+                and meta["transition"] in ("advance", "correction") and snap["mode"] == "simulation",
+                "DEVELOPMENT_PROVENANCE_INVALID", 409)
+        origin = self.store._snap(c, twin, meta["origin"])
+        index = development.INDEX[meta["stage"]]
+        require(development.root(origin) and development.matches(snap["graph"], index)
+                and snap["time"] >= development.time_for(origin, index), "DEVELOPMENT_PROVENANCE_INVALID", 409)
+        row = self._row(c, twin, snap["change"]["scenario"])
+        require(row["status"] == "applied" and row["result"]["snapshot"] == snap["id"]
+                and self._get(c, twin, row["artifact"]).get("development") == meta,
+                "DEVELOPMENT_PROVENANCE_INVALID", 409)
+        return origin, index
+
+    def _correction_metadata(self, c, twin, snap, state, at, parent):
+        context = self._development_context(c, twin, snap)
+        if context is None:
+            return None
+        origin, index = context
+        if not development.matches(state, index):
+            return None  # free sandbox branch, not a certified course stage
+        if index+1 < len(development.STAGES) and at >= development.time_for(origin, index+1):
+            return None
+        if snap["mode"] == "simulation" and parent != snap["change"].get("scenario"):
+            return None
+        return development.metadata(origin["id"], development.STAGES[index][0], "correction")
+
+    def _existing_request(self, c, twin, actor, request, fingerprint):
+        old = c.execute("SELECT id,fingerprint FROM game_scenarios WHERE twin=? AND actor=? AND request_id=?",
+                        (twin, actor, request)).fetchone()
+        if old:
+            require(old[1] == fingerprint, "IDEMPOTENCY_CONFLICT", 409)
+            return self._row(c, twin, old[0])
+
+    def _insert_proposal(self, c, twin, actor, request, fingerprint, body, at, state, meta=None):
+        require(c.execute("SELECT COUNT(*) FROM game_scenarios WHERE twin=?", (twin,)).fetchone()[0]
+                < MAX_SCENARIOS, "GAME_SCENARIO_QUOTA", 409)
+        proposal = {"format": 1, "synthetic": True, "base": body["base"], "time": at,
+                    "graph": body["graph"], "parent": body.get("parent"), "simulation": simulate(state)}
+        if meta is not None:
+            proposal["development"] = meta
+        artifact = self._put(c, twin, proposal)
+        ident = digest([twin, actor, request, artifact])
+        c.execute("""INSERT INTO game_scenarios(twin,id,actor,request_id,fingerprint,artifact,status)
+                     VALUES(?,?,?,?,?,?,'pending')""", (twin, ident, actor, request, fingerprint, artifact))
+        return self._row(c, twin, ident)
+
+    def _stage_requests(self, c, twin, base):
+        rows = []
+        for ident, artifact in c.execute("SELECT id,artifact FROM game_scenarios WHERE twin=? ORDER BY id",
+                                         (twin,)):
+            proposal = self._get(c, twin, artifact)
+            if proposal["base"] == base and proposal.get("development", {}).get("transition") == "advance":
+                rows.append(self._row(c, twin, ident))
+        return rows
+
     def propose(self, twin, actor, body):
         twin, actor = name(twin), name(actor)
         exact(body, ("request_id", "base", "time", "graph"), ("parent",))
@@ -120,11 +203,9 @@ class Game:
         canonical(body, MAX_ARTIFACT)
         fingerprint = digest(body)
         with self.store.tx(write=True) as c:
-            old = c.execute("SELECT id,fingerprint FROM game_scenarios WHERE twin=? AND actor=? AND request_id=?",
-                            (twin, actor, request)).fetchone()
+            old = self._existing_request(c, twin, actor, request, fingerprint)
             if old:
-                require(old[1] == fingerprint, "IDEMPOTENCY_CONFLICT", 409)
-                return self._row(c, twin, old[0])
+                return old
             snap = self.store._snap(c, twin, base)
             require(snap["mode"] != "forecast" and at >= snap["time"], "INVALID_SCENARIO_BASE", 409)
             parent = body.get("parent")
@@ -132,15 +213,71 @@ class Game:
                 previous = self._row(c, twin, parent)
                 require(previous["status"] == "applied" and previous["result"]["snapshot"] == base,
                         "SCENARIO_PARENT_MISMATCH", 409)
-            require(c.execute("SELECT COUNT(*) FROM game_scenarios WHERE twin=?", (twin,)).fetchone()[0]
-                    < MAX_SCENARIOS, "GAME_SCENARIO_QUOTA", 409)
-            proposal = {"format": 1, "synthetic": True, "base": base, "time": at,
-                        "graph": body["graph"], "parent": parent, "simulation": simulate(state)}
-            artifact = self._put(c, twin, proposal)
-            ident = digest([twin, actor, request, artifact])
-            c.execute("""INSERT INTO game_scenarios(twin,id,actor,request_id,fingerprint,artifact,status)
-                         VALUES(?,?,?,?,?,?,'pending')""", (twin, ident, actor, request, fingerprint, artifact))
-            return self._row(c, twin, ident)
+            meta = self._correction_metadata(c, twin, snap, state, at, parent)
+            return self._insert_proposal(c, twin, actor, request, fingerprint, body, at, state, meta)
+
+    def propose_development(self, twin, actor, body):
+        # The client supplies neither topology, time nor a privileged stage tag.
+        twin, actor = name(twin), name(actor)
+        exact(body, ("request_id", "base"))
+        request, base = key(body["request_id"]), sha(body["base"])
+        fingerprint = digest(["development", body])
+        with self.store.tx(write=True) as c:
+            old = self._existing_request(c, twin, actor, request, fingerprint)
+            if old:
+                return old
+            snap = self.store._snap(c, twin, base)
+            context = self._development_context(c, twin, snap)
+            require(context is not None, "DEVELOPMENT_BASE_REQUIRED", 409)
+            origin, index = context
+            at, graph, meta = development.transition(snap, origin, index)
+            require(not any(r["status"] != "blocked" for r in self._stage_requests(c, twin, base)),
+                    "DEVELOPMENT_ALREADY_REQUESTED", 409)
+            parent = snap["change"]["scenario"] if snap["mode"] == "simulation" else None
+            generated = {"base": base, "time": at, "graph": graph, "parent": parent}
+            return self._insert_proposal(c, twin, actor, request, fingerprint, generated, at,
+                                         organ_graph(graph, at), meta)
+
+    def development_info(self, twin, ident):
+        twin, ident = name(twin), sha(ident)
+        with self.store.tx() as c:
+            snap = self.store._snap(c, twin, ident)
+            info = {"course": development.COURSE, "synthetic": True, "validated": False,
+                    "stages": development.stages(), "current": None, "lineage": [], "next": None}
+            context = self._development_context(c, twin, snap)
+            if context is None:
+                return info
+            origin, index = context
+            info["current"] = development.describe(index)
+            info["origin"] = origin["id"]
+            # Follow only the chosen immutable ancestry (including corrections).
+            # Other scenarios remain available via the ordinary game history.
+            seen = set()
+            cursor = snap
+            for _ in range(MAX_SCENARIOS+1):
+                stage = cursor["change"].get("development", {}).get("stage", "cell")
+                if stage not in seen:
+                    info["lineage"].append({"stage": stage, "snapshot": cursor["id"], "time": cursor["time"]})
+                    seen.add(stage)
+                if cursor["id"] == origin["id"]:
+                    break
+                require(cursor["parent"], "DEVELOPMENT_PROVENANCE_INVALID", 409)
+                cursor = self.store._snap(c, twin, cursor["parent"])
+            else:
+                require(False, "DEVELOPMENT_PROVENANCE_INVALID", 409)
+            info["lineage"].reverse()
+            require([row["stage"] for row in info["lineage"]] == [s[0] for s in development.STAGES[:index+1]],
+                    "DEVELOPMENT_PROVENANCE_INVALID", 409)
+            if index+1 < len(development.STAGES):
+                following = {**development.describe(index+1), **development.difference(index),
+                             "time": development.time_for(origin, index+1), "status": "ready"}
+                existing = self._stage_requests(c, twin, ident)
+                live = next((r for r in existing if r["status"] != "blocked"), None)
+                row = live or (existing[-1] if existing else None)
+                if row:
+                    following.update(status=row["status"], scenario=row["id"], result=row["result"], error=row["error"])
+                info["next"] = following
+            return info
 
     def bind(self, twin, ident, binding):
         exact(binding, ("project", "sprint", "intake", "source_commit"))
@@ -179,7 +316,7 @@ class Game:
         with self.store.tx(write=True) as c:
             record = self._row(c, twin, ident)
             proposal = self._get(c, twin, record["artifact"])
-            marker = {"scenario": ident, "request_sha256": record["artifact"], "graph": proposal["graph"]}
+            marker = task_marker(ident, record["artifact"], proposal)
             require(record["binding"] == proof["binding"] and digest(proof["marker"]) == digest(marker),
                     "NATIVE_PROOF_MISMATCH", 409)
             if record["status"] == "applied":
@@ -187,7 +324,18 @@ class Game:
                 return record
             require(record["status"] == "submitted", "SCENARIO_NOT_SUBMITTED", 409)
             base = self.store._snap(c, twin, proposal["base"])
-            organ_graph(proposal["graph"], proposal["time"])
+            state = organ_graph(proposal["graph"], proposal["time"])
+            meta = proposal.get("development")
+            if meta is not None:
+                if meta.get("transition") == "advance":
+                    context = self._development_context(c, twin, base)
+                    require(context is not None, "DEVELOPMENT_PROVENANCE_INVALID", 409)
+                    at, expected_graph, expected_meta = development.transition(base, *context)
+                    require(proposal["time"] == at and proposal["graph"] == expected_graph and meta == expected_meta,
+                            "DEVELOPMENT_PROVENANCE_INVALID", 409)
+                else:
+                    require(meta == self._correction_metadata(c, twin, base, state, proposal["time"], proposal["parent"]),
+                            "DEVELOPMENT_PROVENANCE_INVALID", 409)
             # Preserve current incarnation metadata when a compatible node persists.
             from .temporal_twin import graph
             state = graph(proposal["graph"], proposal["time"], base["graph"])
@@ -195,7 +343,8 @@ class Game:
             proof_id = self._put(c, twin, proof)
             branch = "scenario-" + ident[:48]
             receipt = self.store._append(c, twin, branch, "simulation", base["id"], proposal["time"], state,
-                        {"kind": "reviewed-scenario", "scenario": ident, "artifact": output, "proof": proof_id},
+                        {"kind": "reviewed-scenario", "scenario": ident, "artifact": output, "proof": proof_id,
+                         **({"development": meta} if meta is not None else {})},
                         "scenario-" + ident, "game-controller", digest([ident, proof_id]), new_branch=True)
             result = {"snapshot": receipt["snapshot"], "branch": branch, "artifact": output, "proof": proof_id}
             c.execute("UPDATE game_scenarios SET status='applied',result=? WHERE twin=? AND id=?",

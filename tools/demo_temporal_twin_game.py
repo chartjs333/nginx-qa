@@ -44,7 +44,8 @@ def main():
     (root/"authority-id").write_text(identity,encoding="ascii")
     (root/"policy.json").write_text(json.dumps(policy),encoding="utf-8")
     print("Local game: http://127.0.0.1:"+str(args.port)+"/game")
-    print("Use the local player.token and source.token files. No native authority is connected.")
+    print("Use the local player.token and source.token files, then open the Development tab.")
+    print("The first cell and stage plan are available. Advancement waits for the existing native review authority.")
     import uvicorn
     uvicorn.run(create_app(store,lambda:Policy(policy),game),host="127.0.0.1",port=args.port,access_log=False)
 

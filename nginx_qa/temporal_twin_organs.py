@@ -7,7 +7,9 @@ There is no code, URI, image or arbitrary text in a game graph.
 import re
 from .temporal_twin import exact, graph, require
 
-MODELS = {"genome", "heart", "lung", "neural", "liver", "kidney", "support"}
+MODELS = {"genome", "heart", "lung", "neural", "liver", "kidney", "support",
+          "cellular", "placenta", "circulation", "digestive", "skin", "muscle",
+          "immune", "endocrine", "sensory", "reproductive"}
 MAX_ORGANS = 32
 
 
@@ -50,6 +52,26 @@ def model(node, signal):
         output = mixed * (1 - gain / 2)
     elif module == "support":
         output = (mixed + signal) / 2
+    elif module == "cellular":
+        output = mixed + (1 - mixed) * level / 3
+    elif module == "placenta":
+        output = (3 * mixed + level) / 4
+    elif module == "circulation":
+        output = (mixed + 2 * signal) / 3
+    elif module == "digestive":
+        output = mixed * (0.6 + 0.4 * level)
+    elif module == "skin":
+        output = (mixed + 1 - gain) / 2
+    elif module == "muscle":
+        output = mixed * (0.5 + 0.5 * signal)
+    elif module == "immune":
+        output = mixed / (1 + gain * signal)
+    elif module == "endocrine":
+        output = (mixed + level * signal) / 2
+    elif module == "sensory":
+        output = mixed * (2 - signal) / 2
+    elif module == "reproductive":
+        output = (mixed * mixed + level) / 2
     else:
         output = level
     return round(fraction(output), 9)

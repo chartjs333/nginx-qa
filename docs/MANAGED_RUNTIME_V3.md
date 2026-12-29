@@ -1933,3 +1933,67 @@ The same synthetic person and existing managed authority are used; clinical
 validation, live independent LLM agents and real personal-data deployment
 remain outside this interface qualification. Desktop/mobile screenshots
 are emitted by the Temporal Digital Twin workflow.
+
+
+### Educational life course from one cell to adulthood (P0)
+
+The game now includes a `human-education-v1` course, with ten immutable
+milestones: cell, division, early embryo, organ formation, fetus, birth,
+infancy, child, teen, adult. The teaching dates are logical offsets after the
+chosen observed single-cell snapshot; the stage labels, offsets, signal
+graphs and dimensionless calculations are deliberately simplified. For broad
+developmental context only, see MedlinePlus Fetal development:
+https://medlineplus.gov/ency/article/002398.htm and NCBI Bookshelf
+Embryology, Week 1: https://www.ncbi.nlm.nih.gov/books/NBK554562/.
+Neither source validates this computational curriculum.
+
+GET /v1/twins/{twin}/game/development/{snapshot} returns the server-owned
+course, selected stage, immutable chosen ancestry, next-stage diff and
+review status. POST /v1/twins/{twin}/game/development accepts ONLY request_id
+and base from a scoped player; no stage, time, graph or reviewer authority
+may be provided by a client. The course starts from an observed genome-only
+organ-model snapshot. Only an applied native-reviewed stage can serve as
+the next simulated milestone. Existing generic scenarios stay compatible;
+manual parameter corrections that keep the curriculum topology, parent and
+time window retain the stage, while other edits are separate free experiments.
+Duplicate pending/applied transitions are rejected under the existing
+authority write lock; exact request replay returns its original scenario.
+A blocked transition can be retried with a fresh request. A course cannot
+skip stages or advance beyond adult. Stage provenance is committed only in
+the reviewed simulation snapshot and is revalidated before publication.
+The original actual ledger is unchanged. The native task marker includes
+course/stage/transition and the bounded synthetic graph; no original anchor
+or real timeline/observations are exported to Git. Existing legacy task
+markers remain byte-compatible when no development metadata is present.
+
+The organ catalog expands to 17 distinct synthetic response models across
+the course (maximum simultaneously 17, adult 16). The placental model and
+incident edges retire at birth; lungs and other models retain their identity,
+parameters and earlier history. Adult has 47 directed signal links, not a
+physiological network. Continuing models inherit previous parameters with
+a bounded maturation increment and preserve active_since. All quantities
+stay in [0,1], no physical or clinical units, no predictions of health.
+The player opens the Development tab, selects a saved stage, previews the
+next models/edges, submits the existing managed sprint and refreshes to open
+the next approved snapshot. Stage artwork is illustrative, not person data.
+
+For a trusted Kubernetes catalog render:
+`python -m tools.render_temporal_twin_life --image <trusted-server-image>`.
+This produces only the public module catalog (use approved digest-pinned
+image in real deployment); the existing operator's scoped per-node token
+and Secret provisioning remains mandatory. Provide all 17 approved aliases
+before enabling the course in a cluster. An operator following a game CR
+reconciles each verified stage and retires the temporary component; it must
+not create workloads for a pending or unapproved stage.
+
+Qualification: SQLite and PostgreSQL exercise the full nine-transition path,
+replay, concurrent duplicates, invalid scopes/skip, blocked retry, immutable
+history, correction inheritance, all model outputs and catalogue. The real
+native test drives the existing browser, Git, intake, phone worker and two
+reviewers on every stage, including the original separate rejection/rework
+experiment. kind/K3s qualification independently uses explicit trusted review
+fixtures to reconcile scoped real workers at all ten stages and check
+retirement and immutable actual history. Fixture agents do not call a real
+LLM; clinical validation, real personal-data deployment, and independently
+deployed LLM workers remain separate external qualifications. The local
+demo can queue proposals but cannot approve them without the native Runtime.

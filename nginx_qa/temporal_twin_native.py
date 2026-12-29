@@ -9,6 +9,7 @@ import re
 from pathlib import Path
 
 from .temporal_twin import TwinError, canonical, decode, name, require, sha
+from .temporal_twin_game import task_marker
 
 TASK = "twin-evolution-task.json"
 RESULT = "twin-evolution-result.json"
@@ -17,8 +18,7 @@ OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 
 
 def marker(scenario):
-    return {"scenario": scenario["id"], "request_sha256": scenario["artifact"],
-            "graph": scenario["proposal"]["graph"]}
+    return task_marker(scenario["id"], scenario["artifact"], scenario["proposal"])
 
 
 def git_blob(git, repo, commit, path, limit=64 * 1024):

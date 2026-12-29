@@ -55,6 +55,10 @@ jobs:
           path: |
             ${{ runner.temp }}/game-browser.png
             ${{ runner.temp }}/game-browser-mobile.png
+            ${{ runner.temp }}/game-cell.png
+            ${{ runner.temp }}/game-birth.png
+            ${{ runner.temp }}/game-development.png
+            ${{ runner.temp }}/game-development-mobile.png
             ${{ runner.temp }}/game-report.json
           if-no-files-found: ignore
       - name: Run synthetic organism lifecycle on local authority
@@ -69,7 +73,7 @@ jobs:
   cluster:
     name: ${{ matrix.cluster }} temporal reconciliation and failover
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:

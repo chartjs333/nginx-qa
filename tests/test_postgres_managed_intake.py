@@ -313,6 +313,7 @@ class OnlineIntakeTests(unittest.TestCase):
         """
         import secrets
         from nginx_qa.temporal_twin_game import Game
+        from nginx_qa import temporal_twin_development as life
         from nginx_qa.temporal_twin_http import Policy, create_app as twin_app
         from nginx_qa.temporal_twin_native import GitTaskPublisher, NativeBridge, marker, RESULT
         from nginx_qa.temporal_twin import canonical
@@ -473,6 +474,81 @@ class OnlineIntakeTests(unittest.TestCase):
             page.get_by_role("button",name="Сценарии",exact=False).first.click()
             page.get_by_role("button",name="Запустить сценарий").click()
             page.get_by_text("Сценарий выбран для оператора.").wait_for()
+        # Continue from the observed single cell, not the separate free-form
+        # heart experiment. Every curriculum milestone uses a new real sprint.
+        # There is no special browser endpoint or synthetic approval shortcut.
+        base = initial
+        life_results=[{"stage":"cell","snapshot":initial,"models":1,"links":0}]
+        if page is not None:
+            from playwright.sync_api import expect
+            page.get_by_role("button",name="Организм",exact=True).click()
+            page.locator("#history").select_option(initial)
+            expect(page.locator("#development-shortcut-title")).to_have_text("Одна клетка")
+            page.get_by_role("button",name="Развитие",exact=True).click()
+            expect(page.locator("#development-current")).to_have_text("Одна клетка")
+            if os.environ.get("QA_TWIN_BROWSER_SCREENSHOT"):
+                screenshot=Path(os.environ["QA_TWIN_BROWSER_SCREENSHOT"])
+                page.screenshot(path=str(screenshot.with_name("game-cell.png")),full_page=True)
+        for index, spec in enumerate(life.STAGES[1:],1):
+            stage,title=spec[:2]
+            if page is not None:
+                page.locator("#development-next").click()
+                expect(page.locator("#development-status")).to_contain_text("Ожидает спринт")
+                candidates=[r for r in game.list(TWIN) if r["status"]=="pending"
+                            and game.get(TWIN,r["id"])["proposal"]["base"]==base]
+                self.assertEqual(len(candidates),1)
+                row=candidates[0]
+            else:
+                response=web.post(GAME+"/development",headers={"Authorization":"Bearer "+token},
+                                  json={"request_id":"life-"+stage,"base":base})
+                self.assertEqual(response.status_code,200,response.text)
+                row=response.json()
+            self.assertEqual(bridge.once(TWIN),1)
+            task=game.get(TWIN,row["id"])
+            sprint=task["binding"]["sprint"]
+            reviews=submit_worker("life-"+stage,marker(task))
+            self.assertEqual(len(reviews),2)
+            self.assertNotEqual(reviews[0]["reviewer_phone"],reviews[1]["reviewer_phone"])
+            decide(reviews[0],"APPROVE")
+            self.assertEqual(bridge.once(TWIN),0)
+            self.assertEqual(game.get(TWIN,row["id"])["status"],"submitted")
+            decide(reviews[1],"APPROVE")
+            self.assertTrue(workflow.reconcile_one(self.store,"9002",sprint,{}))
+            self.assertEqual(bridge.once(TWIN),1)
+            result=game.get(TWIN,row["id"])["result"]
+            snap=twin_store.snapshot(TWIN,result["snapshot"])
+            nodes,links=life.topology(index)
+            self.assertEqual(set(snap["graph"]["nodes"]),nodes)
+            self.assertEqual({(e["from"],e["to"]) for e in snap["graph"]["edges"]},links)
+            self.assertEqual(snap["change"]["development"]["stage"],stage)
+            self.assertEqual(snap["parent"],base)
+            self.assertEqual(twin_store.head(TWIN,"actual")["id"],initial)
+            self.assertEqual(game.plan(TWIN)["snapshot"],snap["id"])
+            base=snap["id"]
+            life_results.append({"stage":stage,"snapshot":base,"models":len(nodes),"links":len(links),
+                                 "native_sprint":sprint,"artifact":result["artifact"],"proof":result["proof"]})
+            if page is not None:
+                page.get_by_role("button",name="Обновить").click()
+                expect(page.locator("#development-status")).to_contain_text("Этап проверен и сохранён")
+                page.locator("#development-next").click()
+                expect(page.locator("#development-current")).to_have_text(title)
+                if stage=="birth" and os.environ.get("QA_TWIN_BROWSER_SCREENSHOT"):
+                    page.screenshot(path=str(screenshot.with_name("game-birth.png")),full_page=True)
+        self.assertEqual(self.counts()[0],len(life.STAGES))
+        self.assertIsNone(game.development_info(TWIN,base)["next"])
+        self.assertEqual(len(game.development_info(TWIN,base)["lineage"]),len(life.STAGES))
+        if page is not None:
+            expect(page.locator("#development-next")).to_be_disabled()
+            if os.environ.get("QA_TWIN_BROWSER_SCREENSHOT"):
+                page.screenshot(path=str(screenshot.with_name("game-development.png")),full_page=True)
+                page.set_viewport_size({"width":390,"height":844})
+                self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"))
+                page.screenshot(path=str(screenshot.with_name("game-development-mobile.png")),full_page=True)
+            # Reopen the cell; next points to the prior reviewed division, not
+            # a new sprint. History remains navigable after completing adulthood.
+            page.locator("#development-roadmap button").first.click()
+            expect(page.locator("#development-current")).to_have_text("Одна клетка")
+            expect(page.locator("#development-next")).to_contain_text("Открыть следующий этап")
             page.get_by_role("button",name="Выйти",exact=True).click()
             page.locator("#login").wait_for(state="visible")
             self.assertEqual(page.locator("#technical").inner_text(),"")
@@ -481,4 +557,5 @@ class OnlineIntakeTests(unittest.TestCase):
                 "synthetic":True,"browser":page is not None,"original_observation":True,
                 "native_sprint":sprint,"native_phones":["2864","2891","2892"],
                 "rejection_and_rework":True,"two_approvals":True,"actual_unchanged_after_correction":True,
-                "final_simulation":result,"organ_components":2,"provider_api_calls":0},indent=2),encoding="utf-8")
+                "final_simulation":result,"organ_components":len(life.topology(len(life.STAGES)-1)[0]),
+                "life_stages":life_results,"all_development_transitions_native_reviewed":True,"provider_api_calls":0},indent=2),encoding="utf-8")
