@@ -6,7 +6,6 @@ forecasting. PostgreSQL is the distributed authority; SQLite is local only.
 """
 from __future__ import annotations
 
-from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -373,8 +372,8 @@ class Store:
             node = state["nodes"].get(ident)
             accepted = []
             rejected = []
-            if node is None or at < node["active_since"]:
-                # Late evidence for a retired/not-yet-active incarnation is
+            if node is None or at <= node["active_since"]:
+                # Late or boundary-time evidence for a retired/not-yet-active incarnation is
                 # retained but cannot mutate another incarnation's state.
                 rejected = sorted(values)
             else:
@@ -421,7 +420,8 @@ class Store:
                 break
             current = self._snap(c, twin, current["parent"])
             candidate = current["graph"]["nodes"].get(node)
-            if not candidate or candidate["active_since"] != base["graph"]["nodes"][node]["active_since"]:
+            if not candidate or any(candidate[k] != base["graph"]["nodes"][node][k]
+                                    for k in ("active_since", "kind", "module")):
                 break
             old = candidate["metrics"].get(metric)
             if old and old["observed_at"] < new["observed_at"]:

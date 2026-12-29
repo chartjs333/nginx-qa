@@ -40,7 +40,7 @@ class Client:
                                          headers={"Authorization": "Bearer " + token,
                                                   "Content-Type": content_type, "Accept": "application/json"})
             with self.opener.open(req, timeout=10) as response:
-                return decode(response.read(MAX_SNAPSHOT + 1), MAX_SNAPSHOT)
+                return decode(response.read(MAX_SNAPSHOT + 257), MAX_SNAPSHOT + 256)
         except urllib.error.HTTPError as exc:
             # Never relay response bodies/URLs/authorization headers to logs.
             code = exc.code

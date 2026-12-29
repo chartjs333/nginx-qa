@@ -1686,3 +1686,33 @@ unapproved aliases, forecast separation, and restricted credentials. It never
 uses real personal data or production credentials. Existing matrix and security
 workflows remain required; record their results for the exact candidate SHA
 before considering integration.
+
+### Optional automatic time/state evolution
+
+A trusted rules controller can follow the **observed logical clock** and
+measurement conditions, without direct physical commands or AI-generated
+execution. Copy `deploy/temporal-twin/rules.example.json` to private reviewed
+configuration and specify the exact predecessor and successor graphs, minimum
+logical timestamp, and conditions on a named source, metric, unit, freshness
+and numeric comparison. Acyclic chains are checked in full. All conditions
+must match current evidence; missing, old, incompatible or nonnumeric
+measurements cannot trigger a change. A concurrent observation invalidates
+the compare-and-swap, so decisions are reconsidered on the new head. A
+successfully applied graph no longer matches its predecessor and will not
+reapply following restart. Observations exactly at a node activation boundary
+are retained but not applied, because their incarnation is ambiguous.
+The rule controller does not grant source tokens structural write privileges;
+use a separate trusted admin identity scoped to that twin and pre-provision
+reviewed catalog entries and node credentials for all prospective graph nodes.
+
+```sh
+python -m tools.advance_temporal_twin --watch --endpoint https://twin.example.invalid \
+  --rules /private/approved-rules.json --token-file /private/evolution-token
+```
+
+The clock advances with recorded observations or authorized evolution, not by
+assuming that wall-clock time proves the original has changed. Rules execute
+only approved topology transitions, not arbitrary code or clinical decisions.
+The Kubernetes Operator follows the resulting observed snapshot and provisions
+its graph independently. Forecasts remain separate, on-demand snapshots;
+hypothetical new topology can be tested by forking a simulation branch.

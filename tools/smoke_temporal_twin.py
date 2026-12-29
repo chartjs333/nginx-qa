@@ -16,6 +16,7 @@ from nginx_qa.temporal_twin_client import Client
 from nginx_qa.temporal_twin_operator import credential_name, OWNER, tag
 from tools.render_temporal_twin import render
 from tools.sync_temporal_twin import sync_once
+from tools.advance_temporal_twin import advance_once
 
 NS = "temporal-twin-qualification"
 TWIN = "demo-001"
@@ -213,8 +214,14 @@ def main():
         # Force recovery of the operator during graph evolution.
         operator = wait(lambda: pods("operator"))[0]
         kube("delete", "pod", operator["metadata"]["name"], "--force", "--grace-period=0", "--wait=false")
-        evolved = admin.call("POST", path + "/branches/actual/evolve", {"request_id": "evolve", "expected_head": actual,
-                    "time": timestamp(25), "graph": state("a", "b")})["snapshot"]
+        approved = {"twin": TWIN, "steps": [{"id": "growth", "not_before": timestamp(25),
+            "from_graph": state("a"), "to_graph": state("a", "b"),
+            "conditions": [{"node": "a", "metric": "signal", "source": "source", "unit": "units",
+                            "operation": "gte", "value": 6, "max_age_seconds": 10}]}]}
+        assert advance_once(admin, approved) is None
+        source.call("POST", path + "/observations", observe("growth-ready", 25, 6))
+        evolved = advance_once(admin, approved)["snapshot"]
+        assert advance_once(admin, approved) is None
         wait_state("actual", evolved)
         # Simulation with an unapproved module must never launch a workload.
         sim = admin.call("POST", path + "/fork", {"request_id": "fork", "base": actual, "branch": "sim"})["snapshot"]
@@ -243,7 +250,7 @@ def main():
                           text=True, capture_output=True, timeout=20)
         assert result.stdout.strip() == "no" and result.returncode != 0
     print(json.dumps({"qualification": context, "postgres_replay_after_api_loss": True,
-                      "operator_replacement": True, "dynamic_module_lifecycle": True,
+                      "operator_replacement": True, "dynamic_module_lifecycle": True, "automatic_time_state_rules": True,
                       "forecast_isolation": True, "unapproved_image_blocked": True,
                       "pinned_projection": True, "source_scope_and_rbac": True,
                       "actual": retired, "forecast": forecast}), flush=True)

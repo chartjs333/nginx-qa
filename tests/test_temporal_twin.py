@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from nginx_qa.temporal_twin import Store, TwinError, decode, digest
 from nginx_qa.temporal_twin_http import Policy, create_app
 from tools.sync_temporal_twin import sync_once
+from tools.advance_temporal_twin import advance_once, rules
 
 
 def stamp(seconds=0):
@@ -81,6 +82,21 @@ class StoreContract:
         with self.assertRaisesRegex(TwinError, "STALE_HEAD"):
             self.store.evolve("demo", "admin", "actual", {"request_id": "stale", "expected_head": first,
                               "time": stamp(6), "graph": graph("a")})
+
+    def test_incarnation_boundary_cannot_reuse_old_evidence(self):
+        first = self.observe("first", 1, 3)["snapshot"]
+        removed = self.store.evolve("demo", "admin", "actual", {"request_id": "remove", "expected_head": first,
+                    "time": stamp(2), "graph": graph("b")})["snapshot"]
+        readded = self.store.evolve("demo", "admin", "actual", {"request_id": "readd", "expected_head": removed,
+                    "time": stamp(2), "graph": graph("a", "b")})["snapshot"]
+        self.assertFalse(self.store.snapshot("demo", readded)["graph"]["nodes"]["a"]["metrics"])
+        boundary = self.observe("boundary", 2, 99)["snapshot"]
+        self.assertEqual(self.store.snapshot("demo", boundary)["change"]["not_applied"], ["signal"])
+        new = self.observe("new", 3, 4)["snapshot"]
+        self.assertEqual(self.store.snapshot("demo", new)["graph"]["nodes"]["a"]["metrics"]["signal"]["value"], 4)
+        with self.assertRaisesRegex(TwinError, "INSUFFICIENT_EVIDENCE"):
+            self.store.forecast("demo", "admin", {"request_id": "f", "branch": "future", "base": new,
+                                "time": stamp(30), "targets": [{"node": "a", "metric": "signal"}]})
 
     def test_fork_and_forecast_never_change_actual(self):
         a = self.observe("one", 10, 3)["snapshot"]
@@ -239,3 +255,60 @@ class ApiTests(unittest.TestCase):
         spool.write_bytes(b"")
         with self.assertRaisesRegex(TwinError, "SPOOL_ROTATED_OR_TRUNCATED"):
             sync_once(Adapter(), "demo", spool, cursor)
+
+    def test_automatic_time_state_rules_and_safe_restart(self):
+        client, headers = self.client, self.auth("admin")
+        class Adapter:
+            def call(self, method, path, body=None):
+                response = client.request(method, path, headers=headers, json=body)
+                if response.status_code != 200:
+                    raise TwinError(response.json()["error"], response.status_code)
+                return response.json()
+        policy = {"twin": "demo", "steps": [{"id": "growth", "not_before": stamp(10),
+                    "from_graph": graph("a", "b"), "to_graph": graph("a", "b", "c"),
+                    "conditions": [{"node": "a", "metric": "signal", "source": "source",
+                                    "unit": "units", "operation": "gte", "value": 5, "max_age_seconds": 2}]}]}
+        self.assertIsNone(advance_once(Adapter(), policy))
+        path = "/v1/twins/demo/observations"
+        def submit(ident, seconds, value):
+            self.assertEqual(self.client.post(path, headers=self.auth("source"),
+                            json=event(ident, seconds, value)).status_code, 200)
+        submit("early", 5, 9)
+        self.assertIsNone(advance_once(Adapter(), policy))
+        submit("insufficient", 12, 4)
+        self.assertIsNone(advance_once(Adapter(), policy))
+        submit("growth-ready", 13, 8)
+        receipt = advance_once(Adapter(), policy)
+        self.assertIn("c", self.store.snapshot("demo", receipt["snapshot"])["graph"]["nodes"])
+        self.assertIsNone(advance_once(Adapter(), policy))
+        self.assertNotIn("c", self.store.snapshot("demo", self.base)["graph"]["nodes"])
+        invalid = copy.deepcopy(policy)
+        invalid["steps"][0]["conditions"][0]["operation"] = "eval"
+        with self.assertRaises(TwinError):
+            rules(invalid)
+        cycle = copy.deepcopy(policy)
+        cycle["steps"].append({"id": "cycle", "not_before": stamp(20), "from_graph": graph("a", "b", "c"),
+                               "to_graph": graph("a", "b"), "conditions": []})
+        with self.assertRaisesRegex(TwinError, "INVALID_RULE_CHAIN"):
+            rules(cycle)
+
+    def test_rule_cas_loses_to_newer_observation(self):
+        client, headers = self.client, self.auth("admin")
+        store = self.store
+        store.observe("demo", "source", event("first", 20, 10))
+        class RacingAdapter:
+            def call(self, method, path, body=None):
+                if method == "POST":
+                    store.observe("demo", "source", event("changed", 21, 0))
+                response = client.request(method, path, headers=headers, json=body)
+                if response.status_code != 200:
+                    raise TwinError(response.json()["error"], response.status_code)
+                return response.json()
+        policy = {"twin": "demo", "steps": [{"id": "growth", "not_before": stamp(10),
+                    "from_graph": graph("a", "b"), "to_graph": graph("a", "b", "c"),
+                    "conditions": [{"node": "a", "metric": "signal", "source": "source",
+                                    "unit": "units", "operation": "gte", "value": 5, "max_age_seconds": 2}]}]}
+        with self.assertRaisesRegex(TwinError, "STALE_HEAD"):
+            advance_once(RacingAdapter(), policy)
+        self.assertNotIn("c", store.head("demo", "actual")["graph"]["nodes"])
+        self.assertIsNone(advance_once(RacingAdapter(), policy))

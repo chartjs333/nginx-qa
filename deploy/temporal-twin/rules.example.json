@@ -1,0 +1,31 @@
+{
+  "twin": "demo-001",
+  "steps": [
+    {
+      "id": "add-analysis",
+      "not_before": "2025-01-01T00:01:00Z",
+      "from_graph": {
+        "nodes": [{"id": "sensor", "kind": "model", "module": "reference"}],
+        "edges": []
+      },
+      "to_graph": {
+        "nodes": [
+          {"id": "sensor", "kind": "model", "module": "reference"},
+          {"id": "analysis", "kind": "model", "module": "reference"}
+        ],
+        "edges": [{"from": "sensor", "to": "analysis", "relation": "feeds"}]
+      },
+      "conditions": [
+        {
+          "node": "sensor",
+          "metric": "signal",
+          "source": "source",
+          "unit": "units",
+          "operation": "gte",
+          "value": 10,
+          "max_age_seconds": 60
+        }
+      ]
+    }
+  ]
+}
