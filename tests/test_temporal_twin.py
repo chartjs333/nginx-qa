@@ -1,5 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
@@ -239,7 +239,7 @@ class TwinTests(unittest.TestCase):
         other=self.store.create("2000",TWIN,create_body())
         self.assertNotEqual(other["id"],self.first["id"])
         self.check_error("TWIN_SNAPSHOT_NOT_FOUND",self.store.snapshot,"2000",TWIN,self.first["id"])
-        with sqlite3.connect(self.path) as conn:
+        with closing(sqlite3.connect(self.path)) as conn, conn:
             with self.assertRaises(sqlite3.IntegrityError):conn.execute("UPDATE snapshots SET body='{}'")
             with self.assertRaises(sqlite3.IntegrityError):conn.execute("DELETE FROM audit")
 
