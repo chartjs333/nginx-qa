@@ -68,6 +68,18 @@ class GameContract:
         return {"binding": binding, "result_key": "test-result", "commit": "b"*40, "bundle": "c"*64,
                 "reviewers": ["review-a", "review-b"], "marker": marker(self.game.get(TWIN, row["id"]))}
 
+    def test_game_illustration_and_same_origin_assets(self):
+        page = self.client.get("/game")
+        self.assertIn("img-src 'self'", page.headers["content-security-policy"])
+        self.assertIn('src="/game/body.webp"', page.text)
+        self.assertIn('src="/game/app.js"', page.text)
+        image = self.client.get("/game/body.webp")
+        self.assertEqual(image.status_code, 200)
+        self.assertEqual(image.headers["content-type"], "image/webp")
+        self.assertEqual(image.content[:4], b"RIFF")
+        self.assertEqual(image.content[8:12], b"WEBP")
+        self.assertEqual(image.headers["x-content-type-options"], "nosniff")
+
     def test_game_routes_scope_revocation_and_immutable_proposals(self):
         self.assertEqual(self.client.get("/game").status_code, 200)
         self.assertIn("Цифровой организм", self.client.get("/game").text)

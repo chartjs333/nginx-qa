@@ -1898,3 +1898,38 @@ production deployment. Inspect results for the exact commit. Real individual
 data, real independent AI workers, clinical model validation, encrypted
 medical-data storage and production network/identity/consent governance are
 external qualifications, not established by this synthetic P0.
+
+
+### Player dashboard and architect view (P0 interaction refinement)
+
+The same `/game` entry point now offers an illustrated reference body with
+interactive model hotspots, a model inspector and explicit simulation-only
+editing; the illustration is a static educational guide, not a depiction of
+the person's age, clinical state or actual deployed Pods. Presence indicators
+are taken from the selected snapshot graph, not from the picture. The time
+controls navigate the actual ledger in chronological order (up to the
+existing history API's 100-record limit); reviewed simulations remain
+separate. Compare two snapshots by model kind, parameters and edges.
+The scenario view reports the authoritative pending/submitted/applied/blocked
+states, and only applied scenarios can be selected for reconciliation.
+
+The observation screen continues to use its separately scoped source key.
+The architect view displays the selected immutable graph, branch, parent and
+snapshot digest. Git result commit, bundle digest, native sprint binding and
+reviewer IDs come from the existing admin-only proof artifact. The existing
+plan endpoint returns desired Kubernetes state for an admin/operator, not
+live Pod health. Active phone assignments and credentials remain in the
+native Runtime interface and are not fabricated or disclosed by the game.
+Keys stay in page memory, privileged key inputs are cleared after each
+request, logout clears the session, and no third-party requests, analytics,
+localStorage, or sessionStorage are used. All visual assets are bundled with
+the application; `img-src 'self'` is added to the existing restrictive CSP.
+
+The browser qualification now checks wrong credentials, origin isolation,
+mobile width, timeline controls, a hotspot-driven proposal, a real native
+review/rework cycle, comparison of the actual and approved snapshot,
+privilege denial and authorized proof/plan inspection, selection and logout.
+The same synthetic person and existing managed authority are used; clinical
+validation, live independent LLM agents and real personal-data deployment
+remain outside this interface qualification. Desktop/mobile screenshots
+are emitted by the Temporal Digital Twin workflow.

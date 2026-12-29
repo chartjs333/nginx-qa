@@ -327,8 +327,8 @@ class OnlineIntakeTests(unittest.TestCase):
         game.initialize()
         initial = twin_store.create(TWIN, "admin", {"request_id":"create","time":TIME,
                                                      "graph":topology("genome")})["snapshot"]
-        token, source_token = secrets.token_hex(32), secrets.token_hex(32)
-        policy = policy_for({"player": token, "source": source_token})
+        token, source_token, admin_token = (secrets.token_hex(32) for _ in range(3))
+        policy = policy_for({"player": token, "source": source_token, "admin": admin_token})
         app = twin_app(twin_store, lambda: Policy(policy), game)
         web = TestClient(app)
         page = None
@@ -338,7 +338,9 @@ class OnlineIntakeTests(unittest.TestCase):
             page = context.__enter__()
             self.addCleanup(context.__exit__,None,None,None)
             initial = twin_store.head(TWIN,"actual")["id"]
-            page.locator("#node").fill("heart")
+            page.locator(".hotspot.heart").click()
+            page.get_by_role("button", name="Добавить эту модель").click()
+            self.assertEqual(page.locator("#node").input_value(),"heart")
             page.locator("#gain").fill("0.60")
             page.locator("#input-node").select_option("genome")
             page.locator("#time").fill("2000-01-02T00:00:00Z")
@@ -443,11 +445,37 @@ class OnlineIntakeTests(unittest.TestCase):
             page.get_by_role("button",name="Обновить").click()
             page.get_by_text("Проверено и сохранено",exact=False).wait_for()
             page.get_by_role("button",name="Открыть историю").click()
-            page.locator("#organ-grid").get_by_text("heart",exact=True).first.wait_for()
+            page.locator("#organ-grid").get_by_text("Сердце",exact=True).first.wait_for()
+            page.locator(".hotspot.heart").click()
+            if os.environ.get("QA_TWIN_BROWSER_SCREENSHOT"):
+                screenshot = Path(os.environ["QA_TWIN_BROWSER_SCREENSHOT"])
+                page.screenshot(path=str(screenshot),full_page=True)
+                page.set_viewport_size({"width":390,"height":844})
+                self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"))
+                page.screenshot(path=str(screenshot.with_name(screenshot.stem+"-mobile.png")),full_page=True)
+                page.set_viewport_size({"width":1280,"height":900})
+            page.get_by_role("button",name="Машина времени",exact=True).click()
+            page.locator("#compare-a").select_option(initial)
+            page.locator("#compare-b").select_option(result["snapshot"])
+            page.get_by_role("button",name="Сравнить",exact=True).click()
+            page.get_by_text("Добавлена: Сердце",exact=True).wait_for()
+            page.get_by_role("button",name="Архитектор",exact=True).click()
+            page.locator("#technical-scenario").select_option(task["id"])
+            page.locator("#admin-token").fill(token)
+            page.get_by_role("button",name="Показать технические сведения").click()
+            page.get_by_text("Этому ключу не разрешён",exact=False).wait_for()
+            self.assertEqual(page.locator("#architecture-result").inner_text(),"")
+            page.locator("#admin-token").fill(admin_token)
+            page.get_by_role("button",name="Показать технические сведения").click()
+            page.get_by_text("Подтверждённая Git-квитанция").wait_for()
+            self.assertEqual(page.locator("#admin-token").input_value(),"")
+            page.get_by_text("Желаемый план Kubernetes").wait_for()
+            page.get_by_role("button",name="Сценарии",exact=False).first.click()
             page.get_by_role("button",name="Запустить сценарий").click()
             page.get_by_text("Сценарий выбран для оператора.").wait_for()
-            if os.environ.get("QA_TWIN_BROWSER_SCREENSHOT"):
-                page.screenshot(path=os.environ["QA_TWIN_BROWSER_SCREENSHOT"],full_page=True)
+            page.get_by_role("button",name="Выйти",exact=True).click()
+            page.locator("#login").wait_for(state="visible")
+            self.assertEqual(page.locator("#technical").inner_text(),"")
         if os.environ.get("QA_TWIN_GAME_REPORT"):
             Path(os.environ["QA_TWIN_GAME_REPORT"]).write_text(json.dumps({
                 "synthetic":True,"browser":page is not None,"original_observation":True,

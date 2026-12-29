@@ -54,6 +54,7 @@ jobs:
           name: synthetic-game-qualification
           path: |
             ${{ runner.temp }}/game-browser.png
+            ${{ runner.temp }}/game-browser-mobile.png
             ${{ runner.temp }}/game-report.json
           if-no-files-found: ignore
       - name: Run synthetic organism lifecycle on local authority

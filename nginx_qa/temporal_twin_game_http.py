@@ -1,12 +1,13 @@
 """Authenticated, same-origin game routes; player cannot act as a reviewer."""
 import asyncio
+from pathlib import Path
 from fastapi import Request
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from .temporal_twin import TwinError
 from .temporal_twin_organs import simulate
 from .temporal_twin_game_ui import HTML, CSS, JS
 
-HEADERS = {"Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+HEADERS = {"Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
            "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff"}
 
 
@@ -18,6 +19,11 @@ def register(app, store, game, authorize, body):
     @app.get("/game/style.css")
     async def style():
         return Response(CSS, media_type="text/css", headers=HEADERS)
+
+    @app.get("/game/body.webp")
+    async def body_image():
+        return FileResponse(Path(__file__).with_name("temporal_twin_body.webp"),
+                            media_type="image/webp", headers=HEADERS)
 
     @app.get("/game/app.js")
     async def script():
