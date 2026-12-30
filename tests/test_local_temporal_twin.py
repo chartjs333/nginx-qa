@@ -15,7 +15,7 @@ from nginx_qa.managed_git_safety import git
 from tools.local_temporal_twin import (LocalError, DecisionEngine, DEFAULT_MODEL, TWIN,
     prepare, game_store, token_in, task_repository, add_blob, commit_env, verify_candidate,
     check_calculation, init_game, PHONES, LocalRuntime, MODEL_REVIEW_CONTRACT, model_review_view)
-from tools.local_twin_launcher import Launcher, LauncherError, compose_args
+from tools.local_twin_launcher import Launcher, LauncherError, compose_args, DEFAULT, ROLES, main as launcher_main, save_configuration
 from tools.qualify_local_twin_appliance import safe_receipt_summary, main as qualification_main
 
 
@@ -224,6 +224,25 @@ class LocalApplianceTests(unittest.TestCase):
         self.assertEqual(runtime.choose("build","assignment",{},None,"a"*64),"APPROVE")
         self.assertEqual(runtime.choose("build","assignment",{},None,"a"*64),"APPROVE")
         with self.assertRaisesRegex(LocalError,"LOCAL_DECISION_CONFLICT"):runtime.choose("build","assignment",{},None,"b"*64)
+
+    def test_fresh_default_keeps_existing_model_configuration(self):
+        import sys
+        self.assertEqual(DEFAULT_MODEL,DEFAULT)
+        self.assertEqual(DEFAULT,"llama3.2:3b")
+        compose=(Path(__file__).resolve().parents[1]/"compose.twin.local.yaml").read_text()
+        for role in ROLES:
+            self.assertIn("TWIN_"+role+"_MODEL:-"+DEFAULT,compose)
+        home=self.root/"settings";home.mkdir()
+        with patch.object(sys,"argv",["launcher","start","--mode","llm"]), patch(
+                "tools.local_twin_launcher.private_dir",return_value=home), patch(
+                "tools.local_twin_launcher.Launcher") as launcher:
+            launcher_main()
+            fresh=launcher.call_args.args[2]
+            self.assertEqual(fresh["models"],{role:DEFAULT for role in ROLES})
+            existing={"mode":"llm","port":8085,"models":{role:"qwen2.5:3b" for role in ROLES}}
+            save_configuration(home,existing)
+            launcher_main()
+            self.assertEqual(launcher.call_args.args[2],existing)
 
     def test_qualification_selects_explicit_role_models(self):
         import sys

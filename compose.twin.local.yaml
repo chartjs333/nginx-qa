@@ -51,9 +51,9 @@ services:
     command: ["serve"]
     environment:
       TWIN_AGENT_MODE: "${TWIN_AGENT_MODE:-reference}"
-      TWIN_BUILD_MODEL: "${TWIN_BUILD_MODEL:-qwen2.5:3b}"
-      TWIN_REVIEW_A_MODEL: "${TWIN_REVIEW_A_MODEL:-qwen2.5:3b}"
-      TWIN_REVIEW_B_MODEL: "${TWIN_REVIEW_B_MODEL:-qwen2.5:3b}"
+      TWIN_BUILD_MODEL: "${TWIN_BUILD_MODEL:-llama3.2:3b}"
+      TWIN_REVIEW_A_MODEL: "${TWIN_REVIEW_A_MODEL:-llama3.2:3b}"
+      TWIN_REVIEW_B_MODEL: "${TWIN_REVIEW_B_MODEL:-llama3.2:3b}"
       NGINX_QA_ARTIFACT_QUOTA_BYTES: "2147483648"
       NGINX_QA_STORAGE_RESERVE_BYTES: "268435456"
     depends_on:

@@ -16,7 +16,7 @@ import subprocess
 ROOT=Path(__file__).resolve().parents[1]
 PROJECT="nginxqa-twin-local"
 MODELS={"qwen2.5:3b","qwen2.5-coder:3b","llama3.2:3b"}
-DEFAULT="qwen2.5:3b"
+DEFAULT="llama3.2:3b"
 ROLES=("BUILD","REVIEW_A","REVIEW_B")
 
 

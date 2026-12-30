@@ -57,8 +57,14 @@ Ollama image and a model; Internet access for the download, disk space and
 enough memory are required. The model runs on CPU by default. No OpenAI API
 key is needed. The model is an advisory decision maker over a validated
 reference calculation, not a general autonomous code-writing agent.
-Role-specific model options:
-`--build-model qwen2.5-coder:3b --review-a-model qwen2.5:3b --review-b-model llama3.2:3b`.
+For a **new configuration**, the selected LLM is `llama3.2:3b` for all
+three roles. It passed the first real native transition in the previous
+qualification; the full life course is not yet qualified. Existing saved
+model choices are retained. To explicitly select Llama for an existing
+configuration, first stop, and only if no active scenario is pinned:
+`START_AI.bat --build-model llama3.2:3b --review-a-model llama3.2:3b --review-b-model llama3.2:3b`.
+The three options also accept experimental Qwen candidates, but they are
+not currently qualified (see below).
 Default uses the same model in three separate requests: separate role identity
 is not independent model provenance. Only a bounded structured APPROVE/REJECT
 with an enumerated reason is accepted; model output is never executed. Approval refers only to consistency
@@ -103,10 +109,16 @@ Test gates: machine-portable installer contract tests; a disposable Compose
 qualification on Linux (existing progress import, Chromium development
 through nine reviewed transitions, both phone reviewers, restart and backup);
 normal full regression and security workflows. The Temporal Twin push workflow
-qualifies one transition in independent disposable jobs for each whitelisted
-local model (qwen2.5:3b, qwen2.5-coder:3b and llama3.2:3b); manual dispatch
-can select those gates with `real_local_llm=true`. Each job preserves its
-own pass or refusal receipt. Changing a candidate model does not rehabilitate
-a previous refusal or automatically switch a user's installed configuration.
-A successful reference qualification
+now requires all nine transitions in both reference mode and the default
+LLM mode, with explicit receipts for each of the three calls per stage.
+Manual dispatch with `real_local_llm=true` runs the same gates.
+The previous one-transition real model qualification ([run 52680131888](https://github.com/chartjs333/nginx-qa/actions/runs/52680131888))
+passed for Llama 3.2 (three actual response hashes and two native reviews);
+Qwen 2.5 refused the first builder task (`STAGE_MISMATCH`), and
+Qwen 2.5 Coder returned an invalid decision. Both remain available solely
+as experimental alternatives: manual dispatch with `candidate_model`
+runs the selected model in an isolated one-transition job, whose failures
+are not converted into approvals or ignored. Changing a candidate model
+does not rehabilitate a previous refusal or automatically switch a user's
+installed configuration. A successful reference qualification
 does not qualify LLM mode or Docker Desktop on a specific user's computer.
