@@ -14,7 +14,7 @@ from nginx_qa.temporal_twin_native import marker, TASK, RESULT, PHYSIOLOGY_RESUL
 from nginx_qa.managed_git_safety import git
 from tools.local_temporal_twin import (LocalError, DecisionEngine, DEFAULT_MODEL, TWIN,
     prepare, game_store, token_in, task_repository, add_blob, commit_env, verify_candidate,
-    check_calculation, init_game, PHONES, LocalRuntime, MODEL_REVIEW_CONTRACT)
+    check_calculation, init_game, PHONES, LocalRuntime, MODEL_REVIEW_CONTRACT, model_review_view)
 from tools.local_twin_launcher import Launcher, LauncherError, compose_args
 from tools.qualify_local_twin_appliance import safe_receipt_summary
 
@@ -147,10 +147,16 @@ class LocalApplianceTests(unittest.TestCase):
             user=json.loads(payload["messages"][1]["content"])
             self.assertIn("validated=false",system)
             self.assertIn("empty quantities",system)
-            self.assertIn("do not approve automatically",system)
+            self.assertIn("do not approve automatically",system.lower())
             self.assertNotIn("scenario",user["task"])
             self.assertNotIn("request_sha256",user["task"])
-            self.assertEqual(user["reference_report"],report)
+            comparison=user["comparison"]
+            self.assertEqual(comparison["nodes_id_and_module"]["expected"],comparison["nodes_id_and_module"]["reported"])
+            self.assertEqual(comparison["directed_link_endpoints"]["expected"],comparison["directed_link_endpoints"]["reported"])
+            self.assertTrue(comparison["nodes_id_and_module"]["equal"])
+            self.assertTrue(comparison["directed_link_endpoints"]["equal"])
+            self.assertEqual(user["reference_report"]["node_details"],
+                             [{"id":i,**n} for i,n in sorted(report["nodes"].items())])
             self.assertIn("Генетическая".encode(),raw)
             self.assertEqual(receipt["request_sha256"],hashlib.sha256(raw).hexdigest())
         invalid={"done":True,"model":DEFAULT_MODEL,
@@ -158,6 +164,23 @@ class LocalApplianceTests(unittest.TestCase):
         with patch.object(opener,"open",return_value=io.BytesIO(canonical(invalid).encode())):
             with self.assertRaisesRegex(LocalError,"LOCAL_LLM_INVALID_DECISION"):
                 engine.decide("build",task,report)
+
+    def test_model_projection_does_not_mask_real_disagreement(self):
+        source=self.root/"old";init_game(source);g=Game(game_store(source))
+        row=g.propose_development(TWIN,"player",{"request_id":"one","base":g.store.head(TWIN,"actual")["id"]})
+        task=marker(g.get(TWIN,row["id"]));report=check_calculation(task,task)
+        original=canonical(report)
+        view=model_review_view(task,report)
+        for name in ("stage","profile","model","nodes_id_and_module","directed_link_endpoints"):
+            self.assertTrue(view["comparison"][name]["equal"])
+        self.assertEqual(canonical(report),original)
+        changed=json.loads(original)
+        changed["nodes"].pop("cellular")
+        changed["links"]=[]
+        changed["stage"]="adult"
+        bad=model_review_view(task,changed)["comparison"]
+        for name in ("stage","nodes_id_and_module","directed_link_endpoints"):
+            self.assertFalse(bad[name]["equal"])
 
     def test_all_life_stage_prompts_fit_wire_budget(self):
         from nginx_qa.temporal_twin_development import STAGES, topology, COURSE

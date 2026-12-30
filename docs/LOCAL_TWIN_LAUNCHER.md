@@ -73,6 +73,9 @@ Oversized context is rejected before the model call. An active scenario is pinne
 to its original mode/models: resume with the same configuration before switching.
 The private decision journal records the request and response SHA-256, model
 name, prompt-contract version and bounded reason for actual model calls.
+The review view aligns task and report node/module pairs and directed link
+endpoints independently; mechanism labels remain separate annotations.
+This changes neither the committed task nor the exact native proof checks.
 Existing decision receipts are not rewritten. The disposable CI job exports
 only these bounded fields and the number of completed stages, including on
 failure; no raw model replies, keys or backup data are published.

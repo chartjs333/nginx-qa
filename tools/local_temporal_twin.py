@@ -46,7 +46,7 @@ WORKFLOW = {"nodes": {}, "outcomes": {}}
 # leaving ample room for the model template and structured output.
 MAX_MODEL_REQUEST = 24576
 MAX_MODEL_RESPONSE = 1048576
-MODEL_REVIEW_CONTRACT = "synthetic-review-v2"
+MODEL_REVIEW_CONTRACT = "synthetic-review-v3"
 MODEL_REASONS = ("CONSISTENT", "STAGE_MISMATCH", "GRAPH_MISMATCH",
                  "CALCULATION_MISMATCH", "SCOPE_MISMATCH", "INSUFFICIENT_EVIDENCE")
 PG_SCHEMA = "managed_local_twin"
@@ -309,6 +309,48 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def model_review_view(task, report):
+    """Compare like with like; do not alter the verified task or report.
+
+    The reference report stores nodes by ID and labels each edge by its
+    mechanism, unlike the task graph. Project both sides independently into
+    common rows. Only these projections are used for graph comparison; exact
+    source, digest, calculation and bundle checks remain in the runtime.
+    """
+    public_task={k:v for k,v in task.items() if k not in ("scenario","request_sha256")}
+    if "physiology_challenge" not in task or report is None:
+        return {"task":public_task,"reference_report":report}
+    graph=task["graph"]
+    expected_nodes=sorted([n["id"],n["module"]] for n in graph["nodes"])
+    actual_nodes=sorted([ident,n["module"]] for ident,n in report["nodes"].items())
+    expected_links=sorted([e["from"],e["to"]] for e in graph["edges"])
+    actual_links=sorted([e["from"],e["to"]] for e in report["links"])
+    # The versioned large generic-graph report explicitly omits duplicate
+    # edge annotations. Its original graph is still verified in Git.
+    link_scope=report.get("link_scope","complete")
+    if link_scope=="omitted-large-generic-graph":
+        expected_report_links=[]
+    else:
+        expected_report_links=expected_links
+    challenge=task["physiology_challenge"]
+    def compare(expected,actual):
+        return {"expected":expected,"reported":actual,"equal":expected==actual}
+    comparison={
+        "stage":compare(challenge["stage"],report["stage"]),
+        "profile":compare(challenge["profile"],report["profile"]),
+        "model":compare(challenge["model"],report["model"]),
+        "nodes_id_and_module":compare(expected_nodes,actual_nodes),
+        "directed_link_endpoints":compare(expected_report_links,actual_links),
+        "link_scope":link_scope,
+        "task_link_count":len(expected_links),
+    }
+    details={k:v for k,v in report.items() if k not in ("nodes","links")}
+    details["node_details"]=[{"id":ident,**n} for ident,n in sorted(report["nodes"].items())]
+    details["link_mechanisms"]=[[e["from"],e["to"],e["mechanism"]] for e in report["links"]]
+    context={k:v for k,v in public_task.items() if k not in ("graph","physiology_challenge")}
+    return {"task":context,"comparison":comparison,"reference_report":details}
+
+
 class DecisionEngine:
     """Bounded local LLM decision; no arbitrary commands, tools or authority.
 
@@ -343,27 +385,28 @@ class DecisionEngine:
         # recomputed the reference challenge. The model reviews consistency,
         # not clinical validity, and retains the right to reject.
         system=(
-            "Review a fictional educational simulation against its task, not a real person. "
-            "APPROVE means the result is consistent with the requested synthetic contract; "
-            "it does NOT certify medical or scientific validity. "
-            "validated=false and patient_specific=false are required safety labels, not failed tests. "
-            "For mechanism-only scope (non-adult or generic graphs), profile=null and empty quantities "
-            "are intentional: do not demand adult equations or clinical data. "
-            "For adult-reference-lab scope, check the supplied fictional inputs and equations. "
-            "An older task without physiology_challenge intentionally has no reference_report. "
-            "Report link mechanisms are descriptive labels for directed task links, not the graph relation itself. "
-            "Abstract-signal links are not physical vessels. "
-            "The runtime has already verified the immutable task and the report hash; "
-            "do not attempt to recompute cryptographic hashes. "
-            +checks[role]+" Reject a concrete mismatch or insufficient evidence; do not approve automatically. "
-            "Return only JSON: APPROVE with reason CONSISTENT, or REJECT with one other listed reason. "
-            "No code, tools, or medical advice."
+            "Review a fictional educational simulation, not a real person. "
+            "Use the comparison table: each expected and reported value is derived independently, "
+            "and equal states their exact equality. Node rows are [id,module]; link rows are [from,to]. "
+            "Link mechanism names annotate edges, not extra edges. A large generic graph may omit "
+            "duplicated edge annotations in the report; link_scope explains that case. "
+            "GRAPH_MISMATCH means unequal node rows or unequal required link endpoint rows, "
+            "not differences in annotation labels. "
+            "validated=false and patient_specific=false are correct safety labels. "
+            "Mechanism-only scope: profile=null and empty quantities are expected; "
+            "adult-reference-lab scope: check fictional input arithmetic, not clinical ranges. "
+            "An older task without physiology_challenge intentionally has no report. "
+            +checks[role]+" Review the supplied facts and mechanism details. "
+            "APPROVE with CONSISTENT when your assigned checks pass; REJECT with a matching reason "
+            "if they fail or you lack evidence. Do not approve automatically. "
+            "Approval is only synthetic contract consistency, never medical validity. "
+            "Return JSON decision and reason only."
+
         )
         # Preserve actual UTF-8 labels for the local model, instead of nested
         # JSON escape sequences for each Cyrillic character. Keep byte bounds
         # on the full wire payload, including the prompt and schema.
-        public_task={k:v for k,v in task.items() if k not in ("scenario","request_sha256")}
-        prompt=json.dumps({"task":public_task,"reference_report":report},
+        prompt=json.dumps(model_review_view(task,report),
                           ensure_ascii=False,sort_keys=True,separators=(",",":"),allow_nan=False)
         payload={"model":self.models[role],"stream":False,"format":schema,
                  "options":{"temperature":0,"num_predict":96,"num_ctx":32768},
