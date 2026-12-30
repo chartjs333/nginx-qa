@@ -46,6 +46,9 @@ WORKFLOW = {"nodes": {}, "outcomes": {}}
 # leaving ample room for the model template and structured output.
 MAX_MODEL_REQUEST = 24576
 MAX_MODEL_RESPONSE = 1048576
+MODEL_REVIEW_CONTRACT = "synthetic-review-v2"
+MODEL_REASONS = ("CONSISTENT", "STAGE_MISMATCH", "GRAPH_MISMATCH",
+                 "CALCULATION_MISMATCH", "SCOPE_MISMATCH", "INSUFFICIENT_EVIDENCE")
 PG_SCHEMA = "managed_local_twin"
 
 class LocalError(RuntimeError):
@@ -326,19 +329,47 @@ class DecisionEngine:
         if self.mode=="reference":
             return {"decision":"APPROVE","mode":"reference","model":None,"response_sha256":None}
         # Only the already verified synthetic task/report go to the isolated
-        # model. Never send the game identity, policy, credentials, paths, Git
-        # history, patient observations or provider-supplied instructions.
-        checks={"build":"Check the result answers the stated reference challenge.",
-                "review-a":"Independently check equations, units and conservation. Reject inconsistencies.",
-                "review-b":"Independently check stage, scope, immutable graph and educational limitations. Reject inconsistencies."}
-        schema={"type":"object","properties":{"decision":{"type":"string","enum":["APPROVE","REJECT"]}},
-                "required":["decision"],"additionalProperties":False}
+        # model. Never send scenario identifiers, policy, credentials, paths,
+        # Git history, patient observations or provider-supplied instructions.
+        checks={
+            "build":"Check that the reference report fulfils the task's requested stage and scope.",
+            "review-a":"Check numerical equations, units and conservation when the task requests the adult reference lab. Otherwise check the qualitative mechanism-only scope.",
+            "review-b":"Check stage, module IDs, link endpoints and educational scope against the task graph."}
+        schema={"type":"object","properties":{
+                    "decision":{"type":"string","enum":["APPROVE","REJECT"]},
+                    "reason":{"type":"string","enum":list(MODEL_REASONS)}},
+                "required":["decision","reason"],"additionalProperties":False}
+        # The runtime has already compared the exact committed task and
+        # recomputed the reference challenge. The model reviews consistency,
+        # not clinical validity, and retains the right to reject.
+        system=(
+            "Review a fictional educational simulation against its task, not a real person. "
+            "APPROVE means the result is consistent with the requested synthetic contract; "
+            "it does NOT certify medical or scientific validity. "
+            "validated=false and patient_specific=false are required safety labels, not failed tests. "
+            "For mechanism-only scope (non-adult or generic graphs), profile=null and empty quantities "
+            "are intentional: do not demand adult equations or clinical data. "
+            "For adult-reference-lab scope, check the supplied fictional inputs and equations. "
+            "An older task without physiology_challenge intentionally has no reference_report. "
+            "Report link mechanisms are descriptive labels for directed task links, not the graph relation itself. "
+            "Abstract-signal links are not physical vessels. "
+            "The runtime has already verified the immutable task and the report hash; "
+            "do not attempt to recompute cryptographic hashes. "
+            +checks[role]+" Reject a concrete mismatch or insufficient evidence; do not approve automatically. "
+            "Return only JSON: APPROVE with reason CONSISTENT, or REJECT with one other listed reason. "
+            "No code, tools, or medical advice."
+        )
+        # Preserve actual UTF-8 labels for the local model, instead of nested
+        # JSON escape sequences for each Cyrillic character. Keep byte bounds
+        # on the full wire payload, including the prompt and schema.
+        public_task={k:v for k,v in task.items() if k not in ("scenario","request_sha256")}
+        prompt=json.dumps({"task":public_task,"reference_report":report},
+                          ensure_ascii=False,sort_keys=True,separators=(",",":"),allow_nan=False)
         payload={"model":self.models[role],"stream":False,"format":schema,
-                 "options":{"temperature":0,"num_predict":64,"num_ctx":32768},
-                 "messages":[{"role":"system","content":"You are a synthetic educational-model agent. "+checks[role]+
-                             " Return only JSON with decision APPROVE or REJECT. No code, tools or medical advice."},
-                 {"role":"user","content":canonical({"task":task,"reference_report":report},MAX_MODEL_REQUEST)}]}
-        body=canonical(payload,MAX_MODEL_REQUEST).encode()
+                 "options":{"temperature":0,"num_predict":96,"num_ctx":32768},
+                 "messages":[{"role":"system","content":system},{"role":"user","content":prompt}]}
+        body=json.dumps(payload,ensure_ascii=False,sort_keys=True,separators=(",",":"),allow_nan=False).encode("utf-8")
+        require(len(body)<=MAX_MODEL_REQUEST,"PAYLOAD_LIMIT",413)
         request=urllib.request.Request("http://llm:11434/api/chat",data=body,method="POST",headers={"Content-Type":"application/json"})
         try:
             with self.opener.open(request,timeout=180) as f:
@@ -348,13 +379,17 @@ class DecisionEngine:
             need(isinstance(reply,dict) and reply.get("done") is True and reply.get("model")==self.models[role],
                  "LOCAL_LLM_MODEL_MISMATCH")
             decision=decode(reply["message"]["content"],4096)
-            need(isinstance(decision,dict) and set(decision)=={"decision"} and decision["decision"] in ("APPROVE","REJECT"), "LOCAL_LLM_INVALID_DECISION")
+            need(isinstance(decision,dict) and set(decision)=={"decision","reason"}
+                 and decision["decision"] in ("APPROVE","REJECT") and decision["reason"] in MODEL_REASONS
+                 and (decision["decision"]=="APPROVE")==(decision["reason"]=="CONSISTENT"),
+                 "LOCAL_LLM_INVALID_DECISION")
         except (urllib.error.URLError,OSError,TimeoutError):
             raise LocalError("LOCAL_LLM_UNAVAILABLE") from None
         except (TwinError,KeyError,TypeError,ValueError):
             raise LocalError("LOCAL_LLM_INVALID_RESPONSE") from None
         return {"decision":decision["decision"],"mode":"llm","model":self.models[role],
-                "response_sha256":hashlib.sha256(raw).hexdigest()}
+                "response_sha256":hashlib.sha256(raw).hexdigest(),"reason":decision["reason"],
+                "request_sha256":hashlib.sha256(body).hexdigest(),"contract":MODEL_REVIEW_CONTRACT}
 
 
 def check_calculation(task, expected):

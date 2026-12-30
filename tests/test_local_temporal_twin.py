@@ -14,8 +14,9 @@ from nginx_qa.temporal_twin_native import marker, TASK, RESULT, PHYSIOLOGY_RESUL
 from nginx_qa.managed_git_safety import git
 from tools.local_temporal_twin import (LocalError, DecisionEngine, DEFAULT_MODEL, TWIN,
     prepare, game_store, token_in, task_repository, add_blob, commit_env, verify_candidate,
-    check_calculation, init_game, PHONES, LocalRuntime)
+    check_calculation, init_game, PHONES, LocalRuntime, MODEL_REVIEW_CONTRACT)
 from tools.local_twin_launcher import Launcher, LauncherError, compose_args
+from tools.qualify_local_twin_appliance import safe_receipt_summary
 
 
 class LocalApplianceTests(unittest.TestCase):
@@ -101,19 +102,22 @@ class LocalApplianceTests(unittest.TestCase):
                 self.calls.append((request.full_url,json.loads(request.data),timeout))
                 if isinstance(self.reply,Exception):raise self.reply
                 return io.BytesIO(self.reply)
-        valid={"done":True,"model":DEFAULT_MODEL,"message":{"content":'{"decision":"REJECT"}'}}
+        valid={"done":True,"model":DEFAULT_MODEL,"message":{"content":'{"decision":"REJECT","reason":"INSUFFICIENT_EVIDENCE"}'}}
         mock=Opener(canonical(valid).encode())
         engine=DecisionEngine("llm",opener=mock)
         decision=engine.decide("review-a",{"graph":{}},{"validated":False})
         self.assertEqual(decision["decision"],"REJECT")
         self.assertEqual(decision["mode"],"llm")
+        self.assertEqual(decision["reason"],"INSUFFICIENT_EVIDENCE")
+        self.assertEqual(decision["contract"],MODEL_REVIEW_CONTRACT)
+        self.assertEqual(decision["response_sha256"],hashlib.sha256(mock.reply).hexdigest())
         self.assertEqual(mock.calls[0][0],"http://llm:11434/api/chat")
         self.assertNotIn("token",canonical(mock.calls[0][1]))
         reference=DecisionEngine("reference",opener=mock)
         self.assertEqual(reference.decide("review-b",{}, {})["mode"],"reference")
         self.assertEqual(len(mock.calls),1)
         with self.assertRaises(TwinError):
-            engine.decide("build",{"oversized":"x"*30000},{})
+            engine.decide("build",{"oversized":"Ж"*15000},{})
         self.assertEqual(len(mock.calls),1)
         mock.reply=OSError("private error")
         with self.assertRaisesRegex(LocalError,"LOCAL_LLM_UNAVAILABLE"):engine.decide("build",{}, {})
@@ -121,6 +125,76 @@ class LocalApplianceTests(unittest.TestCase):
         with self.assertRaisesRegex(LocalError,"LOCAL_LLM_MODEL_MISMATCH"):engine.decide("build",{}, {})
         mock.reply=canonical({**valid,"message":{"content":'{"decision":"APPROVE","command":"run"}'}}).encode()
         with self.assertRaisesRegex(LocalError,"LOCAL_LLM_INVALID_DECISION"):engine.decide("build",{}, {})
+
+    def test_llm_contract_matches_real_first_transition(self):
+        source=self.root/"old";init_game(source);g=Game(game_store(source))
+        row=g.propose_development(TWIN,"player",{"request_id":"one","base":g.store.head(TWIN,"actual")["id"]})
+        task=marker(g.get(TWIN,row["id"]));report=check_calculation(task,task)
+        self.assertEqual(report["scope"],"mechanism-only")
+        self.assertFalse(report["validated"])
+        self.assertTrue(all(not n["quantities"] for n in report["nodes"].values()))
+        class Opener:
+            def __init__(self):self.requests=[]
+            def open(self,request,timeout):
+                self.requests.append(request.data)
+                return io.BytesIO(canonical({"done":True,"model":DEFAULT_MODEL,
+                    "message":{"content":'{"decision":"APPROVE","reason":"CONSISTENT"}'}}).encode())
+        opener=Opener();engine=DecisionEngine("llm",opener=opener)
+        receipts=[engine.decide(role,task,report) for role in ("build","review-a","review-b")]
+        self.assertEqual(len({r["request_sha256"] for r in receipts}),3)
+        for raw,receipt in zip(opener.requests,receipts):
+            payload=json.loads(raw);system=payload["messages"][0]["content"]
+            user=json.loads(payload["messages"][1]["content"])
+            self.assertIn("validated=false",system)
+            self.assertIn("empty quantities",system)
+            self.assertIn("do not approve automatically",system)
+            self.assertNotIn("scenario",user["task"])
+            self.assertNotIn("request_sha256",user["task"])
+            self.assertEqual(user["reference_report"],report)
+            self.assertIn("Генетическая".encode(),raw)
+            self.assertEqual(receipt["request_sha256"],hashlib.sha256(raw).hexdigest())
+        invalid={"done":True,"model":DEFAULT_MODEL,
+                 "message":{"content":'{"decision":"APPROVE","reason":"GRAPH_MISMATCH"}'}}
+        with patch.object(opener,"open",return_value=io.BytesIO(canonical(invalid).encode())):
+            with self.assertRaisesRegex(LocalError,"LOCAL_LLM_INVALID_DECISION"):
+                engine.decide("build",task,report)
+
+    def test_all_life_stage_prompts_fit_wire_budget(self):
+        from nginx_qa.temporal_twin_development import STAGES, topology, COURSE
+        from nginx_qa.temporal_twin_organs import organ_graph
+        from nginx_qa.temporal_twin_physiology import evaluate, challenge, PROFILES
+        from tools.local_temporal_twin import MAX_MODEL_REQUEST
+        for index,(stage,*_) in enumerate(STAGES):
+            nodes,links=topology(index)
+            graph={"nodes":[{"id":i,"kind":"organ-model","module":i,"params":{"gain":.6,"level":.5}} for i in sorted(nodes)],
+                   "edges":[{"from":a,"to":b,"relation":"signal"} for a,b in sorted(links)]}
+            for profile in PROFILES if stage=="adult" else (None,):
+                report=evaluate(organ_graph(graph,"2000-01-01T00:00:00.000000Z"),stage,profile)
+                task={"graph":graph,"development":{"course":COURSE,"stage":stage,"transition":"advance"},
+                      "physiology_challenge":challenge(report)}
+                for role in ("build","review-a","review-b"):
+                    with self.subTest(stage=stage,profile=profile,role=role):
+                        engine=DecisionEngine("llm")
+                        with patch.object(engine.opener,"open",return_value=io.BytesIO(canonical({
+                            "done":True,"model":DEFAULT_MODEL,"message":{"content":
+                            '{"decision":"APPROVE","reason":"CONSISTENT"}'}}).encode())) as call:
+                            engine.decide(role,task,report)
+                        self.assertLessEqual(len(call.call_args.args[0].data),MAX_MODEL_REQUEST)
+
+    def test_model_refusal_receipt_is_not_retried_or_overridden(self):
+        runtime=object.__new__(LocalRuntime);runtime.audit=self.root;runtime.engine=DecisionEngine("llm")
+        result={"mode":"llm","model":DEFAULT_MODEL,"decision":"REJECT","reason":"INSUFFICIENT_EVIDENCE",
+                "contract":MODEL_REVIEW_CONTRACT,"request_sha256":"a"*64,"response_sha256":"b"*64}
+        with patch.object(runtime.engine,"decide",return_value=result) as decide:
+            self.assertEqual(runtime.choose("build","assignment",{},None,"a"*64),"REJECT")
+            self.assertEqual(runtime.choose("build","assignment",{},None,"a"*64),"REJECT")
+            decide.assert_called_once()
+        receipt=json.loads(next(self.root.glob("*.json")).read_text())
+        summary=safe_receipt_summary([receipt])
+        self.assertEqual(summary,[{"role":"build",**result}])
+        self.assertNotIn("assignment_sha256",summary[0])
+        receipt["receipt"]["reason"]="unbounded private content"
+        with self.assertRaises(AssertionError):safe_receipt_summary([receipt])
 
     def test_decision_evidence_replay_and_conflict(self):
         runtime=object.__new__(LocalRuntime);runtime.audit=self.root;runtime.engine=DecisionEngine("reference")

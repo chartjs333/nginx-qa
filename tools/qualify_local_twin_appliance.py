@@ -1,5 +1,7 @@
 """Real disposable Docker + PostgreSQL + Chromium qualification, not a mock."""
 import argparse
+from collections import Counter
+import re
 import hashlib
 import json
 from pathlib import Path
@@ -11,11 +13,49 @@ import urllib.request
 from nginx_qa.temporal_twin import digest, TwinError
 from nginx_qa.temporal_twin_client import Client
 from nginx_qa.temporal_twin_game import Game
-from tools.local_temporal_twin import init_game, game_store, TWIN
+from tools.local_temporal_twin import init_game, game_store, TWIN, MODELS, MODEL_REASONS, MODEL_REVIEW_CONTRACT
 from tools.local_twin_launcher import Launcher, DEFAULT, ROOT, ROLES
 
 def file_hashes(root):
     return {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in root.iterdir() if p.is_file()}
+
+def runtime_status(base):
+    with urllib.request.urlopen(base+"/local-runtime/status",timeout=5) as response:
+        status=json.load(response)
+    code=status.get("last_error")
+    return code if isinstance(code,str) and re.fullmatch(r"[A-Z0-9_]{3,100}",code) else None
+
+
+def safe_receipt_summary(rows):
+    """Only fixed enums and SHA-256 values may leave the disposable appliance."""
+    def checked_hash(value):
+        assert isinstance(value,str) and re.fullmatch(r"[0-9a-f]{64}",value)
+        return value
+    result=[]
+    for row in rows:
+        role=row["binding"]["role"]
+        receipt=row["receipt"]
+        mode,decision=receipt["mode"],receipt["decision"]
+        assert role in ("build","review-a","review-b")
+        assert mode in ("reference","llm") and decision in ("APPROVE","REJECT")
+        item={"role":role,"mode":mode,"decision":decision}
+        if mode=="llm":
+            assert receipt["model"] in MODELS
+            item.update(model=receipt["model"],response_sha256=checked_hash(receipt["response_sha256"]))
+            assert receipt["reason"] in MODEL_REASONS and receipt["contract"]==MODEL_REVIEW_CONTRACT
+            assert (decision=="APPROVE")== (receipt["reason"]=="CONSISTENT")
+            item.update(reason=receipt["reason"],contract=receipt["contract"],
+                        request_sha256=checked_hash(receipt["request_sha256"]))
+        result.append(item)
+    return sorted(result,key=lambda item:(item["role"],item.get("request_sha256","")))
+
+
+def collect_receipts(launcher):
+    raw=launcher.run("exec","-T","runtime","python","-c",
+        "import json,pathlib; print(json.dumps([json.loads(p.read_text()) for p in pathlib.Path('/local-twin/decisions').glob('*.json') if not p.name.endswith('-mode.json')]))",
+        capture_output=True,text=True).stdout
+    return safe_receipt_summary(json.loads(raw))
+
 
 def qualify(root, report, mode, stages):
     from playwright.sync_api import sync_playwright, expect
@@ -33,6 +73,7 @@ def qualify(root, report, mode, stages):
     base="http://127.0.0.1:18085"
     player=Client(base,home/"player.token",allow_plaintext=True)
     admin=Client(base,source/"admin.token",allow_plaintext=True)
+    last_error=None
     try:
         launcher.start(source,build=True)
         assert file_hashes(source)==before
@@ -57,11 +98,13 @@ def qualify(root, report, mode, stages):
                     nxt=info["next"]
                     if nxt["status"]=="applied":break
                     if nxt["status"]=="blocked":raise RuntimeError("Native scenario blocked: "+str(nxt["error"]))
+                    last_error=runtime_status(base)
+                    # Builder refusal is a durable decision; waiting cannot
+                    # turn it into an approval. Preserve the failure evidence.
+                    if last_error=="LOCAL_BUILDER_DECLINED":
+                        raise RuntimeError("Model declined the builder task")
                     if time.monotonic()>=deadline:
-                        # Read only the sanctioned non-secret status.
-                        with urllib.request.urlopen(base+"/local-runtime/status",timeout=5) as response:
-                            status=json.load(response)
-                        raise RuntimeError("Stage timed out: "+str(nxt["status"])+" "+str(status["last_error"]))
+                        raise RuntimeError("Stage timed out: "+str(nxt["status"])+" "+str(last_error))
                     time.sleep(1)
                 result=nxt["result"]
                 proof=admin.call("GET",prefix+"/game/artifacts/"+result["proof"])
@@ -96,16 +139,24 @@ def qualify(root, report, mode, stages):
         assert file_hashes(source)==before
         assert len(player.call("GET",prefix+"/game/development/"+current)["lineage"])==stages+1
         # Verify actual model call receipts, not merely the selector.
-        raw=launcher.run("exec","-T","runtime","python","-c",
-            "import json,pathlib; print(json.dumps([json.loads(p.read_text()) for p in pathlib.Path('/local-twin/decisions').glob('*.json') if not p.name.endswith('-mode.json')]))",
-            capture_output=True,text=True).stdout
-        receipts=json.loads(raw)
-        assert len(receipts)==3*stages
-        assert all(r["receipt"]["mode"]==mode and r["receipt"]["decision"]=="APPROVE" for r in receipts)
-        if mode=="llm":assert all(r["receipt"]["response_sha256"] for r in receipts)
+        receipts=collect_receipts(launcher)
+        assert Counter(r["role"] for r in receipts)=={r:stages for r in ("build","review-a","review-b")}
+        assert all(r["mode"]==mode and r["decision"]=="APPROVE" for r in receipts)
+        if mode=="llm":
+            assert len({r["request_sha256"] for r in receipts})==3*stages
         (report/"qualification.json").write_text(json.dumps({"mode":mode,"stages":results,"backup_checked":True,
-          "restart_checked":True,"source_unchanged":True,"roles":sorted({r["binding"]["role"] for r in receipts}),
-          "decision_receipts":len(receipts)},indent=2))
+          "restart_checked":True,"source_unchanged":True,"roles":sorted({r["role"] for r in receipts}),
+          "decision_receipts":len(receipts),"decisions":receipts},indent=2))
+    except Exception:
+        # A red CI gate still needs proof (only enums, hashes, and completed
+        # transition count, never raw model output, tokens, source DB or backup).
+        failure={"mode":mode,"completed_stages":len(results),"last_error":last_error}
+        try:
+            failure["decisions"]=collect_receipts(launcher)
+        except Exception:
+            failure["decision_evidence_unavailable"]=True
+        (report/"failure.json").write_text(json.dumps(failure,indent=2))
+        raise
     finally:
         launcher.stop()
 

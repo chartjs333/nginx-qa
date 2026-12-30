@@ -60,11 +60,22 @@ reference calculation, not a general autonomous code-writing agent.
 Role-specific model options:
 `--build-model qwen2.5-coder:3b --review-a-model qwen2.5:3b --review-b-model llama3.2:3b`.
 Default uses the same model in three separate requests: separate role identity
-is not independent model provenance. Only bounded structured APPROVE/REJECT is
-accepted; model output is never executed. If a model is offline or invalid,
-the scenario waits rather than auto-approving. Oversized context is rejected before the model call. An active scenario is pinned
+is not independent model provenance. Only a bounded structured APPROVE/REJECT
+with an enumerated reason is accepted; model output is never executed. Approval refers only to consistency
+with the fictional task. Before adulthood, qualitative mechanisms with empty
+quantities are intentional. The `validated: false` flag is a clinical
+limitation, not a failed engineering calculation. If a model is offline or
+invalid, the scenario waits rather than auto-approving. An explicit builder
+refusal (`LOCAL_BUILDER_DECLINED`) is durable: restart replays the refusal,
+does not retry until approval or switch modes. Preserve the backup and contact
+the operator for native recovery; there is no automatic refusal override.
+Oversized context is rejected before the model call. An active scenario is pinned
 to its original mode/models: resume with the same configuration before switching.
-The private decision journal records a response SHA-256 for actual model calls.
+The private decision journal records the request and response SHA-256, model
+name, prompt-contract version and bounded reason for actual model calls.
+Existing decision receipts are not rewritten. The disposable CI job exports
+only these bounded fields and the number of completed stages, including on
+failure; no raw model replies, keys or backup data are published.
 No raw patient observations, role tokens or Git paths are sent to the model.
 
 ## Data and audit
