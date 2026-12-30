@@ -14,7 +14,7 @@ HTML = """<!doctype html>
 </section>
 <div id="status" role="status" aria-live="polite" aria-atomic="true"></div>
 <section id="workspace" hidden>
- <div class="session"><div><span class="kicker">Подключённый двойник</span><strong id="session-name"></strong></div><div class="session-actions"><button id="refresh" class="secondary" type="button">↻ Обновить</button><button id="disconnect" class="quiet" type="button">Выйти</button></div></div>
+ <div class="session"><div><span class="kicker">Подключённый двойник</span><strong id="session-name"></strong><small id="local-runtime-status" class="fine" hidden></small></div><div class="session-actions"><button id="refresh" class="secondary" type="button">↻ Обновить</button><button id="disconnect" class="quiet" type="button">Выйти</button></div></div>
  <div class="layout">
   <nav aria-label="Разделы игры" class="nav">
    <button data-view="organism" aria-current="page"><span aria-hidden="true">◎</span> Организм</button>
@@ -168,7 +168,7 @@ function showView(name,focus=true){
 for(const b of document.querySelectorAll('.nav button'))b.onclick=wrapped(()=>showView(b.dataset.view));
 function resetSession(){
  twin='';token='';selected=null;development=null;stageDraft=null;physiologyDraft=null;physiologyCatalog=null;scenarios=[];history=[];choices=[];selectedNode=null;selectedModel='genome';editingId=null;draftId=null;observationId=null;
- q('workspace').hidden=true;q('login').hidden=false;q('twin').value='synthetic-person';q('token').value='';q('source-token').value='';q('admin-token').value='';
+ q('local-runtime-status').hidden=true;q('local-runtime-status').textContent='';q('workspace').hidden=true;q('login').hidden=false;q('twin').value='synthetic-person';q('token').value='';q('source-token').value='';q('admin-token').value='';
  for(const id of ['physiology-models','physiology-sources','organ-grid','hotspots','organ-detail','links','scenarios','history-list','simulation-list','compare-result','technical','technical-graph','architecture-result','timeline-track','development-roadmap','development-preview','development-counts','history','compare-a','compare-b','source-node','input-node','technical-scenario'])q(id).replaceChildren();
  for(const id of ['physiology-stage','physiology-scope','physiology-path','session-name','snapshot-time','detail','mode','node-count','pending-count','history-limit','development-current','development-description','development-status','development-progress','development-shortcut-title'])q(id).textContent='';
  q('physiology-form').reset();q('physiology-form').hidden=true;q('edit').reset();q('observe').reset();q('architecture').reset();q('editor').hidden=true;q('node-details').open=false;
@@ -353,6 +353,17 @@ function renderRecords(){
  }
  if(!scenarios.length)box.append(element('p','Пока нет предложений. Выбери модель на карте и предложи изменение.','muted'));
 }
+async function localRuntimeStatus(){
+ const label=q('local-runtime-status');
+ try{
+  const r=await fetch('/local-runtime/status',{cache:'no-store'});
+  if(!r.ok){label.hidden=true;return;}
+  const d=await r.json();if(d.mode!=='reference'&&d.mode!=='llm'){label.hidden=true;return;}
+  label.textContent=(d.mode==='llm'?'Локальная LLM · отдельные роли':'Учебные автоматические исполнители · без LLM')+
+    (d.last_error?' · Ожидает настройки или проверки':' · Runtime подключён');
+  label.hidden=false;
+ }catch{label.hidden=true;}
+}
 async function refresh({forceLatest=false}={}){
  const [data,rows]=await Promise.all([call(root()+'/history'),call(root()+'/scenarios')]);
  if(!data.snapshots.length)throw Error('NO_SNAPSHOT');
@@ -367,7 +378,7 @@ async function refresh({forceLatest=false}={}){
  await loadSnapshot(target);
  const actual=target===history[0].id?selected:await call(root()+'/snapshots/'+encodeURIComponent(history[0].id));
  q('source-node').replaceChildren();for(const [id,node] of Object.entries(actual.graph.nodes))option(q('source-node'),id,nodeName(id,node));
- q('observed-at').value=new Date().toISOString();renderRecords();
+ q('observed-at').value=new Date().toISOString();renderRecords();await localRuntimeStatus();
 }
 // Login takes an ephemeral copy before resetting any existing session.
 q('connect').onsubmit=wrapped(async()=>{

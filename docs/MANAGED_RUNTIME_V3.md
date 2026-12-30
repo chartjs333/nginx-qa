@@ -2009,3 +2009,14 @@ existing native task/commit/two-review gate; historical proposals and
 snapshots remain replayable. The game distinguishes reviewed reference
 artifacts from previews. The numerical models are educational reference
 equations with synthetic inputs, not clinically validated patient models.
+
+
+## P0 local Temporal Twin appliance
+
+For the single-computer installer and launcher, including read-only import of an
+existing game, dedicated PostgreSQL native authority, distinct phone roles,
+loopback-only game, optional local Ollama and private backup, see
+[Local Twin Launcher](LOCAL_TWIN_LAUNCHER.md). This is an additional deployment
+profile; it does not change production transport, authentication or cluster
+contracts. Qualification of real local models and the target desktop is separate
+from reference-executor regression.

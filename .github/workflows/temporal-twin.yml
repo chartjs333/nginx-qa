@@ -5,12 +5,21 @@ on:
     paths:
       - nginx_qa/**
       - tools/*temporal_twin*
+      - tools/local_twin_launcher.py
+      - tools/qualify_local_twin_appliance.py
+      - compose.twin.local.yaml
+      - '*.bat'
       - tests/*temporal_twin*
       - deploy/temporal-twin/**
       - Dockerfile.server
       - requirements*.txt
       - .github/workflows/temporal-twin.yml
   workflow_dispatch:
+    inputs:
+      real_local_llm:
+        description: Download and qualify local Ollama (no API key)
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -70,6 +79,44 @@ jobs:
           path: |
             ${{ runner.temp }}/synthetic-person/report.json
             ${{ runner.temp }}/synthetic-person/deployments.json
+
+  local-appliance:
+    name: Local installer and real game through native Runtime
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: ${{ fromJSON(inputs.real_local_llm && '["reference","llm"]' || '["reference"]') }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements-dev.txt playwright==1.51.0
+      - run: python -m playwright install --with-deps chromium
+      - run: docker compose -f compose.twin.local.yaml --profile ai --profile setup config --quiet
+      - name: Exercise installer, browser, Git, independent phone reviews, restart and backup
+        env:
+          QA_MODE: ${{ matrix.mode }}
+        run: |
+          stages=9
+          if [ "$QA_MODE" = "llm" ]; then stages=1; fi
+          python -m tools.qualify_local_twin_appliance --confirm-disposable --mode "$QA_MODE" --stages "$stages" --report "$RUNNER_TEMP/local-twin-report"
+      - name: Show non-secret service state
+        if: failure()
+        run: docker compose -p nginxqa-twin-local -f compose.twin.local.yaml --profile ai --profile setup ps -a
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: local-appliance-${{ matrix.mode }}
+          path: ${{ runner.temp }}/local-twin-report/
+          if-no-files-found: ignore
+      - name: Remove only this disposable CI project
+        if: always()
+        run: docker compose -p nginxqa-twin-local -f compose.twin.local.yaml --profile setup --profile ai down --volumes --remove-orphans
 
   cluster:
     name: ${{ matrix.cluster }} temporal reconciliation and failover

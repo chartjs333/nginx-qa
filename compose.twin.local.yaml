@@ -1,0 +1,103 @@
+# Dedicated synthetic single-computer appliance. No Docker socket, external
+# Git repository, public database, external agent API or production authority.
+x-twin: &twin
+  image: nginxqa-local-twin:local
+  build:
+    context: .
+    dockerfile: Dockerfile.server
+  entrypoint: ["python", "-m", "tools.local_temporal_twin"]
+  init: true
+  read_only: true
+  tmpfs: ["/tmp:mode=1777,size=512m"]
+  security_opt: [no-new-privileges:true]
+  volumes:
+    - twin-state:/local-twin
+
+services:
+  bootstrap:
+    <<: *twin
+    profiles: [setup]
+    user: "0:0"
+    command: ["prepare"]
+    # Bootstrap alone can set ownership on newly created private files.
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    volumes:
+      - twin-state:/local-twin
+      - postgres-secret:/postgres-secret
+    network_mode: none
+  database:
+    image: postgres:16-bookworm
+    environment:
+      POSTGRES_USER: twin
+      POSTGRES_DB: twin
+      POSTGRES_PASSWORD_FILE: /postgres-secret/password
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
+    volumes:
+      - twin-postgres:/var/lib/postgresql/data
+      - postgres-secret:/postgres-secret:ro
+    networks: [control]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U twin -d twin"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+    mem_limit: 768m
+  runtime:
+    <<: *twin
+    user: "10001:10001"
+    networks: [control]
+    command: ["serve"]
+    environment:
+      TWIN_AGENT_MODE: "${TWIN_AGENT_MODE:-reference}"
+      TWIN_BUILD_MODEL: "${TWIN_BUILD_MODEL:-qwen2.5:3b}"
+      TWIN_REVIEW_A_MODEL: "${TWIN_REVIEW_A_MODEL:-qwen2.5:3b}"
+      TWIN_REVIEW_B_MODEL: "${TWIN_REVIEW_B_MODEL:-qwen2.5:3b}"
+      NGINX_QA_ARTIFACT_QUOTA_BYTES: "2147483648"
+      NGINX_QA_STORAGE_RESERVE_BYTES: "268435456"
+    ports:
+      - "127.0.0.1:${TWIN_LOCAL_PORT:-8085}:8085"
+    depends_on:
+      database:
+        condition: service_healthy
+    cap_drop: [ALL]
+    restart: unless-stopped
+    stop_grace_period: 220s
+    cpus: 2
+    mem_limit: 1536m
+    pids_limit: 128
+    healthcheck:
+      test: ["CMD","python","-c","import urllib.request; urllib.request.urlopen('http://127.0.0.1:8085/healthz',timeout=4).close()"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+  llm:
+    profiles: [ai]
+    image: ollama/ollama:0.13.5
+    # Download only when explicitly launching AI mode. No host API port.
+    environment:
+      OLLAMA_HOST: "0.0.0.0:11434"
+      OLLAMA_NO_CLOUD: "1"
+      OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_MAX_LOADED_MODELS: "1"
+    volumes:
+      - twin-models:/root/.ollama
+    networks: [control, model-download]
+    restart: unless-stopped
+    mem_limit: 6g
+    healthcheck:
+      test: ["CMD","ollama","list"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+networks:
+  control:
+    internal: true
+  model-download: {}
+volumes:
+  twin-state:
+  twin-postgres:
+  postgres-secret:
+  twin-models:
