@@ -103,6 +103,10 @@ Test gates: machine-portable installer contract tests; a disposable Compose
 qualification on Linux (existing progress import, Chromium development
 through nine reviewed transitions, both phone reviewers, restart and backup);
 normal full regression and security workflows. The Temporal Twin push workflow
-qualifies one transition with a downloaded actual local model; manual dispatch
-can select that gate with `real_local_llm=true`. A successful reference qualification
+qualifies one transition in independent disposable jobs for each whitelisted
+local model (qwen2.5:3b, qwen2.5-coder:3b and llama3.2:3b); manual dispatch
+can select those gates with `real_local_llm=true`. Each job preserves its
+own pass or refusal receipt. Changing a candidate model does not rehabilitate
+a previous refusal or automatically switch a user's installed configuration.
+A successful reference qualification
 does not qualify LLM mode or Docker Desktop on a specific user's computer.

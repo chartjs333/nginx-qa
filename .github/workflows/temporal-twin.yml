@@ -81,13 +81,13 @@ jobs:
             ${{ runner.temp }}/synthetic-person/deployments.json
 
   local-appliance:
-    name: Local installer and real game through native Runtime
+    name: Local installer and real game through native Runtime (${{ matrix.variant.label }})
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        mode: ${{ fromJSON((github.event_name == 'push' || inputs.real_local_llm) && '["reference","llm"]' || '["reference"]') }}
+        variant: ${{ fromJSON((github.event_name == 'push' || inputs.real_local_llm) && '[{"label":"reference","mode":"reference","model":"qwen2.5:3b"},{"label":"llm-default","mode":"llm","model":"qwen2.5:3b"},{"label":"llm-coder","mode":"llm","model":"qwen2.5-coder:3b"},{"label":"llm-llama","mode":"llm","model":"llama3.2:3b"}]' || '[{"label":"reference","mode":"reference","model":"qwen2.5:3b"}]') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -100,18 +100,19 @@ jobs:
       - run: docker compose -f compose.twin.local.yaml --profile ai --profile setup config --quiet
       - name: Exercise installer, browser, Git, independent phone reviews, restart and backup
         env:
-          QA_MODE: ${{ matrix.mode }}
+          QA_MODE: ${{ matrix.variant.mode }}
+          QA_MODEL: ${{ matrix.variant.model }}
         run: |
           stages=9
           if [ "$QA_MODE" = "llm" ]; then stages=1; fi
-          python -m tools.qualify_local_twin_appliance --confirm-disposable --mode "$QA_MODE" --stages "$stages" --report "$RUNNER_TEMP/local-twin-report"
+          python -m tools.qualify_local_twin_appliance --confirm-disposable --mode "$QA_MODE" --model "$QA_MODEL" --stages "$stages" --report "$RUNNER_TEMP/local-twin-report"
       - name: Show non-secret service state
         if: failure()
         run: docker compose -p nginxqa-twin-local -f compose.twin.local.yaml --profile ai --profile setup ps -a
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: local-appliance-${{ matrix.mode }}
+          name: local-appliance-${{ matrix.variant.label }}
           path: ${{ runner.temp }}/local-twin-report/
           if-no-files-found: ignore
       - name: Remove only this disposable CI project

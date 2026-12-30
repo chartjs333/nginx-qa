@@ -16,7 +16,7 @@ from tools.local_temporal_twin import (LocalError, DecisionEngine, DEFAULT_MODEL
     prepare, game_store, token_in, task_repository, add_blob, commit_env, verify_candidate,
     check_calculation, init_game, PHONES, LocalRuntime, MODEL_REVIEW_CONTRACT, model_review_view)
 from tools.local_twin_launcher import Launcher, LauncherError, compose_args
-from tools.qualify_local_twin_appliance import safe_receipt_summary
+from tools.qualify_local_twin_appliance import safe_receipt_summary, main as qualification_main
 
 
 class LocalApplianceTests(unittest.TestCase):
@@ -224,6 +224,16 @@ class LocalApplianceTests(unittest.TestCase):
         self.assertEqual(runtime.choose("build","assignment",{},None,"a"*64),"APPROVE")
         self.assertEqual(runtime.choose("build","assignment",{},None,"a"*64),"APPROVE")
         with self.assertRaisesRegex(LocalError,"LOCAL_DECISION_CONFLICT"):runtime.choose("build","assignment",{},None,"b"*64)
+
+    def test_qualification_selects_explicit_role_models(self):
+        import sys
+        report=self.root/"report"
+        args=["qualify","--confirm-disposable","--mode","llm","--stages","1","--report",str(report),
+              "--model","qwen2.5-coder:3b","--review-b-model","llama3.2:3b"]
+        with patch.object(sys,"argv",args), patch("tools.qualify_local_twin_appliance.qualify") as qualify:
+            qualification_main()
+        self.assertEqual(qualify.call_args.args[2:],
+                         ("llm",1,{"BUILD":"qwen2.5-coder:3b","REVIEW_A":"qwen2.5-coder:3b","REVIEW_B":"llama3.2:3b"}))
 
     def test_launcher_starts_only_owned_services_and_no_volume_deletion(self):
         config={"mode":"reference","port":18085,"models":{r:DEFAULT_MODEL for r in ("BUILD","REVIEW_A","REVIEW_B")}}

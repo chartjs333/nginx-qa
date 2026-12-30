@@ -57,7 +57,7 @@ def collect_receipts(launcher):
     return safe_receipt_summary(json.loads(raw))
 
 
-def qualify(root, report, mode, stages):
+def qualify(root, report, mode, stages, models=None):
     from playwright.sync_api import sync_playwright, expect
     source=root/"source";init_game(source)
     game=Game(game_store(source))
@@ -65,7 +65,10 @@ def qualify(root, report, mode, stages):
     pending=game.propose_development(TWIN,"player",{"request_id":"existing-pending","base":origin})
     before=file_hashes(source)
     home=root/"settings";home.mkdir(mode=0o700)
-    launcher=Launcher(ROOT,home,{"mode":mode,"port":18085,"models":{r:DEFAULT for r in ROLES}})
+    models=models or {r:DEFAULT for r in ROLES}
+    if set(models)!=set(ROLES) or not all(m in MODELS for m in models.values()):
+        raise ValueError("Qualification model configuration must use approved role models")
+    launcher=Launcher(ROOT,home,{"mode":mode,"port":18085,"models":models})
     if launcher.installed():
         raise RuntimeError("Qualification requires an unused disposable Compose project.")
     results=[]
@@ -143,14 +146,16 @@ def qualify(root, report, mode, stages):
         assert Counter(r["role"] for r in receipts)=={r:stages for r in ("build","review-a","review-b")}
         assert all(r["mode"]==mode and r["decision"]=="APPROVE" for r in receipts)
         if mode=="llm":
+            assert all(r["model"]==models[r["role"].upper().replace("-","_")] for r in receipts)
             assert len({r["request_sha256"] for r in receipts})==3*stages
-        (report/"qualification.json").write_text(json.dumps({"mode":mode,"stages":results,"backup_checked":True,
+        (report/"qualification.json").write_text(json.dumps({"mode":mode,"configured_models":models if mode=="llm" else {},"stages":results,"backup_checked":True,
           "restart_checked":True,"source_unchanged":True,"roles":sorted({r["role"] for r in receipts}),
           "decision_receipts":len(receipts),"decisions":receipts},indent=2))
     except Exception:
         # A red CI gate still needs proof (only enums, hashes, and completed
         # transition count, never raw model output, tokens, source DB or backup).
-        failure={"mode":mode,"completed_stages":len(results),"last_error":last_error}
+        failure={"mode":mode,"configured_models":models if mode=="llm" else {},
+                 "completed_stages":len(results),"last_error":last_error}
         try:
             failure["decisions"]=collect_receipts(launcher)
         except Exception:
@@ -166,9 +171,15 @@ def main():
     p.add_argument("--mode",choices=("reference","llm"),default="reference")
     p.add_argument("--stages",type=int,choices=range(1,10),default=9)
     p.add_argument("--report",type=Path,required=True)
+    p.add_argument("--model",choices=sorted(MODELS),default=DEFAULT,
+                   help="Use an approved model for all three separate role calls")
+    for role in ROLES:
+        p.add_argument("--"+role.lower().replace("_","-")+"-model",choices=sorted(MODELS),
+                       help="Override the model for this individual role")
     a=p.parse_args()
+    models={role:getattr(a,role.lower()+"_model") or a.model for role in ROLES}
     a.report.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="qa-appliance-") as t:
-        qualify(Path(t).resolve(),a.report.resolve(),a.mode,a.stages)
+        qualify(Path(t).resolve(),a.report.resolve(),a.mode,a.stages,models)
 
 if __name__=="__main__":main()
