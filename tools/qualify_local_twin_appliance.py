@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 import tarfile
 import time
+import urllib.request
 
 from nginx_qa.temporal_twin import digest, TwinError
 from nginx_qa.temporal_twin_client import Client
@@ -58,7 +59,9 @@ def qualify(root, report, mode, stages):
                     if nxt["status"]=="blocked":raise RuntimeError("Native scenario blocked: "+str(nxt["error"]))
                     if time.monotonic()>=deadline:
                         # Read only the sanctioned non-secret status.
-                        raise RuntimeError("Stage timed out: "+str(nxt["status"]))
+                        with urllib.request.urlopen(base+"/local-runtime/status",timeout=5) as response:
+                            status=json.load(response)
+                        raise RuntimeError("Stage timed out: "+str(nxt["status"])+" "+str(status["last_error"]))
                     time.sleep(1)
                 result=nxt["result"]
                 proof=admin.call("GET",prefix+"/game/artifacts/"+result["proof"])

@@ -56,8 +56,6 @@ services:
       TWIN_REVIEW_B_MODEL: "${TWIN_REVIEW_B_MODEL:-qwen2.5:3b}"
       NGINX_QA_ARTIFACT_QUOTA_BYTES: "2147483648"
       NGINX_QA_STORAGE_RESERVE_BYTES: "268435456"
-    ports:
-      - "127.0.0.1:${TWIN_LOCAL_PORT:-8085}:8085"
     depends_on:
       database:
         condition: service_healthy
@@ -73,6 +71,30 @@ services:
       timeout: 5s
       retries: 30
       start_period: 10s
+  gateway:
+    image: nginx:1.28-alpine
+    entrypoint: ["nginx", "-g", "daemon off;"]
+    user: "101:101"
+    read_only: true
+    tmpfs: ["/tmp:mode=1777,size=32m"]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    networks: [control, ingress]
+    ports:
+      - "127.0.0.1:${TWIN_LOCAL_PORT:-8085}:8080"
+    volumes:
+      - ./deploy/temporal-twin/local/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      runtime:
+        condition: service_healthy
+    restart: unless-stopped
+    mem_limit: 64m
+    pids_limit: 32
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/healthz"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
   llm:
     profiles: [ai]
     image: ollama/ollama:0.13.5
@@ -95,6 +117,7 @@ services:
 networks:
   control:
     internal: true
+  ingress: {}
   model-download: {}
 volumes:
   twin-state:

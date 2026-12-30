@@ -119,7 +119,7 @@ class Launcher:
             old=configuration(self.home)
             if old!=self.config:
                 raise LauncherError("Stop the local appliance before changing port or AI mode.")
-            self.run("up","-d","--wait","--wait-timeout","240","database","runtime")
+            self.run("up","-d","--wait","--wait-timeout","240","database","runtime","gateway")
             print("The local twin is already running.")
             self.finish()
             return
@@ -133,7 +133,7 @@ class Launcher:
         # A reference start never silently invokes the model service.
         elif "llm" in running:
             self.run("stop","llm")
-        self.run("up","-d","--wait","--wait-timeout","240","database","runtime")
+        self.run("up","-d","--wait","--wait-timeout","240","database","runtime","gateway")
         self.finish()
     def finish(self):
         credentials=self.home/"player.token"
@@ -151,7 +151,7 @@ class Launcher:
         print("Agent mode:",self.config["mode"],"(reference = no language model)")
     def stop(self):
         self.docker_check()
-        self.run("stop","runtime","database","llm")
+        self.run("stop","gateway","runtime","database","llm")
     def status(self):
         self.docker_check();self.run("ps","-a")
     def backup(self,target):
@@ -162,7 +162,7 @@ class Launcher:
             raise LauncherError("Backup already exists; choose a new file.")
         # Offline backup streams binary through Compose stdout. The DB stays
         # online, but the game's sole writer is stopped and fenced in container.
-        if need_restart:self.run("stop","runtime")
+        if need_restart:self.run("stop","gateway","runtime")
         try:
             self.run("up","-d","--wait","--wait-timeout","180","database")
             fd=os.open(target,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
@@ -175,7 +175,7 @@ class Launcher:
                 raise
             print("Private backup:",target,"(contains credentials; do not share)")
         finally:
-            if need_restart:self.run("up","-d","--wait","--wait-timeout","240","runtime")
+            if need_restart:self.run("up","-d","--wait","--wait-timeout","240","runtime","gateway")
 
 
 def main():

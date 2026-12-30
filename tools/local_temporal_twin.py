@@ -578,8 +578,15 @@ def serve(state,mode):
                 active=runtime.step()
                 status["last_error"]=None
                 delay=0.2 if active else 2
-            except (LocalError,TwinError,ValueError,OSError,RuntimeError) as exc:
-                status["last_error"]=str(exc) if isinstance(exc,LocalError) else "LOCAL_RUNTIME_WAITING"
+            except Exception as exc:
+                # A transient DB/native protocol failure must not kill the
+                # worker. Expose only a bounded stable code, never raw details.
+                code=str(exc) if isinstance(exc,LocalError) else getattr(exc,"code",None)
+                if not isinstance(code,str) or not re.fullmatch(r"[A-Z0-9_]{3,100}",code):
+                    code="LOCAL_RUNTIME_"+type(exc).__name__.upper()[:60]
+                if status["last_error"]!=code:
+                    print("Local Runtime: "+code,file=sys.stderr,flush=True)
+                status["last_error"]=code
                 delay=5
             stop.wait(delay)
     app=create_app(runtime.game.store,runtime.policy,runtime.game)

@@ -70,7 +70,8 @@ No raw patient observations, role tokens or Git paths are sent to the model.
 
 Four named volumes contain the private SQLite game, PostgreSQL native authority,
 Git bundles, generated task repository, credentials and model cache. Only
-127.0.0.1 exposes the game; PostgreSQL and Ollama have no published ports.
+127.0.0.1 exposes the game via a separate unprivileged NGINX ingress;
+Runtime stays on the internal control network. PostgreSQL and Ollama have no published ports.
 The installer uses an isolated generated Git repository, not a clone of any
 production project. Runtime and LLM role processes are not security-independent
 computers. This is a synthetic educational appliance, not a production
