@@ -113,6 +113,7 @@ class Launcher:
             candidates=[p for p in (self.root/"local-game-run",self.root/"synthetic-game") if (p/"authority.sqlite").is_file()]
             if candidates:
                 raise LauncherError("Existing game detected. Stop that game and run INSTALL with --import-game <directory>, or explicitly --new.")
+            raise LauncherError("First launch requires an explicit choice: --import-game <directory> to retain your game, or --new for a separate synthetic person.")
         if "runtime" in running:
             # Do not restart a live game on an idempotent start. If settings
             # changed, explicitly stop first (preserves all volumes).

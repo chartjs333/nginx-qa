@@ -87,7 +87,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: ${{ fromJSON(inputs.real_local_llm && '["reference","llm"]' || '["reference"]') }}
+        mode: ${{ fromJSON((github.event_name == 'push' || inputs.real_local_llm) && '["reference","llm"]' || '["reference"]') }}
     steps:
       - uses: actions/checkout@v4
         with:

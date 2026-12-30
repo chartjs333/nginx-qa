@@ -51,7 +51,8 @@ exact committed task, parent history, permitted result files, and calculation.
 No player can submit an approval.
 
 For explicit local model mode, run `STOP.bat`, then `START_AI.bat` (or
-`INSTALL.bat --new --mode llm` for a new appliance). This downloads a pinned
+`INSTALL.bat --new --mode llm` for a new appliance). To import old progress
+directly into LLM mode, add `--mode llm` to the first import command. This downloads a pinned
 Ollama image and a model; Internet access for the download, disk space and
 enough memory are required. The model runs on CPU by default. No OpenAI API
 key is needed. The model is an advisory decision maker over a validated
@@ -61,7 +62,7 @@ Role-specific model options:
 Default uses the same model in three separate requests: separate role identity
 is not independent model provenance. Only bounded structured APPROVE/REJECT is
 accepted; model output is never executed. If a model is offline or invalid,
-the scenario waits rather than auto-approving. An active scenario is pinned
+the scenario waits rather than auto-approving. Oversized context is rejected before the model call. An active scenario is pinned
 to its original mode/models: resume with the same configuration before switching.
 The private decision journal records a response SHA-256 for actual model calls.
 No raw patient observations, role tokens or Git paths are sent to the model.
@@ -87,7 +88,7 @@ unverified migration is provided.
 Test gates: machine-portable installer contract tests; a disposable Compose
 qualification on Linux (existing progress import, Chromium development
 through nine reviewed transitions, both phone reviewers, restart and backup);
-normal full regression and security workflows. A manually dispatched Temporal
-Twin workflow with `real_local_llm=true` runs the same qualification for one
-transition with a downloaded actual model. A successful reference qualification
+normal full regression and security workflows. The Temporal Twin push workflow
+qualifies one transition with a downloaded actual local model; manual dispatch
+can select that gate with `real_local_llm=true`. A successful reference qualification
 does not qualify LLM mode or Docker Desktop on a specific user's computer.

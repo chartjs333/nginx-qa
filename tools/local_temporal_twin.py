@@ -42,7 +42,9 @@ MODELS = frozenset(("qwen2.5:3b", "qwen2.5-coder:3b", "llama3.2:3b"))
 STATE = Path("/local-twin")
 PG_SECRET = Path("/postgres-secret/password")
 WORKFLOW = {"nodes": {}, "outcomes": {}}
-MAX_MODEL_REQUEST = 196608
+# A conservative UTF-8 byte ceiling below the configured 32K context,
+# leaving ample room for the model template and structured output.
+MAX_MODEL_REQUEST = 24576
 MAX_MODEL_RESPONSE = 1048576
 PG_SCHEMA = "managed_local_twin"
 
@@ -332,7 +334,7 @@ class DecisionEngine:
         schema={"type":"object","properties":{"decision":{"type":"string","enum":["APPROVE","REJECT"]}},
                 "required":["decision"],"additionalProperties":False}
         payload={"model":self.models[role],"stream":False,"format":schema,
-                 "options":{"temperature":0,"num_predict":64,"num_ctx":16384},
+                 "options":{"temperature":0,"num_predict":64,"num_ctx":32768},
                  "messages":[{"role":"system","content":"You are a synthetic educational-model agent. "+checks[role]+
                              " Return only JSON with decision APPROVE or REJECT. No code, tools or medical advice."},
                  {"role":"user","content":canonical({"task":task,"reference_report":report},MAX_MODEL_REQUEST)}]}

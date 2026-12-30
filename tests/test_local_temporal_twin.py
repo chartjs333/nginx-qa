@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from nginx_qa.temporal_twin import canonical, digest
+from nginx_qa.temporal_twin import TwinError, canonical, digest
 from nginx_qa.temporal_twin_game import Game
 from nginx_qa.temporal_twin_native import marker, TASK, RESULT, PHYSIOLOGY_RESULT
 from nginx_qa.managed_git_safety import git
@@ -111,6 +111,9 @@ class LocalApplianceTests(unittest.TestCase):
         self.assertNotIn("token",canonical(mock.calls[0][1]))
         reference=DecisionEngine("reference",opener=mock)
         self.assertEqual(reference.decide("review-b",{}, {})["mode"],"reference")
+        self.assertEqual(len(mock.calls),1)
+        with self.assertRaises(TwinError):
+            engine.decide("build",{"oversized":"x"*30000},{})
         self.assertEqual(len(mock.calls),1)
         mock.reply=OSError("private error")
         with self.assertRaisesRegex(LocalError,"LOCAL_LLM_UNAVAILABLE"):engine.decide("build",{}, {})
