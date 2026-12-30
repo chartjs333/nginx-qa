@@ -6,6 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 import tempfile
+import subprocess
 import tarfile
 import time
 import urllib.request
@@ -52,9 +53,43 @@ def safe_receipt_summary(rows):
 
 def collect_receipts(launcher):
     raw=launcher.run("exec","-T","runtime","python","-c",
-        "import json,pathlib; print(json.dumps([json.loads(p.read_text()) for p in pathlib.Path('/local-twin/decisions').glob('*.json') if not p.name.endswith('-mode.json')]))",
+        "import json,pathlib; print(json.dumps([json.loads(p.read_text()) for p in pathlib.Path('/local-twin/decisions').glob('*.json') if not p.name.endswith(('-mode.json','-author.json'))]))",
         capture_output=True,text=True).stdout
     return safe_receipt_summary(json.loads(raw))
+
+
+def crash_runtime_and_wait(launcher,base):
+    """Kill the real process rather than intentionally stopping its container."""
+    cid=launcher.run("ps","-q","runtime",capture_output=True,text=True).stdout.strip()
+    assert re.fullmatch(r"[0-9a-f]{12,64}",cid)
+    def restarts():
+        return int(launcher.runner(["docker","inspect","--format","{{.RestartCount}}",cid],
+                                   check=True,capture_output=True,text=True).stdout)
+    count=restarts()
+    # init:true makes the Runtime's main Python process a child of PID 1.
+    # The disposable test kills only that exact argv, not the Docker daemon.
+    code=r"""import os,pathlib,signal
+matches=[]
+for p in pathlib.Path('/proc').iterdir():
+    if not p.name.isdigit():continue
+    try:args=(p/'cmdline').read_bytes().split(b'\0')
+    except (OSError,PermissionError):continue
+    if args[1:4]==[b'-m',b'tools.local_temporal_twin',b'serve']:matches.append(int(p.name))
+assert len(matches)==1
+os.kill(matches[0],signal.SIGKILL)
+"""
+    try:launcher.run("exec","-T","runtime","python","-c",code)
+    except subprocess.CalledProcessError:pass
+    deadline=time.monotonic()+120
+    while time.monotonic()<deadline:
+        try:
+            if restarts()>count:
+                with urllib.request.urlopen(base+"/healthz",timeout=5) as result:
+                    assert result.status==200
+                    return True
+        except (OSError,ValueError,subprocess.CalledProcessError):pass
+        time.sleep(1)
+    raise RuntimeError("Runtime process did not automatically recover")
 
 
 def qualify(root, report, mode, stages, models=None):
@@ -77,6 +112,10 @@ def qualify(root, report, mode, stages, models=None):
     player=Client(base,home/"player.token",allow_plaintext=True)
     admin=Client(base,source/"admin.token",allow_plaintext=True)
     last_error=None
+    crash_checked=False
+    restore_checked=False
+    author_result=None
+    restored=None
     try:
         launcher.start(source,build=True)
         assert file_hashes(source)==before
@@ -95,6 +134,15 @@ def qualify(root, report, mode, stages, models=None):
             for step in range(stages):
                 if step:
                     page.locator("#development-next").click()
+                if step==1:
+                    # At the second proposal, exercise actual process loss and
+                    # Docker restart without touching PostgreSQL or its volume.
+                    # The proposal must remain in the same immutable lineage.
+                    submitted_deadline=time.monotonic()+30
+                    while player.call("GET",prefix+"/game/development/"+current)["next"]["status"]=="ready":
+                        if time.monotonic()>submitted_deadline:raise RuntimeError("Proposal not persisted before crash")
+                        time.sleep(.2)
+                    crash_checked=crash_runtime_and_wait(launcher,base)
                 deadline=time.monotonic()+(600 if mode=="llm" else 150)
                 while True:
                     info=player.call("GET",prefix+"/game/development/"+current)
@@ -115,6 +163,9 @@ def qualify(root, report, mode, stages, models=None):
                 assert proof["reviewers"]==["reviewer-a","reviewer-b"]
                 assert len(proof["commit"])==40 and len(proof["bundle"])==64
                 current=result["snapshot"]
+                physiology=player.call("GET",prefix+"/game/snapshots/"+current)["physiology"]
+                assert physiology["model"]=="physiology-education-v2" and physiology["validated"] is False
+                assert all(node["quantities"] for node in physiology["nodes"].values())
                 page.locator("#refresh").click()
                 expect(page.locator("#development-status")).to_contain_text("Этап проверен и сохранён",timeout=30000)
                 page.locator("#development-next").click()
@@ -124,6 +175,42 @@ def qualify(root, report, mode, stages, models=None):
                 if step==0:
                     page.screenshot(path=str(report/"first-stage.png"))
             page.screenshot(path=str(report/"last-stage.png"))
+            if mode=="llm" and stages==9:
+                original=player.call("GET",prefix+"/game/snapshots/"+current)
+                node=next(ident for ident,n in original["graph"]["nodes"].items() if n["module"]=="heart")
+                page.locator('[data-view="organism"]').click()
+                page.locator("#organ-grid").get_by_text(node,exact=True).click()
+                expect(page.locator("#ai-author")).to_be_visible(timeout=30000)
+                with page.expect_response(lambda response:response.url.endswith("/local-runtime/author"),timeout=240000) as pending_response:
+                    page.locator("#ai-author").click()
+                response=pending_response.value
+                assert response.ok
+                answer=response.json();receipt=answer["receipt"]
+                assert receipt["model"]==models["BUILD"] and receipt["contract"]=="synthetic-author-v1"
+                assert all(re.fullmatch(r"[0-9a-f]{64}",receipt[k]) for k in ("request_sha256","response_sha256"))
+                assert answer["node"]==node and len(answer["patch"])==1
+                prop,value=next(iter(answer["patch"].items()))
+                assert prop in ("level","gain") and 0<abs(value-original["graph"]["nodes"][node]["params"][prop])<=.10000001
+                deadline=time.monotonic()+600
+                while True:
+                    rows=player.call("GET",prefix+"/game/scenarios")
+                    row=next(r for r in rows if r["id"]==answer["scenario"])
+                    if row["status"]=="applied":break
+                    if row["status"]=="blocked":raise RuntimeError("Authored scenario blocked")
+                    if runtime_status(base)=="LOCAL_BUILDER_DECLINED" or time.monotonic()>=deadline:
+                        raise RuntimeError("Authored scenario not applied")
+                    time.sleep(1)
+                result=row["result"];proof=admin.call("GET",prefix+"/game/artifacts/"+result["proof"])
+                assert digest(proof)==result["proof"] and proof["reviewers"]==["reviewer-a","reviewer-b"]
+                revised=player.call("GET",prefix+"/game/snapshots/"+result["snapshot"])
+                expected=json.loads(json.dumps(original["graph"]))
+                expected["nodes"][node]["params"][prop]=value
+                assert revised["graph"]==expected
+                assert revised["physiology"]!=original["physiology"]
+                assert player.call("GET",prefix+"/game/snapshots/"+current)==original
+                current=result["snapshot"]
+                author_result={"scenario":answer["scenario"],"snapshot":current,"proof":result["proof"],
+                               "reviewers":proof["reviewers"],"receipt":receipt,"node":node,"patch":answer["patch"]}
             chromium.close()
         assert admin.call("GET",prefix+"/branches/actual/head")["id"]==origin
         assert len(player.call("GET",prefix+"/game/development/"+current)["lineage"])==stages+1
@@ -143,26 +230,45 @@ def qualify(root, report, mode, stages, models=None):
         assert len(player.call("GET",prefix+"/game/development/"+current)["lineage"])==stages+1
         # Verify actual model call receipts, not merely the selector.
         receipts=collect_receipts(launcher)
-        assert Counter(r["role"] for r in receipts)=={r:stages for r in ("build","review-a","review-b")}
+        total=stages+int(author_result is not None)
+        assert Counter(r["role"] for r in receipts)=={r:total for r in ("build","review-a","review-b")}
         assert all(r["mode"]==mode and r["decision"]=="APPROVE" for r in receipts)
         if mode=="llm":
             assert all(r["model"]==models[r["role"].upper().replace("-","_")] for r in receipts)
-            assert len({r["request_sha256"] for r in receipts})==3*stages
+            assert len({r["request_sha256"] for r in receipts})==3*total
+        # Reopen the full archive in an empty isolated PostgreSQL/data instance.
+        launcher.stop()
+        restore_home=root/"restored-settings";restore_home.mkdir(mode=0o700)
+        restored=Launcher(ROOT,restore_home,{"mode":mode,"port":18086,"models":models},
+                          project="nginxqa-twin-local-ci-restore")
+        restored.restore(backup,confirm_empty=True,build=False)
+        assert (restore_home/"player.token").read_bytes().strip()==(home/"player.token").read_bytes().strip()
+        restored_admin=Client("http://127.0.0.1:18086",source/"admin.token",allow_plaintext=True)
+        restored_player=Client("http://127.0.0.1:18086",restore_home/"player.token",allow_plaintext=True)
+        assert restored_admin.call("GET",prefix+"/branches/actual/head")["id"]==origin
+        assert len(restored_player.call("GET",prefix+"/game/development/"+current)["lineage"])==stages+1
+        for result in results+([author_result] if author_result else []):
+            proof=restored_admin.call("GET",prefix+"/game/artifacts/"+result["proof"])
+            assert digest(proof)==result["proof"]
+        assert collect_receipts(restored)==receipts
+        restore_checked=True
         (report/"qualification.json").write_text(json.dumps({"mode":mode,"configured_models":models if mode=="llm" else {},"stages":results,"backup_checked":True,
-          "restart_checked":True,"source_unchanged":True,"roles":sorted({r["role"] for r in receipts}),
-          "decision_receipts":len(receipts),"decisions":receipts},indent=2))
+          "restart_checked":True,"crash_checked":crash_checked,"restore_checked":restore_checked,
+          "source_unchanged":True,"roles":sorted({r["role"] for r in receipts}),
+          "decision_receipts":len(receipts),"decisions":receipts,"authored_correction":author_result},indent=2))
     except Exception:
         # A red CI gate still needs proof (only enums, hashes, and completed
         # transition count, never raw model output, tokens, source DB or backup).
         failure={"mode":mode,"configured_models":models if mode=="llm" else {},
-                 "completed_stages":len(results),"last_error":last_error}
+                 "completed_stages":len(results),"last_error":last_error,"crash_checked":crash_checked,"restore_checked":restore_checked}
         try:
-            failure["decisions"]=collect_receipts(launcher)
+            failure["decisions"]=receipts if "receipts" in locals() else collect_receipts(launcher)
         except Exception:
             failure["decision_evidence_unavailable"]=True
         (report/"failure.json").write_text(json.dumps(failure,indent=2))
         raise
     finally:
+        if restored is not None:restored.stop()
         launcher.stop()
 
 def main():

@@ -9,6 +9,8 @@ Changing coefficients or report shape requires a new version, not a rewrite.
 from .temporal_twin import canonical, digest, require
 
 VERSION = "physiology-reference-v1"
+from . import temporal_twin_development_physiology as educational
+CURRENT_VERSION = educational.VERSION
 PROFILES = ("rest", "activity", "warm-room", "absorption")
 # Page references refer to the user's original PDF pages, not medical guidelines.
 # Source material is not redistributed. Sources are grouped by mechanism and
@@ -186,7 +188,10 @@ def _course_stage(state, stage):
     return stage
 
 
-def evaluate(state, stage=None, profile=None):
+def evaluate(state, stage=None, profile=None, *, version=VERSION):
+    require(version in (VERSION, CURRENT_VERSION), "PHYSIOLOGY_MODEL_UNKNOWN", 409)
+    # Generic and historical reports retain their original byte contract.
+    require(version == VERSION or stage is not None, "PHYSIOLOGY_STAGE_REQUIRED", 409)
     stage = _course_stage(state, stage)
     if stage == "adult":
         profile = profile or "rest"
@@ -194,6 +199,7 @@ def evaluate(state, stage=None, profile=None):
     else:
         require(profile is None, "PHYSIOLOGY_ADULT_REQUIRED", 409)
         quantities = {}
+    development_inputs = educational.projection_inputs(state) if version == CURRENT_VERSION else {}
     nodes = {}
     for ident, n in sorted(state["nodes"].items()):
         if n["kind"] != "organ-model" or n["module"] not in MECHANISMS:
@@ -201,16 +207,27 @@ def evaluate(state, stage=None, profile=None):
         module = n["module"]
         mechanism, source_ids = MECHANISMS[module]
         numbers = quantities.get(module, {})
-        nodes[ident] = {"module": module, "mechanism": mechanism, "sources": list(source_ids),
-                        "status": "reference-equations" if numbers else "mechanism-only", "quantities": numbers}
+        node = {"module": module, "mechanism": mechanism, "sources": list(source_ids),
+                "status": "reference-equations" if numbers else "mechanism-only", "quantities": numbers}
+        if version == CURRENT_VERSION:
+            inputs = development_inputs[ident]
+            node = {**node, "status": "reference-equations" if numbers else "development-equations",
+                    "quantities": {**numbers, **educational.quantities(module, stage, inputs)},
+                    "development_inputs": inputs}
+        nodes[ident] = node
     path = ("placental" if stage in ("embryo", "organs", "fetus") else
             "pulmonary" if stage in ("birth", "infancy", "child", "teen", "adult") else "undifferentiated")
     links = [{"from": edge["from"], "to": edge["to"], "mechanism": LINKS.get((nodes[edge["from"]]["module"],
                nodes[edge["to"]]["module"]), "abstract-signal")}
              for edge in state["edges"] if edge["from"] in nodes and edge["to"] in nodes]
-    doc = {"model": VERSION, "validated": False, "patient_specific": False, "stage": stage,
+    doc = {"model": version, "validated": False, "patient_specific": False, "stage": stage,
            "profile": profile, "scope": "adult-reference-lab" if profile else "mechanism-only",
            "oxygen_path": path, "nodes": nodes, "links": links}
+    if version == CURRENT_VERSION:
+        doc["scope"] = "adult-reference-lab" if profile else "development-reference-lab"
+        doc["development_contract"] = {"course_scale": educational.COURSE_SCALE[stage],
+                                      "formula": "x=course_scale*((1-gain)*level+gain*signal)",
+                                      "unit": "1", "calibrated": False}
     if profile:
         doc["reference_inputs"] = profile_inputs(profile)
     # Dense free-form legacy graphs may have 1,024 arbitrary edges. Keep
@@ -224,22 +241,32 @@ def evaluate(state, stage=None, profile=None):
 
 
 def challenge(report):
-    return {"model": VERSION, "stage": report["stage"], "profile": report["profile"], "report_sha256": digest(report)}
+    return {"model": report["model"], "stage": report["stage"], "profile": report["profile"], "report_sha256": digest(report)}
 
 
 def local_report(report, node):
     require(node in report["nodes"], "PHYSIOLOGY_NODE_REQUIRED", 409)
-    return {"model": VERSION, "validated": False, "patient_specific": False, "stage": report["stage"],
+    return {"model": report["model"], "validated": False, "patient_specific": False, "stage": report["stage"],
             "profile": report["profile"], "node": node, **report["nodes"][node]}
 
 
-def check_local(doc, node, module):
+def check_local(doc, node, module, *, organ=None, inputs=None):
     """Check a module-scoped projection independently in the actual worker."""
-    require(doc["node"] == node and doc["module"] == module and doc["model"] == VERSION and
+    require(doc["node"] == node and doc["module"] == module and doc["model"] in (VERSION, CURRENT_VERSION) and
             doc["validated"] is False and doc["patient_specific"] is False and module in MECHANISMS,
             "PHYSIOLOGY_PROJECTION_MISMATCH", 503)
     mechanism, src = MECHANISMS[module]
     require(doc["mechanism"] == mechanism and doc["sources"] == list(src), "PHYSIOLOGY_PROJECTION_MISMATCH", 503)
     expected = reference(doc["profile"]).get(module, {}) if doc["stage"] == "adult" else {}
+    status = "reference-equations" if expected else "mechanism-only"
+    if doc["model"] == CURRENT_VERSION:
+        dev = doc["development_inputs"]
+        if organ is not None:
+            from .temporal_twin_organs import organ_node
+            level, gain = organ_node(organ)
+            require(dev["level"] == level and dev["gain"] == gain and inputs is not None
+                    and dev["signal"] == round(inputs[-1], 9), "PHYSIOLOGY_PROJECTION_MISMATCH", 503)
+        status = "reference-equations" if expected else "development-equations"
+        expected = {**expected, **educational.quantities(module, doc["stage"], dev)}
     require((doc["stage"] == "adult" or doc["profile"] is None) and doc["quantities"] == expected and
-            doc["status"] == ("reference-equations" if expected else "mechanism-only"), "PHYSIOLOGY_PROJECTION_MISMATCH", 503)
+            doc["status"] == status, "PHYSIOLOGY_PROJECTION_MISMATCH", 503)

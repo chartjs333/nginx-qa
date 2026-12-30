@@ -36,17 +36,51 @@ text, personal identities or clinical advice.
 | Psychiatrie.pdf | 63 | Nervous system context; no psychiatric inference |
 | Verdauungsorgane26.pdf | 59 | Digestion, absorption and portal nutrients |
 
-The 17 existing module types are retained. Ten adult modules have numerical
-reference quantities; the other six persistent adult types (genome,
-cellular, neural, sensory, immune, reproductive) have qualitative mechanism
-descriptions, as does the temporary placenta. Earlier stages use only
-qualitative stage-aware mechanisms. The graph's placental versus pulmonary
-labels represent curriculum topology, not a fetal circulation solver; early
-embryonic exchange and transitional physiology are not quantified. No adult
-coefficients are extrapolated to embryos or children. Generic graphs have
-no inferred age or physiological rates. All reports state validated=false
-and patient_specific=false. The original dimensionless simulation is
-retained for backward compatibility and explicitly marked as such.
+## Versioned calculation
+
+New course scenarios use `physiology-education-v2`. All 17 existing
+module types now have numerical **dimensionless teaching indices** at
+each stage in which they exist (16 at adulthood; placenta is retired).
+The previous `physiology-reference-v1` report, including its ten adult
+physical-quantity modules and qualitative early-stage mechanisms, remains
+supported byte-for-byte for already-created scenarios and their native
+proofs. Generic graphs retain v1 and do not infer age or physiological rates.
+
+The v2 course coefficient from 0.10 to 1.00 is an illustrative course-position
+parameter, **not a biological maturation curve**. Each module receives its
+synthetic level, gain and preceding-step upstream signal; its base response
+is `x = course_scale * ((1-gain)*level + gain*signal)`. Local workers
+independently recompute their scoped inputs and quantities; native
+Build and two Review roles verify the committed report. The following
+normalized equations are original educational illustrations of mechanisms
+in the source catalog, not derived numerical age constants:
+
+- Genome and cell: expression, growth and activity indices; not gene or cell counts.
+- Placenta, blood and circulation: bounded exchange and transport; prenatal
+  air ventilation = 0, respiratory activation after birth; no fetal circulation solver.
+- Kidney: filtration, returned fraction and outflow balance; liver: storage
+  and release; digestion: absorbed and remaining hypothetical fraction.
+- Endocrine, neural and sensory: bounded negative feedback, signal processing
+  and transduction. Reproductive regulation is inactive before the teen stage.
+- Skin, muscle and skeleton: barrier/exchange, contraction and support indices.
+- Immune: two illustrative filters and remaining fraction, informed by the
+  immunology and infection sources; not pathogen load or disease prediction.
+  Psychiatry contributes nervous-system context only, not psychiatric diagnosis.
+
+All reports declare `validated=false` and `patient_specific=false`. The
+physical reference laboratory below stays unchanged for adulthood and is
+not extrapolated to children. Source IDs and original PDF page ranges remain
+attached to each mechanism in the code. These 18 sources support a mechanism
+crosswalk, not a complete clinical or physiological calibration. A clinically
+validated model would need independently sourced data, explicit age-dependent
+equations, uncertainty analyses and expert validation.
+
+In the local LLM appliance a player may authorize an AI-authored correction:
+the configured Build model selects one finite candidate (level or gain ±0.10
+within [0,1]); the proposal follows the already-existing native scenario
+workflow and two independent Review role identities. The original snapshot
+cannot be changed. No arbitrary generated code, clinical prescription,
+unreviewed result or modification of real observations is permitted.
 
 ## Mathematical reference laboratory
 

@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -25,7 +26,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-from nginx_qa.temporal_twin import Store, TwinError, canonical, decode, digest, instant, now, require, sha
+from nginx_qa.temporal_twin import Store, TwinError, canonical, decode, digest, instant, now, require, sha, exact, key, name
 from nginx_qa.temporal_twin_game import Game
 from nginx_qa.temporal_twin_http import Policy, create_app, policy_loader
 from nginx_qa.temporal_twin_native import TASK, RESULT, PHYSIOLOGY_RESULT, MANIFEST
@@ -46,7 +47,7 @@ WORKFLOW = {"nodes": {}, "outcomes": {}}
 # leaving ample room for the model template and structured output.
 MAX_MODEL_REQUEST = 24576
 MAX_MODEL_RESPONSE = 1048576
-MODEL_REVIEW_CONTRACT = "synthetic-review-v3"
+MODEL_REVIEW_CONTRACT = "synthetic-review-v4"
 MODEL_REASONS = ("CONSISTENT", "STAGE_MISMATCH", "GRAPH_MISMATCH",
                  "CALCULATION_MISMATCH", "SCOPE_MISMATCH", "INSUFFICIENT_EVIDENCE")
 PG_SCHEMA = "managed_local_twin"
@@ -184,6 +185,7 @@ def prepare(state, pg_secret, source=None, *, uid=None, gid=None):
     once to a separate secret volume; mismatches fail closed.
     """
     make_private_dir(state); make_private_dir(pg_secret.parent)
+    need(not (state/RESTORE_MARKER).exists(), "LOCAL_RESTORE_INCOMPLETE")
     # Only postgres and bootstrap mount this separate secret volume.
     pg_secret.parent.chmod(0o755)
     state.chmod(0o700)
@@ -375,7 +377,7 @@ class DecisionEngine:
         # Git history, patient observations or provider-supplied instructions.
         checks={
             "build":"Check that the reference report fulfils the task's requested stage and scope.",
-            "review-a":"Check numerical equations, units and conservation when the task requests the adult reference lab. Otherwise check the qualitative mechanism-only scope.",
+            "review-a":"Check numerical equations, units and conservation when the task requests the adult reference lab. For development-reference-lab, check bounded dimensionless teaching indices; mechanism-only is the legacy scope.",
             "review-b":"Check stage, module IDs, link endpoints and educational scope against the task graph."}
         schema={"type":"object","properties":{
                     "decision":{"type":"string","enum":["APPROVE","REJECT"]},
@@ -394,6 +396,7 @@ class DecisionEngine:
             "not differences in annotation labels. "
             "validated=false and patient_specific=false are correct safety labels. "
             "Mechanism-only scope: profile=null and empty quantities are expected; "
+            "development-reference-lab scope: profile=null and dimensionless indices are expected. Before birth air ventilation index is zero. "
             "adult-reference-lab scope: check fictional input arithmetic, not clinical ranges. "
             "An older task without physiology_challenge intentionally has no report. "
             +checks[role]+" Review the supplied facts and mechanism details. "
@@ -433,6 +436,85 @@ class DecisionEngine:
         return {"decision":decision["decision"],"mode":"llm","model":self.models[role],
                 "response_sha256":hashlib.sha256(raw).hexdigest(),"reason":decision["reason"],
                 "request_sha256":hashlib.sha256(body).hexdigest(),"contract":MODEL_REVIEW_CONTRACT}
+
+
+def author_candidates(params):
+    """A finite, safe design space; the model selects a new synthetic setting."""
+    from nginx_qa.temporal_twin_organs import fraction
+    choices=[]
+    for prop in ("level","gain"):
+        old=fraction(params[prop])
+        for delta in (-.10,.10):
+            new=round(min(1,max(0,old+delta)),9)
+            if new!=old:choices.append({prop:new})
+    return choices
+
+
+def model_author(engine, stage, module, params, options):
+    need(engine.mode=="llm","LOCAL_AUTHOR_REQUIRES_LLM")
+    schema={"type":"object","properties":{"choice":{"type":"integer","enum":list(range(len(options)))}},
+            "required":["choice"],"additionalProperties":False}
+    body=json.dumps({"model":engine.models["build"],"stream":False,"format":schema,
+        "options":{"temperature":0,"num_predict":32,"num_ctx":4096},
+        "messages":[{"role":"system","content":"You are a synthetic game model author. Select one safe parameter change to explore the model response. Level and gain are fictional indices, not medical quantities. Do not claim an improvement or issue instructions. Return only the chosen candidate number from the supplied options."},
+                    {"role":"user","content":canonical({"stage":stage,"module":module,"current":params,
+                        "options":[{"choice":i,"patch":p} for i,p in enumerate(options)]})}]},
+        sort_keys=True,separators=(",",":"),allow_nan=False).encode()
+    request=urllib.request.Request("http://llm:11434/api/chat",data=body,method="POST",headers={"Content-Type":"application/json"})
+    try:
+        with engine.opener.open(request,timeout=180) as f:raw=f.read(MAX_MODEL_RESPONSE+1)
+        need(len(raw)<=MAX_MODEL_RESPONSE,"LOCAL_LLM_RESPONSE_LIMIT")
+        reply=decode(raw,MAX_MODEL_RESPONSE)
+        need(reply.get("done") is True and reply.get("model")==engine.models["build"],"LOCAL_LLM_MODEL_MISMATCH")
+        decision=decode(reply["message"]["content"],4096)
+        need(isinstance(decision,dict) and set(decision)=={"choice"} and type(decision["choice"]) is int
+             and 0<=decision["choice"]<len(options),"LOCAL_AUTHOR_INVALID_CHOICE")
+    except (urllib.error.URLError,OSError,TimeoutError):
+        raise LocalError("LOCAL_LLM_UNAVAILABLE") from None
+    except (TwinError,KeyError,TypeError,ValueError,AttributeError):
+        raise LocalError("LOCAL_LLM_INVALID_RESPONSE") from None
+    return {"choice":decision["choice"],"model":engine.models["build"],"contract":"synthetic-author-v1",
+            "request_sha256":hashlib.sha256(body).hexdigest(),"response_sha256":hashlib.sha256(raw).hexdigest()}
+
+
+def author_correction(runtime, actor, body):
+    """Author a player-authorized scenario, never an approval or observation."""
+    from nginx_qa.temporal_twin_development import document
+    from nginx_qa.temporal_twin_game import MAX_SCENARIOS
+    exact(body,("request_id","base","node"))
+    request,base,node=key(body["request_id"]),sha(body["base"]),name(body["node"])
+    need(runtime.engine.mode=="llm","LOCAL_AUTHOR_REQUIRES_LLM")
+    need(runtime.consent(TWIN,actor),"LOCAL_AUTHOR_CONSENT_REQUIRED")
+    snap=runtime.game.store.snapshot(TWIN,base)
+    stage=runtime.game.development_info(TWIN,base)["current"]
+    need(stage is not None and snap["mode"] in ("observed","simulation") and node in snap["graph"]["nodes"],
+         "LOCAL_AUTHOR_STAGE_REQUIRED")
+    graph=document(snap["graph"])
+    target=next(n for n in graph["nodes"] if n["id"]==node)
+    options=author_candidates(target["params"])
+    binding={"actor_sha256":fingerprint(actor),"base":base,"node":node,"request_sha256":fingerprint(request),
+             "model":runtime.engine.models["build"],"options":options}
+    path=runtime.audit/(fingerprint(actor+"|author|"+request)+"-author.json")
+    if path.exists():
+        record=read_json(path)
+        need(record["binding"]==binding,"LOCAL_AUTHOR_REQUEST_CONFLICT")
+        receipt=record["receipt"]
+    else:
+        need(len(runtime.game.list(TWIN))<MAX_SCENARIOS and len(list(runtime.audit.glob("*-author.json")))<MAX_SCENARIOS,
+             "LOCAL_AUTHOR_QUOTA")
+        receipt=model_author(runtime.engine,stage["id"],target["module"],target["params"],options)
+        write_json(path,{"binding":binding,"receipt":receipt})
+    need(type(receipt["choice"]) is int and 0<=receipt["choice"]<len(options)
+         and receipt["model"]==runtime.engine.models["build"],"LOCAL_AUTHOR_INVALID_CHOICE")
+    need(runtime.consent(TWIN,actor),"LOCAL_AUTHOR_CONSENT_REQUIRED")
+    patch=options[receipt["choice"]]
+    target["params"]={**target["params"],**patch}
+    # The exact authored proposal is submitted through the existing scenario
+    # registry; the native scheduler and both reviews still have to certify it.
+    row=runtime.game.propose(TWIN,actor,{"request_id":"ai-"+fingerprint(actor+"|"+request),"base":base,
+                 "time":snap["time"],"graph":graph,"parent":snap["change"].get("scenario")})
+    return {"scenario":row["id"],"status":row["status"],"node":node,"patch":patch,
+            "receipt":receipt}
 
 
 def check_calculation(task, expected):
@@ -647,6 +729,7 @@ class LocalRuntime:
 
 def serve(state,mode):
     import uvicorn
+    need(not (state/RESTORE_MARKER).exists(), "LOCAL_RESTORE_INCOMPLETE")
     engine=DecisionEngine(mode)
     runtime=LocalRuntime(state,engine)
     stop=threading.Event()
@@ -673,6 +756,23 @@ def serve(state,mode):
     @app.get("/local-runtime/status")
     async def runtime_status():
         return dict(status)
+    from fastapi import Request
+    from nginx_qa.temporal_twin_http import request_body
+    import asyncio
+    author_lock=threading.Lock()
+    # Annotation is evaluated by FastAPI with module globals; use the
+    # imported Request in globals rather than an unresolved local alias.
+    async def author_route(request):
+        actor,_=runtime.policy().authenticate(request.headers.get("authorization"),TWIN,{"player"})
+        body=await request_body(request)
+        def perform():
+            if not author_lock.acquire(blocking=False):raise TwinError("LOCAL_AUTHOR_BUSY",409)
+            try:return author_correction(runtime,actor,body)
+            except LocalError as exc:raise TwinError(str(exc),409) from None
+            finally:author_lock.release()
+        return await asyncio.to_thread(perform)
+    author_route.__annotations__["request"]=Request
+    app.post("/local-runtime/author")(author_route)
     thread=threading.Thread(target=loop,daemon=True)
     # A single appliance process may serve the SQLite game and its bridge.
     with runtime.store.cluster.try_lock("local-twin-appliance") as acquired:
@@ -682,6 +782,202 @@ def serve(state,mode):
             uvicorn.run(app,host="0.0.0.0",port=8085,access_log=False,log_level="warning")
         finally:
             stop.set(); thread.join(200)
+
+
+# Local backup archive is a trusted, private, offline authority snapshot.
+BACKUP_ROOTS = frozenset(("game", "config", "tasks.git", "template-commit", "artifacts", "decisions"))
+RESTORE_MARKER = ".restore-pending"
+RESTORE_DUMP = ".restore-postgres.dump"
+MAX_RESTORE_BYTES = 4 * 1024**3
+MAX_RESTORE_FILES = 25000
+
+
+def restored_file_inventory(root):
+    from nginx_qa.managed_runtime_v3 import file_digest
+    result = {}
+    for name in sorted(BACKUP_ROOTS | {"managed-postgres.dump"}):
+        candidate = root/name
+        if not candidate.exists():
+            continue
+        items = [candidate] if candidate.is_file() else candidate.rglob("*")
+        for path in items:
+            need(not path.is_symlink(), "LOCAL_BACKUP_UNSAFE_MEMBER")
+            if path.is_dir():
+                continue
+            need(path.is_file(), "LOCAL_BACKUP_UNSAFE_MEMBER")
+            result[path.relative_to(root).as_posix()] = {"bytes": path.stat().st_size,
+                                                          "sha256": file_digest(path)}
+    need(len(result)<=MAX_RESTORE_FILES and sum(x["bytes"] for x in result.values())<=MAX_RESTORE_BYTES,
+         "LOCAL_BACKUP_LIMIT")
+    return result
+
+
+def unpack_backup(archive, target, *, allow_legacy=False):
+    """No tar.extract, links, device nodes, aliases or path traversal.
+
+    The user must select a trusted private backup. The v2 inventory detects
+    accidental file/dump corruption, not a malicious publisher's signature.
+    """
+    import shutil
+    from pathlib import PurePosixPath
+    seen = set()
+    size = 0
+    with tarfile.open(archive, "r|gz") as tar:
+        for member in tar:
+            name = member.name
+            path = PurePosixPath(name)
+            need(not path.is_absolute() and path.as_posix()==name and
+                 not any(x in ("", ".", "..") for x in path.parts) and
+                 not any(c in name for c in ("\\", "\x00", ":")) and len(name)<=512 and
+                 len(path.parts)<=16 and name not in seen and path.parts and
+                 path.parts[0] in BACKUP_ROOTS | {"managed-postgres.dump", "backup-manifest.json"},
+                 "LOCAL_BACKUP_UNSAFE_MEMBER")
+            need(path.parts[0] not in ("managed-postgres.dump", "backup-manifest.json", "template-commit")
+                 or (len(path.parts)==1 and member.isfile()), "LOCAL_BACKUP_UNSAFE_MEMBER")
+            need(member.isfile() or member.isdir(), "LOCAL_BACKUP_UNSAFE_MEMBER")
+            seen.add(name)
+            size += member.size
+            need(len(seen)<=MAX_RESTORE_FILES and 0<=member.size<=MAX_RESTORE_BYTES
+                 and size<=MAX_RESTORE_BYTES, "LOCAL_BACKUP_LIMIT")
+            dest = target.joinpath(*path.parts)
+            if member.isdir():
+                make_private_dir(dest)
+            else:
+                make_private_dir(dest.parent)
+                with tar.extractfile(member) as source, dest.open("xb") as f:
+                    shutil.copyfileobj(source,f,1024*1024)
+                    f.flush();os.fsync(f.fileno())
+                dest.chmod(0o600)
+                need(dest.stat().st_size==member.size,"LOCAL_BACKUP_TRUNCATED")
+    manifest_path=target/"backup-manifest.json"
+    if manifest_path.exists():
+        manifest=decode(read_private(manifest_path,8*1024*1024),8*1024*1024)
+        need(set(manifest)=={"format","mode","models","files"} and manifest["format"]==2
+             and manifest["mode"] in ("reference","llm")
+             and set(manifest["models"])=={"build","review-a","review-b"}
+             and all(m in MODELS for m in manifest["models"].values())
+             and manifest["files"]==restored_file_inventory(target),"LOCAL_BACKUP_INTEGRITY")
+    else:
+        need(allow_legacy,"LOCAL_LEGACY_BACKUP_CONFIRM_REQUIRED")
+        manifest=None
+    need(all((target/name).exists() for name in BACKUP_ROOTS-{"decisions"}) and
+         (target/"managed-postgres.dump").is_file() and
+         (target/"managed-postgres.dump").stat().st_size>0,"LOCAL_BACKUP_INCOMPLETE")
+    return manifest
+
+
+def validate_restored_files(root):
+    from nginx_qa.managed_runtime_v3 import file_digest
+    from nginx_qa.managed_git_safety import git
+    game=root/"game"
+    with closing(sqlite3.connect((game/"authority.sqlite").absolute().as_uri()+"?mode=ro",uri=True)) as c:
+        need(c.execute("PRAGMA integrity_check").fetchall()==[("ok",)]
+             and c.execute("PRAGMA foreign_key_check").fetchone() is None,"LOCAL_BACKUP_GAME_INTEGRITY")
+    store=game_store(game); store.ready(); Game(store).ready()
+    need(store.head(TWIN,"actual")["mode"]=="observed","LOCAL_BACKUP_GAME_INTEGRITY")
+    policy=read_json(game/"policy.json"); Policy(policy)
+    need(set(policy["actors"])=={"player","source","admin"},"LOCAL_BACKUP_POLICY_INVALID")
+    for role, item in policy["actors"].items():
+        need(item["role"]==role and item["twins"]==[TWIN]
+             and item["sha256"]==fingerprint(token_in(game,role)),"LOCAL_BACKUP_POLICY_INVALID")
+    config=root/"config"
+    value=read_private(config/"dsn",512).decode("ascii")
+    match=re.fullmatch(r"postgresql://twin:([0-9a-f]{64})@database:5432/twin\?sslmode=disable",value)
+    need(match is not None,"LOCAL_BACKUP_DB_SECRET_INVALID")
+    ident=str(uuid.UUID(read_private(config/"authority-id",128).decode("ascii")))
+    need(read_private(root/"artifacts"/".cluster-authority",128).decode("ascii").strip()==ident,
+         "LOCAL_BACKUP_AUTHORITY_MISMATCH")
+    roles=read_json(config/"role-tokens.json")
+    need(set(roles)==set(PHONES.values()) and all(re.fullmatch(r"[0-9a-f]{64}",v) for v in roles.values())
+         and len(set(roles.values()))==len(PHONES)
+         and re.fullmatch(r"[0-9a-f]{64}",read_private(config/"operator-token",128).decode("ascii")),
+         "LOCAL_BACKUP_ROLE_INVALID")
+    # The archive must be a trusted private copy. Do not allow restored Git
+    # hooks, external alternates, or include directives to become executable.
+    repo=root/"tasks.git"
+    need(not (repo/"objects"/"info"/"alternates").exists()
+         and not (repo/"objects"/"info"/"http-alternates").exists()
+         and not any(p.is_file() for p in (repo/"hooks").glob("*"))
+         and re.fullmatch(r"\[core\]\s*repositoryformatversion\s*=\s*0\s*filemode\s*=\s*(true|false)\s*bare\s*=\s*true\s*",read_private(repo/"config",4096).decode("ascii"),re.I),
+         "LOCAL_BACKUP_GIT_CONFIG_INVALID")
+    task_repository(root)
+    git(repo,"fsck","--full","--no-reflogs")
+    for p in (root/"artifacts").glob("*.bundle"):
+        need(re.fullmatch(r"[0-9a-f]{64}",p.stem) and file_digest(p)==p.stem,
+             "LOCAL_BACKUP_ARTIFACT_INTEGRITY")
+    return match[1]
+
+
+def restore_state(state, pg_secret, archive, mode, *, allow_legacy=False, uid=None, gid=None):
+    make_private_dir(state);make_private_dir(pg_secret.parent)
+    need(not any(state.iterdir()) and not any(pg_secret.parent.iterdir()),"LOCAL_RESTORE_DESTINATION_NOT_EMPTY")
+    state.chmod(0o700);pg_secret.parent.chmod(0o755)
+    with tempfile.TemporaryDirectory(prefix="restore-",dir=state) as tmp:
+        stage=Path(tmp)
+        manifest=unpack_backup(archive,stage,allow_legacy=allow_legacy)
+        if manifest:
+            need(manifest["mode"]==mode and manifest["models"]==model_config(),"LOCAL_BACKUP_MODE_MISMATCH")
+        password=validate_restored_files(stage)
+        # Mark before publishing any child: normal start/prepare must refuse a
+        # partially restored authority even if the process is interrupted.
+        write_json(state/RESTORE_MARKER,{"mode":mode,"models":model_config()})
+        private_write(pg_secret,password);pg_secret.chmod(0o444)
+        owner_tree(stage,uid,gid)
+        for name in sorted(BACKUP_ROOTS):
+            p=stage/name
+            if p.exists():p.rename(state/name)
+        (stage/"managed-postgres.dump").rename(state/RESTORE_DUMP)
+        if uid is not None:
+            os.chown(state,uid,gid);os.chown(state/RESTORE_MARKER,uid,gid)
+
+
+def restore_database(state,mode):
+    import subprocess
+    from nginx_qa.managed_v3_cluster_db import Authority
+    from nginx_qa.managed_runtime_v3 import file_digest, validate_state
+    from nginx_qa.managed_v3_cluster_transfer import revoke
+    need(read_json(state/RESTORE_MARKER)=={"mode":mode,"models":model_config()},"LOCAL_BACKUP_MODE_MISMATCH")
+    password=validate_restored_files(state)
+    authority=Authority({"schema":PG_SCHEMA,"authority":read_private(state/"config"/"authority-id",128).decode("ascii"),
+                         "dsn_file":str(state/"config"/"dsn")})
+    with authority.raw() as c:
+        need(c.execute("SELECT 1 FROM pg_namespace WHERE nspname=%s",(PG_SCHEMA,)).fetchone() is None,
+             "LOCAL_RESTORE_DB_NOT_EMPTY")
+        need(c.execute("SELECT 1 FROM pg_tables WHERE schemaname='public' LIMIT 1").fetchone() is None,
+             "LOCAL_RESTORE_DB_NOT_EMPTY")
+    subprocess.run(["/opt/pg-tools/bin/pg_restore","-h","database","-U","twin","-d","twin",
+                    "--single-transaction","--exit-on-error","--no-owner","--no-privileges",str(state/RESTORE_DUMP)],
+                   env={**os.environ,"PGPASSWORD":password,"LD_LIBRARY_PATH":"/opt/pg-tools/lib"},
+                   check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=900)
+    runtime=LocalRuntime(state,DecisionEngine(mode))
+    # Reuse native validation and revoke transient sequential grants; do not
+    # resurrect any external execution capability from the offline snapshot.
+    with runtime.store.cluster.try_lock("local-twin-appliance") as acquired:
+        need(acquired,"LOCAL_RUNTIME_ALREADY_ACTIVE")
+        with runtime.store.connect() as c:
+            revoke(c)
+            needed=set()
+            for row in c.execute("SELECT state_json FROM sprints"):
+                s=validate_state(json.loads(row[0]))
+                needed.update(w["artifact"] for w in s["workspaces"] if w["artifact"])
+                needed.update(r["artifact"] for r in s.get("source_artifacts",[]))
+            for query in ("SELECT artifact FROM v3_results","SELECT artifact FROM v3_agent_staged","SELECT artifact FROM v3_publications"):
+                needed.update(row[0] for row in c.execute(query))
+            for row in c.execute("SELECT body FROM v3_workflows"):
+                domain=json.loads(row[0])
+                needed.update(r["artifact"] for r in domain.get("source_artifacts",[]))
+                for gate in domain.get("merge_gates",[]):
+                    if gate.get("artifact"):needed.add(gate["artifact"])
+                    needed.update(r["artifact"] for k in ("ai_proposals","repair_history") for r in gate.get(k,[]) if r.get("artifact"))
+                needed.update(i["artifact"] for i in domain.get("integrations",[]) if i.get("artifact"))
+            for ident in needed:
+                path=state/"artifacts"/(sha(ident)+".bundle")
+                need(path.is_file() and file_digest(path)==ident,"LOCAL_BACKUP_ARTIFACT_INTEGRITY")
+        for row in runtime.game.list(TWIN):
+            if row["binding"]:
+                runtime.store.state(PROJECT,row["binding"]["sprint"])
+        (state/RESTORE_DUMP).unlink()
+        (state/RESTORE_MARKER).unlink()
 
 
 def backup(state):
@@ -703,7 +999,15 @@ def backup(state):
             env={**os.environ,"PGPASSWORD":password,"LD_LIBRARY_PATH":"/opt/pg-tools/lib"}
             subprocess.run(["/opt/pg-tools/bin/pg_dump","-h","database","-U","twin","-d","twin","-Fc","-f",str(dump)],
                            env=env,check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=900)
+            from nginx_qa.managed_runtime_v3 import file_digest
+            inventory=restored_file_inventory(state)
+            inventory["managed-postgres.dump"]={"bytes":dump.stat().st_size,"sha256":file_digest(dump)}
+            need(sum(x["bytes"] for x in inventory.values())<=MAX_RESTORE_BYTES,"LOCAL_BACKUP_LIMIT")
+            manifest_path=Path(tmp)/"backup-manifest.json"
+            private_write(manifest_path,canonical({"format":2,"mode":os.environ.get("TWIN_AGENT_MODE","reference"),
+                "models":model_config(),"files":inventory},8*1024*1024))
             with tarfile.open(fileobj=sys.stdout.buffer,mode="w|gz") as tar:
+                tar.add(manifest_path,arcname="backup-manifest.json")
                 tar.add(dump,arcname="managed-postgres.dump")
                 for name in ("game","config","tasks.git","template-commit","artifacts","decisions"):
                     p=state/name
@@ -713,8 +1017,10 @@ def backup(state):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command",choices=("prepare","serve","token","backup"))
+    parser.add_argument("command",choices=("prepare","serve","token","backup","restore-state","restore-db"))
     parser.add_argument("--import-game",type=Path)
+    parser.add_argument("--archive",type=Path)
+    parser.add_argument("--trusted-legacy-backup",action="store_true")
     parser.add_argument("--role",choices=("player","source","admin"),default="player")
     parser.add_argument("--mode",choices=("reference","llm"),default=os.environ.get("TWIN_AGENT_MODE","reference"))
     args=parser.parse_args()
@@ -723,8 +1029,12 @@ def main():
             prepare(STATE,PG_SECRET,args.import_game,uid=10001,gid=10001)
         elif args.command=="serve":serve(STATE,args.mode)
         elif args.command=="token":print(token_in(STATE/"game",args.role))
+        elif args.command=="restore-state":
+            need(args.archive is not None,"LOCAL_BACKUP_REQUIRED")
+            restore_state(STATE,PG_SECRET,args.archive,args.mode,allow_legacy=args.trusted_legacy_backup,uid=10001,gid=10001)
+        elif args.command=="restore-db":restore_database(STATE,args.mode)
         else:backup(STATE)
-    except (LocalError,TwinError,ValueError,OSError,RuntimeError,KeyError) as exc:
+    except (LocalError,TwinError,ValueError,OSError,RuntimeError,KeyError,tarfile.TarError,subprocess.SubprocessError) as exc:
         parser.exit(1,"Local Twin: "+(str(exc) if isinstance(exc,LocalError) else "LOCAL_CONFIGURATION_OR_AUTHORITY_ERROR")+"\n")
 
 

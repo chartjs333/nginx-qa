@@ -58,8 +58,9 @@ enough memory are required. The model runs on CPU by default. No OpenAI API
 key is needed. The model is an advisory decision maker over a validated
 reference calculation, not a general autonomous code-writing agent.
 For a **new configuration**, the selected LLM is `llama3.2:3b` for all
-three roles. It passed the first real native transition in the previous
-qualification; the full life course is not yet qualified. Existing saved
+three roles. It passed the nine-transition real native life course at the previous
+qualified commit `c7088ef`; the expanded v2 and recovery gates qualify
+this revision independently. Existing saved
 model choices are retained. To explicitly select Llama for an existing
 configuration, first stop, and only if no active scenario is pinned:
 `START_AI.bat --build-model llama3.2:3b --review-a-model llama3.2:3b --review-b-model llama3.2:3b`.
@@ -68,8 +69,8 @@ not currently qualified (see below).
 Default uses the same model in three separate requests: separate role identity
 is not independent model provenance. Only a bounded structured APPROVE/REJECT
 with an enumerated reason is accepted; model output is never executed. Approval refers only to consistency
-with the fictional task. Before adulthood, qualitative mechanisms with empty
-quantities are intentional. The `validated: false` flag is a clinical
+with the fictional task. New course snapshots have v2 dimensionless teaching indices at all stages;
+legacy v1 snapshots retain their exact original report, including qualitative early stages. The `validated: false` flag is a clinical
 limitation, not a failed engineering calculation. If a model is offline or
 invalid, the scenario waits rather than auto-approving. An explicit builder
 refusal (`LOCAL_BUILDER_DECLINED`) is durable: restart replays the refusal,
@@ -101,16 +102,45 @@ HA cluster or medically validated digital twin.
 `BACKUP.bat` stops the sole writer, captures game, Git, artifact and decision
 state plus a PostgreSQL dump, and resumes the previously running service.
 The archive includes private credentials (including DSN), so protect it and
-do not upload it publicly. Restoration currently requires operator-led
-reconstruction of the matching authority/volumes; no automatic restore or
-unverified migration is provided.
+do not upload it publicly. New format-2 archives include exact SHA-256
+inventory, mode and role model configuration. Hashes detect damage, not
+maliciously replaced archives: use only a trusted private backup.
+
+To restore onto fresh, separate volumes (the running source is never overwritten):
+
+```bat
+RESTORE.bat --instance recovered --port 8086 --archive "C:\private\backup.tar.gz" --confirm-empty
+START.bat --instance recovered
+STATUS.bat --instance recovered
+```
+
+Linux/macOS: `python3 -m tools.local_twin_launcher restore --instance recovered --port 8086 --archive /private/backup.tar.gz --confirm-empty`.
+For legacy archives lacking an inventory, explicitly supply
+`--trusted-legacy-backup` and the original mode/model configuration.
+The restorer verifies file paths, hashes, database and policy consistency,
+Git repository and artifact identities before starting. A pending marker
+prevents a half-restored appliance from serving. A failed restore preserves
+the source and destination for investigation; choose a fresh instance to
+retry, never delete the original volumes automatically. Native Runtime
+process loss is handled by Docker restart and the existing authority
+reconciliation; full disk/volume loss requires an offline trusted backup.
+
+With LLM enabled, choose an existing model in the Organism view and use
+**Поручить ИИ изменение модели**. The model authors a bounded synthetic
+parameter correction and logs the request/response fingerprints; Build
+and both Review roles still verify it before publication. Reference mode
+never offers or emulates this operation. This is a distinct reviewed
+experiment, not unrestricted generated code.
 
 Test gates: machine-portable installer contract tests; a disposable Compose
 qualification on Linux (existing progress import, Chromium development
-through nine reviewed transitions, both phone reviewers, restart and backup);
+through nine reviewed transitions, both phone reviewers, actual process kill
+and automatic restart, backup and recovery into fresh isolated volumes);
 normal full regression and security workflows. The Temporal Twin push workflow
 now requires all nine transitions in both reference mode and the default
 LLM mode, with explicit receipts for each of the three calls per stage.
+The full LLM qualification additionally exercises a real authored parameter
+correction through the browser and the same verified native pipeline.
 Manual dispatch with `real_local_llm=true` runs the same gates.
 The previous one-transition real model qualification ([run 52680131888](https://github.com/chartjs333/nginx-qa/actions/runs/52680131888))
 passed for Llama 3.2 (three actual response hashes and two native reviews);

@@ -134,6 +134,50 @@ class PhysiologyTests(unittest.TestCase):
         with self.assertRaises(TwinError):check_local(changed,"heart","heart")
         with self.assertRaises(TwinError):check_local(local,"lung","lung")
 
+    def test_versioned_development_all_nodes_and_local_inputs(self):
+        from nginx_qa.temporal_twin_physiology import CURRENT_VERSION, VERSION
+        from nginx_qa.temporal_twin_organs import model_projection
+        for i, spec in enumerate(STAGES):
+            stage=spec[0]; doc=stage_document(i); state=organ_graph(doc,TIME)
+            old=evaluate(state,stage); new=evaluate(state,stage,version=CURRENT_VERSION)
+            self.assertEqual(challenge(old)["model"],VERSION)
+            self.assertEqual(challenge(new)["model"],CURRENT_VERSION)
+            self.assertFalse(new["validated"]); self.assertFalse(new["patient_specific"])
+            self.assertEqual(set(new["nodes"]),set(state["nodes"]))
+            for node, info in new["nodes"].items():
+                self.assertTrue(info["quantities"])
+                local=local_report(new,node)
+                check_local(local,node,node,organ=state["nodes"][node],inputs=model_projection(state,node)["inputs"])
+                changed=copy.deepcopy(local);changed["development_inputs"]["signal"]=2
+                with self.assertRaises(TwinError):check_local(changed,node,node)
+                if i!=9:self.assertTrue(all(x["unit"]=="1" for x in info["quantities"].values()))
+            self.assertEqual(calculate({"graph":doc,"development":{"stage":stage},"physiology_challenge":challenge(new)}),new)
+            self.assertEqual(calculate({"graph":doc,"development":{"stage":stage},"physiology_challenge":challenge(old)}),old)
+            if "lung" in new["nodes"] and i<5:
+                self.assertEqual(value({n:v["quantities"] for n,v in new["nodes"].items()},"lung","air_ventilation_index"),0)
+            if "kidney" in new["nodes"]:
+                q=new["nodes"]["kidney"]["quantities"]
+                self.assertAlmostEqual(q["filtration_index"]["value"],q["reabsorption_index"]["value"]+q["outflow_index"]["value"])
+            if "immune" in new["nodes"]:
+                q=new["nodes"]["immune"]["quantities"]
+                self.assertAlmostEqual(sum(q[k]["value"] for k in ("innate_filter_index","adaptive_filter_index","unfiltered_index")),1)
+        adult=evaluate(organ_graph(stage_document(9),TIME),"adult",version=CURRENT_VERSION)
+        self.assertEqual(adult["nodes"]["heart"]["quantities"]["cardiac_output"]["value"],5.04)
+        self.assertEqual(set(adult["nodes"]),MODELS-{"placenta"})
+
+    def test_development_corrections_recalculate_without_observations(self):
+        from nginx_qa.temporal_twin_physiology import CURRENT_VERSION
+        doc=stage_document(8);state=organ_graph(doc,TIME)
+        old=evaluate(state,"teen",version=CURRENT_VERSION)
+        new_doc=copy.deepcopy(doc);next(n for n in new_doc["nodes"] if n["id"]=="heart")["params"]["level"]=.9
+        new_state=organ_graph(new_doc,"2026-12-29T00:00:00.000000Z")
+        new_state["nodes"]["heart"]["metrics"]={"private-observation":{"value":99,"unit":"private"}}
+        new=evaluate(new_state,"teen",version=CURRENT_VERSION)
+        self.assertNotEqual(old["nodes"]["heart"]["quantities"],new["nodes"]["heart"]["quantities"])
+        self.assertNotIn("private-observation",canonical(new))
+        self.assertNotEqual(challenge(old),challenge(new))
+        with self.assertRaises(TwinError):evaluate(new_state,"teen",version="unknown-version")
+
     def test_live_driver_never_approves_and_checks_proof(self):
         adult_id="a"*64;original="b"*64;scenario="c"*64;result_id="d"*64;request_id="e"*64
         graph=organ_graph(stage_document(9),TIME)

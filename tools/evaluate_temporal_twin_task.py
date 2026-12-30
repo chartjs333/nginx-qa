@@ -17,7 +17,7 @@ def calculate(task):
     stage = task.get("development", {}).get("stage")
     require(spec["stage"] == stage, "PHYSIOLOGY_STAGE_MISMATCH")
     state = organ_graph(task["graph"], "2000-01-01T00:00:00.000000Z")
-    report = evaluate(state, stage, spec["profile"])
+    report = evaluate(state, stage, spec["profile"], version=spec["model"])
     require(challenge(report) == spec, "PHYSIOLOGY_CHALLENGE_MISMATCH", 409)
     return report
 

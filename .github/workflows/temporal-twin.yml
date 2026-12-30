@@ -91,7 +91,7 @@ jobs:
   local-appliance:
     name: Local installer and real game through native Runtime (${{ matrix.variant.label }})
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ matrix.variant.stages == 9 && matrix.variant.mode == 'llm' && 110 || 40 }}
+    timeout-minutes: ${{ matrix.variant.stages == 9 && matrix.variant.mode == 'llm' && 130 || 50 }}
     strategy:
       fail-fast: false
       matrix:
@@ -110,7 +110,7 @@ jobs:
       - run: python -m pip install -r requirements-dev.txt playwright==1.51.0
       - run: python -m playwright install --with-deps chromium
       - run: docker compose -f compose.twin.local.yaml --profile ai --profile setup config --quiet
-      - name: Exercise installer, browser, Git, independent phone reviews, restart and backup
+      - name: Exercise installer, browser, Git, phone reviews, abrupt restart, backup and fresh restore
         env:
           QA_MODE: ${{ matrix.variant.mode }}
           QA_MODEL: ${{ matrix.variant.model }}
@@ -130,7 +130,9 @@ jobs:
           if-no-files-found: ignore
       - name: Remove only this disposable CI project
         if: always()
-        run: docker compose -p nginxqa-twin-local -f compose.twin.local.yaml --profile setup --profile ai down --volumes --remove-orphans
+        run: |
+          docker compose -p nginxqa-twin-local-ci-restore -f compose.twin.local.yaml --profile setup --profile ai down --volumes --remove-orphans
+          docker compose -p nginxqa-twin-local -f compose.twin.local.yaml --profile setup --profile ai down --volumes --remove-orphans
 
   cluster:
     name: ${{ matrix.cluster }} temporal reconciliation and failover

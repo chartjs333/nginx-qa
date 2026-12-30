@@ -199,7 +199,8 @@ class Game:
         if meta is not None:
             proposal["development"] = meta
         stage = meta["stage"] if meta else None
-        proposal["physiology"] = physiology.evaluate(state, stage, body.get("physiology_profile"))
+        proposal["physiology"] = physiology.evaluate(state, stage, body.get("physiology_profile"),
+            version=physiology.CURRENT_VERSION if stage else physiology.VERSION)
         if stage is None and len(canonical(proposal)) > MAX_ARTIFACT:
             # New proposal, same-sized envelope as a legacy free graph.
             # The format marks the mandatory derived native challenge.
@@ -335,7 +336,8 @@ class Game:
                 stage = development.STAGES[context[1]][0] if context else None
                 # No numerical reference values for a legacy adult snapshot:
                 # the user must create a new reviewed experiment to get them.
-                report = physiology.evaluate(snap["graph"], stage if stage != "adult" else None)
+                report = physiology.evaluate(snap["graph"], stage if stage != "adult" else None,
+                    version=physiology.CURRENT_VERSION if stage and stage != "adult" else physiology.VERSION)
             data = physiology.local_report(report, node) if node is not None else report
             return {**data, "provenance": provenance}
 
@@ -402,7 +404,8 @@ class Game:
             calculated = simulate(state)
             previous_report = expected_physiology(proposal)
             if previous_report is not None:
-                updated = physiology.evaluate(state, meta["stage"] if meta else None, previous_report["profile"])
+                updated = physiology.evaluate(state, meta["stage"] if meta else None, previous_report["profile"],
+                                              version=previous_report["model"])
                 require(updated == previous_report, "PHYSIOLOGY_ARTIFACT_MISMATCH", 409)
                 calculated["physiology"] = updated
             # Older pending proposals have no physiology challenge and retain

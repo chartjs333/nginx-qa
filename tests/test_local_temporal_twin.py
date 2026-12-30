@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+import tarfile
 import unittest
 from unittest.mock import patch
 
@@ -126,13 +127,49 @@ class LocalApplianceTests(unittest.TestCase):
         mock.reply=canonical({**valid,"message":{"content":'{"decision":"APPROVE","command":"run"}'}}).encode()
         with self.assertRaisesRegex(LocalError,"LOCAL_LLM_INVALID_DECISION"):engine.decide("build",{}, {})
 
+    def test_model_author_creates_only_bounded_idempotent_native_proposal(self):
+        from tools.local_temporal_twin import author_correction
+        source=self.root/"source";init_game(source)
+        runtime=object.__new__(LocalRuntime);runtime.game=Game(game_store(source))
+        runtime.audit=self.root;runtime.consent=lambda twin,actor:True
+        snap=runtime.game.store.head(TWIN,"actual")
+        node=next(iter(snap["graph"]["nodes"]))
+        class Opener:
+            calls=0
+            reply='{"choice":0}'
+            def open(self,request,timeout):
+                self.calls+=1
+                return io.BytesIO(canonical({"done":True,"model":DEFAULT_MODEL,
+                    "message":{"content":self.reply}}).encode())
+        opener=Opener();runtime.engine=DecisionEngine("llm",opener=opener)
+        body={"request_id":"author-test","base":snap["id"],"node":node}
+        result=author_correction(runtime,"player",body)
+        self.assertEqual(result,author_correction(runtime,"player",body))
+        self.assertEqual(opener.calls,1)
+        self.assertEqual(result["status"],"pending")
+        self.assertEqual(len(result["patch"]),1)
+        key,value=next(iter(result["patch"].items()))
+        self.assertIn(key,("level","gain"))
+        self.assertLessEqual(abs(value-snap["graph"]["nodes"][node]["params"][key]),.10000001)
+        self.assertEqual(runtime.game.store.head(TWIN,"actual"),snap)
+        self.assertEqual(result["receipt"]["contract"],"synthetic-author-v1")
+        opener.reply='{"choice":999}'
+        with self.assertRaises(LocalError):
+            author_correction(runtime,"player",{**body,"request_id":"bad"})
+        runtime.consent=lambda twin,actor:False
+        with self.assertRaisesRegex(LocalError,"LOCAL_AUTHOR_CONSENT_REQUIRED"):
+            author_correction(runtime,"player",body)
+        runtime.engine=DecisionEngine("reference")
+        with self.assertRaisesRegex(LocalError,"LOCAL_AUTHOR_REQUIRES_LLM"):
+            author_correction(runtime,"player",body)
+
     def test_llm_contract_matches_real_first_transition(self):
         source=self.root/"old";init_game(source);g=Game(game_store(source))
         row=g.propose_development(TWIN,"player",{"request_id":"one","base":g.store.head(TWIN,"actual")["id"]})
         task=marker(g.get(TWIN,row["id"]));report=check_calculation(task,task)
-        self.assertEqual(report["scope"],"mechanism-only")
+        self.assertEqual(report["scope"],"development-reference-lab")
         self.assertFalse(report["validated"])
-        self.assertTrue(all(not n["quantities"] for n in report["nodes"].values()))
+        self.assertTrue(all(n["quantities"] for n in report["nodes"].values()))
         class Opener:
             def __init__(self):self.requests=[]
             def open(self,request,timeout):
@@ -185,14 +222,14 @@ class LocalApplianceTests(unittest.TestCase):
     def test_all_life_stage_prompts_fit_wire_budget(self):
         from nginx_qa.temporal_twin_development import STAGES, topology, COURSE
         from nginx_qa.temporal_twin_organs import organ_graph
-        from nginx_qa.temporal_twin_physiology import evaluate, challenge, PROFILES
+        from nginx_qa.temporal_twin_physiology import evaluate, challenge, PROFILES, CURRENT_VERSION
         from tools.local_temporal_twin import MAX_MODEL_REQUEST
         for index,(stage,*_) in enumerate(STAGES):
             nodes,links=topology(index)
             graph={"nodes":[{"id":i,"kind":"organ-model","module":i,"params":{"gain":.6,"level":.5}} for i in sorted(nodes)],
                    "edges":[{"from":a,"to":b,"relation":"signal"} for a,b in sorted(links)]}
             for profile in PROFILES if stage=="adult" else (None,):
-                report=evaluate(organ_graph(graph,"2000-01-01T00:00:00.000000Z"),stage,profile)
+                report=evaluate(organ_graph(graph,"2000-01-01T00:00:00.000000Z"),stage,profile,version=CURRENT_VERSION)
                 task={"graph":graph,"development":{"course":COURSE,"stage":stage,"transition":"advance"},
                       "physiology_challenge":challenge(report)}
                 for role in ("build","review-a","review-b"):
@@ -253,6 +290,67 @@ class LocalApplianceTests(unittest.TestCase):
             qualification_main()
         self.assertEqual(qualify.call_args.args[2:],
                          ("llm",1,{"BUILD":"qwen2.5-coder:3b","REVIEW_A":"qwen2.5-coder:3b","REVIEW_B":"llama3.2:3b"}))
+
+    def test_private_archive_roundtrip_and_reject_tamper(self):
+        from tools.local_temporal_twin import (BACKUP_ROOTS, RESTORE_MARKER, RESTORE_DUMP,
+            restore_state, unpack_backup, restored_file_inventory, read_private, model_config,
+            private_write, write_json)
+        from tools.local_twin_launcher import backup_configuration
+        prepare(self.state,self.secret);task_repository(self.state)
+        (self.state/"artifacts").mkdir()
+        (self.state/"artifacts"/".cluster-authority").write_bytes(read_private(self.state/"config"/"authority-id")+b"\n")
+        (self.state/"decisions").mkdir()
+        private_write(self.state/"managed-postgres.dump",b"test-dump-not-a-real-database")
+        inventory=restored_file_inventory(self.state)
+        write_json(self.state/"backup-manifest.json",{"format":2,"mode":"reference","models":model_config(),"files":inventory})
+        archive=self.root/"backup.tar.gz"
+        def pack(path):
+            with tarfile.open(path,"w:gz") as t:
+                for name in ["backup-manifest.json","managed-postgres.dump",*sorted(BACKUP_ROOTS)]:
+                    t.add(self.state/name,arcname=name)
+        pack(archive)
+        self.assertEqual(backup_configuration(archive)["mode"],"reference")
+        dest=self.root/"recovered";secret=self.root/"recovered-pg"/"password"
+        restore_state(dest,secret,archive,"reference")
+        self.assertTrue((dest/RESTORE_MARKER).is_file())
+        self.assertEqual((dest/RESTORE_DUMP).read_bytes(),b"test-dump-not-a-real-database")
+        self.assertEqual(token_in(dest/"game","player"),token_in(self.state/"game","player"))
+        self.assertEqual(secret.read_bytes(),self.secret.read_bytes())
+        with self.assertRaisesRegex(LocalError,"LOCAL_RESTORE_INCOMPLETE"):prepare(dest,secret)
+        with self.assertRaisesRegex(LocalError,"LOCAL_RESTORE_DESTINATION_NOT_EMPTY"):restore_state(dest,secret,archive,"reference")
+        (self.state/"managed-postgres.dump").write_bytes(b"tampered")
+        bad=self.root/"tampered.tar.gz";pack(bad)
+        unpack=self.root/"unpack";unpack.mkdir()
+        with self.assertRaisesRegex(LocalError,"LOCAL_BACKUP_INTEGRITY"):unpack_backup(bad,unpack)
+
+    def test_backup_rejects_path_traversal_symlink_and_legacy_by_default(self):
+        from tools.local_temporal_twin import unpack_backup
+        for i,name in enumerate(("../escape","game/../../escape","game/link","/absolute","game/./same")):
+            archive=self.root/f"bad-{i}.tar.gz";target=self.root/f"target-{i}";target.mkdir()
+            with tarfile.open(archive,"w:gz") as t:
+                entry=tarfile.TarInfo(name)
+                if name=="game/link":
+                    entry.type=tarfile.SYMTYPE;entry.linkname="/tmp/elsewhere"
+                    t.addfile(entry)
+                else:t.addfile(entry,io.BytesIO(b""))
+            with self.assertRaisesRegex(LocalError,"LOCAL_BACKUP_UNSAFE_MEMBER"):unpack_backup(archive,target)
+        self.assertFalse((self.root/"escape").exists())
+        legacy=self.root/"legacy.tar.gz";target=self.root/"legacy";target.mkdir()
+        with tarfile.open(legacy,"w:gz") as t:t.addfile(tarfile.TarInfo("managed-postgres.dump"),io.BytesIO(b""))
+        with self.assertRaisesRegex(LocalError,"LOCAL_LEGACY_BACKUP_CONFIRM_REQUIRED"):unpack_backup(legacy,target)
+
+    def test_restore_refuses_existing_db_even_without_game_volume(self):
+        config={"mode":"reference","port":18086,"models":{r:DEFAULT_MODEL for r in ROLES}}
+        archive=self.root/"archive";archive.write_bytes(b"fake")
+        calls=[]
+        def runner(args,**kwargs):
+            calls.append(args)
+            exists=args[:3]==["docker","volume","inspect"] and args[-1].endswith("_twin-postgres")
+            return subprocess.CompletedProcess(args,0 if exists or args[:3]!=["docker","volume","inspect"] else 1,
+                                                stdout="" if kwargs.get("text") else b"",stderr=b"")
+        launcher=Launcher(self.root,self.root,config,runner=runner,project="nginxqa-twin-local-recovered")
+        with self.assertRaisesRegex(LauncherError,"existing volumes"):launcher.restore(archive,confirm_empty=True)
+        self.assertFalse(any("run" in cmd or "up" in cmd for cmd in calls))
 
     def test_launcher_starts_only_owned_services_and_no_volume_deletion(self):
         config={"mode":"reference","port":18085,"models":{r:DEFAULT_MODEL for r in ("BUILD","REVIEW_A","REVIEW_B")}}

@@ -139,6 +139,7 @@ const models={
 };
 const pinNames={genome:'ДНК',neural:'Мозг',lung:'Лёгкие',heart:'Сердце',liver:'Печень',kidney:'Почки',support:'Опора'};
 const labels={pending:'Ожидает спринт',submitted:'Спринт и Review',applied:'Проверено и сохранено',blocked:'Заблокировано'};
+let localAI=false,authorDraft=null;
 let twin='',token='',selected=null,development=null,stageDraft=null,physiologyDraft=null,physiologyCatalog=null,scenarios=[],history=[],choices=[],selectedNode=null,selectedModel='genome',view='organism',busy=false,editingId=null,draftId=null,observationId=null;
 const root=()=>'/v1/twins/'+encodeURIComponent(twin)+'/game';
 const status=(s,err=false)=>{q('status').textContent=s;q('status').classList.toggle('error',err);};
@@ -168,7 +169,7 @@ function showView(name,focus=true){
 for(const b of document.querySelectorAll('.nav button'))b.onclick=wrapped(()=>showView(b.dataset.view));
 function resetSession(){
  twin='';token='';selected=null;development=null;stageDraft=null;physiologyDraft=null;physiologyCatalog=null;scenarios=[];history=[];choices=[];selectedNode=null;selectedModel='genome';editingId=null;draftId=null;observationId=null;
- q('local-runtime-status').hidden=true;q('local-runtime-status').textContent='';q('workspace').hidden=true;q('login').hidden=false;q('twin').value='synthetic-person';q('token').value='';q('source-token').value='';q('admin-token').value='';
+ localAI=false;authorDraft=null;q('local-runtime-status').hidden=true;q('local-runtime-status').textContent='';q('workspace').hidden=true;q('login').hidden=false;q('twin').value='synthetic-person';q('token').value='';q('source-token').value='';q('admin-token').value='';
  for(const id of ['physiology-models','physiology-sources','organ-grid','hotspots','organ-detail','links','scenarios','history-list','simulation-list','compare-result','technical','technical-graph','architecture-result','timeline-track','development-roadmap','development-preview','development-counts','history','compare-a','compare-b','source-node','input-node','technical-scenario'])q(id).replaceChildren();
  for(const id of ['physiology-stage','physiology-scope','physiology-path','session-name','snapshot-time','detail','mode','node-count','pending-count','history-limit','development-current','development-description','development-status','development-progress','development-shortcut-title'])q(id).textContent='';
  q('physiology-form').reset();q('physiology-form').hidden=true;q('edit').reset();q('observe').reset();q('architecture').reset();q('editor').hidden=true;q('node-details').open=false;
@@ -231,8 +232,18 @@ function renderOrgan(){
   const ticks=element('div',undefined,'ticks');for(const [i,row] of values.entries()){const cell=element('div',undefined,'tick-cell');const bar=element('progress');bar.max=1;bar.value=row[selectedNode];bar.title='Шаг '+i+': '+fraction(row[selectedNode]);bar.setAttribute('aria-label',bar.title);cell.append(element('small',fraction(row[selectedNode])),bar);ticks.append(cell);}legacy.append(ticks,element('small','Условные шаги расчёта · без медицинских единиц.'));
  }else legacy.append(element('p','Расчётный сигнал недоступен для этого снимка.','muted'));
  if(model&&n.kind==='organ-model')box.append(button('Предложить исправление',()=>startEdit(selectedModel,selectedNode),'primary'));
+ if(localAI&&development?.current&&n.kind==='organ-model'){
+  const ai=button('Поручить ИИ изменение модели',async()=>{
+   requireClosedEditor();const body={base:selected.id,node:selectedNode};
+   authorDraft=retryId(authorDraft,body);status('ИИ выбирает новый учебный параметр…');
+   const answer=await call('/local-runtime/author','POST',{...body,request_id:authorDraft.id});
+   authorDraft=null;await refresh();showView('scenarios');
+   status('ИИ предложил '+Object.entries(answer.patch).map(([k,v])=>k+' = '+v).join(', ')+'. Сценарий передан двум Review-агентам.');
+  });ai.id='ai-author';box.append(ai);
+ }
 }
 const physLabels={heart_rate:'Частота сокращений',stroke_volume:'Объём одного сокращения',cardiac_output:'Объём крови за минуту',ejection_fraction:'Доля изгнания',mean_pressure:'Среднее давление в модели',arterial_oxygen_content:'Содержание кислорода в артериальной крови',oxygen_delivery:'Доставка кислорода',venous_oxygen_content:'Содержание кислорода в венозной крови',oxygen_extraction:'Доля извлечённого кислорода',minute_ventilation:'Минутная вентиляция',alveolar_ventilation:'Альвеолярная вентиляция',renal_plasma_flow:'Поток плазмы через почки',filtration:'Фильтрация',water_return:'Обратное всасывание воды',urine_flow:'Поток мочи в модели',water_balance:'Баланс воды в модели',initial_nutrient:'Количество вещества в кишечнике',absorbed:'Всосавшееся вещество',remaining_in_gut:'Осталось в кишечнике',stored_glucose_equivalent:'Условное хранение глюкозного эквивалента',released_glucose_equivalent:'Условный выход глюкозного эквивалента',illustrative_regulatory_drive:'Условная обратная связь',illustrative_tissue_transfer:'Условный перенос в ткани',reference_pool_remaining:'Осталось в условном резервуаре',skin_heat_loss:'Теплоотдача кожи',net_heat:'Баланс тепла',reference_force:'Сила',joint_moment:'Момент силы',reference_section_stress:'Напряжение в условном сечении'};
+Object.assign(physLabels,{gene_expression_index:'Условная активность генов',cell_growth_index:'Индекс роста клеток',cell_activity_index:'Индекс активности клеток',placental_exchange_index:'Индекс плацентарного обмена',pump_index:'Индекс насосной функции',transport_index:'Индекс переноса',air_ventilation_index:'Индекс воздушной вентиляции',filtration_index:'Индекс фильтрации',reabsorption_index:'Индекс обратного всасывания',outflow_index:'Индекс выхода',absorption_index:'Индекс всасывания',unabsorbed_index:'Невсосавшаяся условная доля',storage_index:'Индекс накопления',release_index:'Индекс высвобождения',feedback_index:'Индекс обратной связи',signal_processing_index:'Индекс обработки сигналов',transduction_index:'Индекс преобразования стимула',barrier_index:'Индекс барьера',exchange_index:'Индекс обмена',contraction_index:'Индекс сокращения',support_index:'Индекс опоры',innate_filter_index:'Условный врождённый фильтр',adaptive_filter_index:'Условный адаптивный фильтр',unfiltered_index:'Нефильтрованная условная доля',regulation_index:'Индекс регуляции'});
 const physProfiles={rest:'Покой',activity:'Движение','warm-room':'Теплообмен',absorption:'Всасывание питательных веществ'};
 function physiologyMetrics(node){
  const block=element('div');const rows=Object.entries(node.quantities||{});
@@ -244,10 +255,11 @@ function renderPhysiology(){
  q('physiology-stage').textContent=development?.current?.title||'Свободная симуляция';
  q('physiology-form').hidden=development?.current?.id!=='adult';
  if(!report){q('physiology-scope').textContent='Физиологический отчёт недоступен.';q('physiology-path').textContent='';return;}
- q('physiology-scope').textContent=report.profile?'Учебный эксперимент: '+physProfiles[report.profile]+'. '+(report.provenance==='reviewed-artifact'?'Артефакт проверен и сохранён.':'Предпросмотр.'):'Механизмы соответствуют текущему этапу. Численные взрослые параметры здесь не применяются.';
+ q('physiology-scope').textContent=report.profile?'Учебный эксперимент: '+physProfiles[report.profile]+'. '+(report.provenance==='reviewed-artifact'?'Артефакт проверен и сохранён.':'Предпросмотр.'):report.scope==='development-reference-lab'?'Учебные безразмерные индексы этапа (не возрастные медицинские нормы). '+(report.provenance==='reviewed-artifact'?'Артефакт проверен и сохранён.':'Предпросмотр.'):'Механизмы соответствуют текущему этапу. Численные взрослые параметры здесь не применяются.';
  if(report.profile&&Object.hasOwn(physProfiles,report.profile))q('physiology-profile').value=report.profile;
+ if(report.development_contract&&report.profile)q('physiology-scope').textContent+=' Дополнительные индексы — условные доли.';
  q('physiology-path').textContent=report.oxygen_path==='placental'?'Источник обмена газов в учебном графе: плацентарная связь.':report.oxygen_path==='pulmonary'?'Источник обмена газов в учебном графе: лёгкие.':'До формирования системы газообмена или вне определённого этапа.';
- for(const [id,node] of Object.entries(report.nodes||{})){const article=element('section',undefined,'panel');article.append(element('h2',modelName(node.module)),element('p',node.mechanism),physiologyMetrics(node));const src=element('details');src.append(element('summary','Основание и уравнения'));for(const key of node.sources||[]){const item=physiologyCatalog?.sources?.[key];if(item)src.append(element('p',item.file+' · стр. '+item.mechanism_pages,'fine'));}for(const [key,v] of Object.entries(node.quantities||{}))src.append(element('p',(physLabels[key]||key)+': '+v.formula,'fine'));article.append(src);box.append(article);}
+ for(const [id,node] of Object.entries(report.nodes||{})){const article=element('section',undefined,'panel');article.append(element('h2',modelName(node.module)),element('p',node.mechanism),physiologyMetrics(node));const src=element('details');src.append(element('summary','Основание и уравнения'));for(const key of node.sources||[]){const item=physiologyCatalog?.sources?.[key];if(item)src.append(element('p',item.file+' · стр. '+item.mechanism_pages,'fine'));}if(node.development_inputs&&report.development_contract)src.append(element('p',report.development_contract.formula+'; scale='+report.development_contract.course_scale+'; level='+node.development_inputs.level+'; gain='+node.development_inputs.gain+'; signal='+node.development_inputs.signal,'fine'));for(const [key,v] of Object.entries(node.quantities||{}))src.append(element('p',(physLabels[key]||key)+': '+v.formula,'fine'));article.append(src);box.append(article);}
  for(const item of Object.values(physiologyCatalog?.sources||{}))q('physiology-sources').append(element('p',item.file+' · '+item.pages+' стр.','fine'));
 }
 q('physiology-form').onsubmit=wrapped(async()=>{
@@ -361,8 +373,8 @@ async function localRuntimeStatus(){
   const d=await r.json();if(d.mode!=='reference'&&d.mode!=='llm'){label.hidden=true;return;}
   label.textContent=(d.mode==='llm'?'Локальная LLM · отдельные роли':'Учебные автоматические исполнители · без LLM')+
     (d.last_error?' · Ожидает настройки или проверки':' · Runtime подключён');
-  label.hidden=false;
- }catch{label.hidden=true;}
+  label.hidden=false;localAI=d.mode==='llm';if(selected)renderOrgan();
+ }catch{label.hidden=true;localAI=false;}
 }
 async function refresh({forceLatest=false}={}){
  const [data,rows]=await Promise.all([call(root()+'/history'),call(root()+'/scenarios')]);

@@ -35,7 +35,8 @@ def main():
                         or [model(data["state"], signal) for signal in projection["inputs"]] != projection["outputs"]):
                     raise TwinError("ORGAN_MODEL_MISMATCH")
                 if "physiology" in data:
-                    check_local(data["physiology"], node, data["state"]["module"])
+                    check_local(data["physiology"], node, data["state"]["module"],
+                                organ=data["state"], inputs=projection["inputs"])
         except (TwinError, KeyError, ValueError):
             return JSONResponse({"ready": False}, status_code=503)
         return {"ready": True}
