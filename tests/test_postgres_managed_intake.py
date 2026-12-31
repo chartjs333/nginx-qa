@@ -531,6 +531,10 @@ class OnlineIntakeTests(unittest.TestCase):
             self.assertEqual(game.plan(TWIN)["snapshot"],snap["id"])
             physiology_report=game.physiology_for_snapshot(TWIN,snap["id"])
             self.assertEqual(physiology_report["provenance"],"reviewed-artifact")
+            self.assertEqual(physiology_report["model"],"physiology-coupled-v3")
+            self.assertFalse(physiology_report["validated"])
+            self.assertTrue(all(a+b+c==d+e+f and c==d for a,b,c,d,e,f in
+                                physiology_report["coupled_contract"]["totals"].values()))
             self.assertEqual(physiology_report["stage"],stage)
             self.assertEqual(physiology_report["profile"],"rest" if stage=="adult" else None)
             base=snap["id"]
@@ -555,6 +559,8 @@ class OnlineIntakeTests(unittest.TestCase):
                 page.screenshot(path=str(screenshot.with_name("game-development-mobile.png")),full_page=True)
             page.get_by_role("button",name="Физиология",exact=True).click()
             expect(page.locator("#physiology-scope")).to_contain_text("Учебный эксперимент: Покой")
+            expect(page.locator("#physiology-scope")).to_contain_text("V3: связанная модель")
+            expect(page.locator("#physiology-models")).to_contain_text("Баланс связанных резервуаров V3")
             expect(page.locator("#physiology-models")).to_contain_text("Объём крови за минуту")
             expect(page.locator("#physiology-models")).to_contain_text("5,04 L/min")
             if os.environ.get("QA_TWIN_BROWSER_SCREENSHOT"):

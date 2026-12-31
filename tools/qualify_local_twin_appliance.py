@@ -15,7 +15,7 @@ from nginx_qa.temporal_twin import digest, TwinError
 from nginx_qa.temporal_twin_client import Client
 from nginx_qa.temporal_twin_llm_limits import REVIEW_CALL_SECONDS, REVIEW_STAGE_SECONDS, safe_transport_failure
 from nginx_qa.temporal_twin_game import Game
-from tools.local_temporal_twin import init_game, game_store, TWIN, MODELS, MODEL_REASONS, MODEL_REVIEW_CONTRACT
+from tools.local_temporal_twin import init_game, game_store, TWIN, MODELS, MODEL_REASONS, MODEL_REVIEW_CONTRACT, COUPLED_REVIEW_CONTRACT
 from tools.local_twin_launcher import Launcher, DEFAULT, ROOT, ROLES
 
 def file_hashes(root):
@@ -58,7 +58,7 @@ def safe_receipt_summary(rows):
         if mode=="llm":
             assert receipt["model"] in MODELS
             item.update(model=receipt["model"],response_sha256=checked_hash(receipt["response_sha256"]))
-            assert receipt["reason"] in MODEL_REASONS and receipt["contract"]==MODEL_REVIEW_CONTRACT
+            assert receipt["reason"] in MODEL_REASONS and receipt["contract"] in (MODEL_REVIEW_CONTRACT,COUPLED_REVIEW_CONTRACT)
             assert (decision=="APPROVE")== (receipt["reason"]=="CONSISTENT")
             item.update(reason=receipt["reason"],contract=receipt["contract"],
                         request_sha256=checked_hash(receipt["request_sha256"]))
@@ -186,14 +186,25 @@ def qualify(root, report, mode, stages, models=None):
                 assert len(proof["commit"])==40 and len(proof["bundle"])==64
                 current=result["snapshot"]
                 physiology=player.call("GET",prefix+"/game/snapshots/"+current)["physiology"]
-                assert physiology["model"]=="physiology-education-v2" and physiology["validated"] is False
+                assert physiology["model"]=="physiology-coupled-v3" and physiology["validated"] is False
                 assert all(node["quantities"] for node in physiology["nodes"].values())
+                report_hash=digest({k:v for k,v in physiology.items() if k!="provenance"})
+                assert proof["marker"]["physiology_challenge"]["report_sha256"]==report_hash
+                ledger=physiology["coupled_contract"]
+                assert ledger["calibrated"] is False
+                assert all(a+b+c==d+e+f and c==d for a,b,c,d,e,f in ledger["totals"].values())
+                assert ledger["routes"] or physiology["stage"]=="division"
+                if "heart" in physiology["nodes"]:
+                    controls=physiology["nodes"]["heart"]["coupled_proof"]["controls"]
+                    assert controls["pump"]==controls["fetal_bypass"]+controls["pulmonary_flow"]
                 page.locator("#refresh").click()
                 expect(page.locator("#development-status")).to_contain_text("Этап проверен и сохранён",timeout=30000)
                 page.locator("#development-next").click()
                 next_label=nxt["title"]
                 expect(page.locator("#development-current")).to_have_text(next_label,timeout=30000)
-                results.append({"stage":nxt["id"],"snapshot":current,"proof":result["proof"],"reviewers":proof["reviewers"]})
+                results.append({"stage":nxt["id"],"snapshot":current,"proof":result["proof"],"reviewers":proof["reviewers"],
+                                "physiology_model":physiology["model"],"physiology_sha256":report_hash,
+                                "coupled_balances_checked":True})
                 if step==0:
                     page.screenshot(path=str(report/"first-stage.png"))
             page.screenshot(path=str(report/"last-stage.png"))
@@ -265,6 +276,7 @@ def qualify(root, report, mode, stages, models=None):
         assert Counter(r["role"] for r in receipts)=={r:total for r in ("build","review-a","review-b")}
         assert all(r["mode"]==mode and r["decision"]=="APPROVE" for r in receipts)
         if mode=="llm":
+            assert all(r["contract"]==COUPLED_REVIEW_CONTRACT for r in receipts)
             assert all(r["model"]==models[r["role"].upper().replace("-","_")] for r in receipts)
             assert len({r["request_sha256"] for r in receipts})==3*total
         # Reopen the full archive in an empty isolated PostgreSQL/data instance.

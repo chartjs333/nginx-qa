@@ -38,7 +38,9 @@ text, personal identities or clinical advice.
 
 ## Versioned calculation
 
-New course scenarios use `physiology-education-v2`. All 17 existing
+**Current course version:** [coupled-v3](TEMPORAL_TWIN_COUPLED_V3.md) adds typed resource pools, stage-dependent circulation, six-step coupling and exact balance checks. The v1/v2 sections below document preserved historical models; new course proposals use V3. Generic graph tasks remain V1.
+
+Historical V2 course scenarios use `physiology-education-v2`. All 17 existing
 module types now have numerical **dimensionless teaching indices** at
 each stage in which they exist (16 at adulthood; placenta is retired).
 The previous `physiology-reference-v1` report, including its ten adult

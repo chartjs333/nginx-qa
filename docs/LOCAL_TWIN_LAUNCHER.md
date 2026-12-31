@@ -59,7 +59,7 @@ key is needed. The model is an advisory decision maker over a validated
 reference calculation, not a general autonomous code-writing agent.
 For a **new configuration**, the selected LLM is `llama3.2:3b` for all
 three roles. It passed the nine-transition real native life course at the previous
-qualified commit `c7088ef`; the expanded v2 and recovery gates qualify
+qualified commit `c7088ef`; the expanded V3 and recovery gates qualify
 this revision independently. Existing saved
 model choices are retained. To explicitly select Llama for an existing
 configuration, first stop, and only if no active scenario is pinned:
@@ -69,8 +69,8 @@ not currently qualified (see below).
 Default uses the same model in three separate requests: separate role identity
 is not independent model provenance. Only a bounded structured APPROVE/REJECT
 with an enumerated reason is accepted; model output is never executed. Approval refers only to consistency
-with the fictional task. New course snapshots have v2 dimensionless teaching indices at all stages;
-legacy v1 snapshots retain their exact original report, including qualitative early stages. The `validated: false` flag is a clinical
+with the fictional task. New course snapshots use the [V3 coupled fictional compartment lab](TEMPORAL_TWIN_COUPLED_V3.md);
+legacy V1 and V2 snapshots retain their exact original reports. The separate V1 adult lab is unchanged. The `validated: false` flag is a clinical
 limitation, not a failed engineering calculation. If a model is offline or
 invalid, the scenario waits rather than auto-approving. An explicit builder
 refusal (`LOCAL_BUILDER_DECLINED`) is durable: restart replays the refusal,

@@ -173,7 +173,7 @@ class LocalApplianceTests(unittest.TestCase):
         source=self.root/"old";init_game(source);g=Game(game_store(source))
         row=g.propose_development(TWIN,"player",{"request_id":"one","base":g.store.head(TWIN,"actual")["id"]})
         task=marker(g.get(TWIN,row["id"]));report=check_calculation(task,task)
-        self.assertEqual(report["scope"],"development-reference-lab")
+        self.assertEqual(report["scope"],"coupled-development-lab")
         self.assertFalse(report["validated"])
         self.assertTrue(all(n["quantities"] for n in report["nodes"].values()))
         class Opener:
@@ -198,8 +198,10 @@ class LocalApplianceTests(unittest.TestCase):
             self.assertEqual(comparison["directed_link_endpoints"]["expected"],comparison["directed_link_endpoints"]["reported"])
             self.assertTrue(comparison["nodes_id_and_module"]["equal"])
             self.assertTrue(comparison["directed_link_endpoints"]["equal"])
-            self.assertEqual(user["reference_report"]["node_details"],
-                             [{"id":i,**n} for i,n in sorted(report["nodes"].items())])
+            rows=user["reference_report"]["node_details"]
+            self.assertEqual(user["reference_report"]["quantity_row_fields"],["name","value","unit","formula"])
+            decoded=[{**n,"quantities":{k:{"value":v,"unit":u,"formula":f} for k,v,u,f in n["quantities"]}} for n in rows]
+            self.assertEqual(decoded,[{"id":i,**n} for i,n in sorted(report["nodes"].items())])
             self.assertIn("Генетическая".encode(),raw)
             self.assertEqual(receipt["request_sha256"],hashlib.sha256(raw).hexdigest())
         invalid={"done":True,"model":DEFAULT_MODEL,

@@ -10,7 +10,10 @@ from .temporal_twin import canonical, digest, require
 
 VERSION = "physiology-reference-v1"
 from . import temporal_twin_development_physiology as educational
-CURRENT_VERSION = educational.VERSION
+from . import temporal_twin_coupled as coupled
+EDUCATION_VERSION = educational.VERSION
+CURRENT_VERSION = coupled.VERSION
+VERSIONS = (VERSION, EDUCATION_VERSION, CURRENT_VERSION)
 PROFILES = ("rest", "activity", "warm-room", "absorption")
 # Page references refer to the user's original PDF pages, not medical guidelines.
 # Source material is not redistributed. Sources are grouped by mechanism and
@@ -189,7 +192,7 @@ def _course_stage(state, stage):
 
 
 def evaluate(state, stage=None, profile=None, *, version=VERSION):
-    require(version in (VERSION, CURRENT_VERSION), "PHYSIOLOGY_MODEL_UNKNOWN", 409)
+    require(version in VERSIONS, "PHYSIOLOGY_MODEL_UNKNOWN", 409)
     # Generic and historical reports retain their original byte contract.
     require(version == VERSION or stage is not None, "PHYSIOLOGY_STAGE_REQUIRED", 409)
     stage = _course_stage(state, stage)
@@ -199,7 +202,8 @@ def evaluate(state, stage=None, profile=None, *, version=VERSION):
     else:
         require(profile is None, "PHYSIOLOGY_ADULT_REQUIRED", 409)
         quantities = {}
-    development_inputs = educational.projection_inputs(state) if version == CURRENT_VERSION else {}
+    development_inputs = educational.projection_inputs(state) if version == EDUCATION_VERSION else {}
+    coupled_nodes, coupled_contract = coupled.simulate(state, stage, profile) if version == CURRENT_VERSION else ({}, None)
     nodes = {}
     for ident, n in sorted(state["nodes"].items()):
         if n["kind"] != "organ-model" or n["module"] not in MECHANISMS:
@@ -209,11 +213,15 @@ def evaluate(state, stage=None, profile=None, *, version=VERSION):
         numbers = quantities.get(module, {})
         node = {"module": module, "mechanism": mechanism, "sources": list(source_ids),
                 "status": "reference-equations" if numbers else "mechanism-only", "quantities": numbers}
-        if version == CURRENT_VERSION:
+        if version == EDUCATION_VERSION:
             inputs = development_inputs[ident]
             node = {**node, "status": "reference-equations" if numbers else "development-equations",
                     "quantities": {**numbers, **educational.quantities(module, stage, inputs)},
                     "development_inputs": inputs}
+        if version == CURRENT_VERSION:
+            proof = coupled_nodes[ident]
+            node = {**node, "status": "coupled-equations",
+                    "quantities": {**numbers, **coupled.quantities(module, proof, stage=stage)}, "coupled_proof": proof}
         nodes[ident] = node
     path = ("placental" if stage in ("embryo", "organs", "fetus") else
             "pulmonary" if stage in ("birth", "infancy", "child", "teen", "adult") else "undifferentiated")
@@ -223,11 +231,15 @@ def evaluate(state, stage=None, profile=None, *, version=VERSION):
     doc = {"model": version, "validated": False, "patient_specific": False, "stage": stage,
            "profile": profile, "scope": "adult-reference-lab" if profile else "mechanism-only",
            "oxygen_path": path, "nodes": nodes, "links": links}
-    if version == CURRENT_VERSION:
+    if version == EDUCATION_VERSION:
         doc["scope"] = "adult-reference-lab" if profile else "development-reference-lab"
         doc["development_contract"] = {"course_scale": educational.COURSE_SCALE[stage],
                                       "formula": "x=course_scale*((1-gain)*level+gain*signal)",
                                       "unit": "1", "calibrated": False}
+    if version == CURRENT_VERSION:
+        doc["scope"] = "coupled-adult-lab" if profile else "coupled-development-lab"
+        doc["coupled_contract"] = coupled_contract
+        doc["reference_lab"] = VERSION if profile else None
     if profile:
         doc["reference_inputs"] = profile_inputs(profile)
     # Dense free-form legacy graphs may have 1,024 arbitrary edges. Keep
@@ -252,14 +264,14 @@ def local_report(report, node):
 
 def check_local(doc, node, module, *, organ=None, inputs=None):
     """Check a module-scoped projection independently in the actual worker."""
-    require(doc["node"] == node and doc["module"] == module and doc["model"] in (VERSION, CURRENT_VERSION) and
+    require(doc["node"] == node and doc["module"] == module and doc["model"] in VERSIONS and
             doc["validated"] is False and doc["patient_specific"] is False and module in MECHANISMS,
             "PHYSIOLOGY_PROJECTION_MISMATCH", 503)
     mechanism, src = MECHANISMS[module]
     require(doc["mechanism"] == mechanism and doc["sources"] == list(src), "PHYSIOLOGY_PROJECTION_MISMATCH", 503)
     expected = reference(doc["profile"]).get(module, {}) if doc["stage"] == "adult" else {}
     status = "reference-equations" if expected else "mechanism-only"
-    if doc["model"] == CURRENT_VERSION:
+    if doc["model"] == EDUCATION_VERSION:
         dev = doc["development_inputs"]
         if organ is not None:
             from .temporal_twin_organs import organ_node
@@ -268,5 +280,9 @@ def check_local(doc, node, module, *, organ=None, inputs=None):
                     and dev["signal"] == round(inputs[-1], 9), "PHYSIOLOGY_PROJECTION_MISMATCH", 503)
         status = "reference-equations" if expected else "development-equations"
         expected = {**expected, **educational.quantities(module, doc["stage"], dev)}
+    if doc["model"] == CURRENT_VERSION:
+        require(doc["stage"] in coupled.INDEX, "PHYSIOLOGY_PROJECTION_MISMATCH", 503)
+        expected = {**expected, **coupled.quantities(module, doc["coupled_proof"], stage=doc["stage"], organ=organ)}
+        status = "coupled-equations"
     require((doc["stage"] == "adult" or doc["profile"] is None) and doc["quantities"] == expected and
             doc["status"] == status, "PHYSIOLOGY_PROJECTION_MISMATCH", 503)

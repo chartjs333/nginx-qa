@@ -49,6 +49,7 @@ WORKFLOW = {"nodes": {}, "outcomes": {}}
 MAX_MODEL_REQUEST = 24576
 MAX_MODEL_RESPONSE = 1048576
 MODEL_REVIEW_CONTRACT = "synthetic-review-v4"
+COUPLED_REVIEW_CONTRACT = "synthetic-review-coupled-v1"
 MODEL_REASONS = ("CONSISTENT", "STAGE_MISMATCH", "GRAPH_MISMATCH",
                  "CALCULATION_MISMATCH", "SCOPE_MISMATCH", "INSUFFICIENT_EVIDENCE")
 PG_SCHEMA = "managed_local_twin"
@@ -350,6 +351,23 @@ def model_review_view(task, report):
     details={k:v for k,v in report.items() if k not in ("nodes","links")}
     details["node_details"]=[{"id":ident,**n} for ident,n in sorted(report["nodes"].items())]
     details["link_mechanisms"]=[[e["from"],e["to"],e["mechanism"]] for e in report["links"]]
+    if report["model"]=="physiology-coupled-v3":
+        # Preserve quantities, units, formulas, ledger and evidence IDs;
+        # encode quantity rows compactly, without repeating JSON field names.
+        # Endpoint rows already carry the complete graph independently twice.
+        # Keep the actual typed resource routes, not a third copy of generic
+        # edge labels that are not used by the coupled solver.
+        details.pop("link_mechanisms")
+        details["link_annotation_scope"]="endpoint comparison above; typed routes in coupled_contract"
+        if len(details["node_details"])>8:
+            # The source IDs and typed routes are retained. Long descriptive
+            # labels are UI metadata, not an independent numeric check.
+            details["mechanism_label_scope"]="source IDs retained; descriptive labels not repeated"
+            details["node_details"]=[{k:v for k,v in n.items() if k!="mechanism"} for n in details["node_details"]]
+        details["quantity_row_fields"]=["name","value","unit","formula"]
+        details["node_details"]=[{**{k:v for k,v in n.items() if k != "quantities"},
+                                  "quantities":[[k,v["value"],v["unit"],v["formula"]] for k,v in sorted(n["quantities"].items())]}
+                                 for n in details["node_details"]]
     context={k:v for k,v in public_task.items() if k not in ("graph","physiology_challenge")}
     return {"task":context,"comparison":comparison,"reference_report":details}
 
@@ -412,6 +430,14 @@ class DecisionEngine:
         # Preserve actual UTF-8 labels for the local model, instead of nested
         # JSON escape sequences for each Cyrillic character. Keep byte bounds
         # on the full wire payload, including the prompt and schema.
+        coupled = report is not None and report.get("model") == "physiology-coupled-v3"
+        if coupled:
+            system += (" For coupled-development-lab and coupled-adult-lab, amounts are fictional model units. "
+                       "Ledger order is initial, external source, received, sent, external sink, final. "
+                       "Initial+source+received=sent+sink+final; full-model received equals sent. "
+                       "The adult reference quantities are separate unchanged V1 calculations. "
+                       "A fetal shunt does not imply clinical calibration; postnatal fetal_bypass is zero. "
+                       "Assess these balances and scope rather than medical values.")
         prompt=json.dumps(model_review_view(task,report),
                           ensure_ascii=False,sort_keys=True,separators=(",",":"),allow_nan=False)
         payload={"model":self.models[role],"stream":False,"format":schema,
@@ -448,7 +474,7 @@ class DecisionEngine:
             self.active_review=None
         return {"decision":decision["decision"],"mode":"llm","model":self.models[role],
                 "response_sha256":hashlib.sha256(raw).hexdigest(),"reason":decision["reason"],
-                "request_sha256":hashlib.sha256(body).hexdigest(),"contract":MODEL_REVIEW_CONTRACT}
+                "request_sha256":hashlib.sha256(body).hexdigest(),"contract":COUPLED_REVIEW_CONTRACT if coupled else MODEL_REVIEW_CONTRACT}
 
 
 def author_candidates(params):

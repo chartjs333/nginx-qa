@@ -6,6 +6,7 @@ from fastapi.responses import FileResponse, HTMLResponse, Response
 from .temporal_twin import TwinError
 from .temporal_twin_organs import simulate
 from .temporal_twin_physiology import SOURCES, PROFILES
+from .temporal_twin_coupled import EVIDENCE
 from .temporal_twin_game_ui import HTML, CSS, JS
 
 HEADERS = {"Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
@@ -54,7 +55,8 @@ def register(app, store, game, authorize, body):
     async def physiology_catalog(twin: str, request: Request):
         await authorize(request, twin, {"player", "admin"})
         return {"sources": {k: {"file": v[0], "pages": v[1], "mechanism_pages": v[2]} for k,v in SOURCES.items()},
-                "profiles": list(PROFILES), "validated": False}
+                "profiles": list(PROFILES), "validated": False,
+                "coupled_evidence": {k:{"pages":p,"mechanism":m} for k,(p,m) in EVIDENCE.items()}}
 
     @app.get("/v1/twins/{twin}/game/development/{ident}")
     async def development(twin: str, ident: str, request: Request):

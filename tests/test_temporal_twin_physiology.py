@@ -135,13 +135,13 @@ class PhysiologyTests(unittest.TestCase):
         with self.assertRaises(TwinError):check_local(local,"lung","lung")
 
     def test_versioned_development_all_nodes_and_local_inputs(self):
-        from nginx_qa.temporal_twin_physiology import CURRENT_VERSION, VERSION
+        from nginx_qa.temporal_twin_physiology import EDUCATION_VERSION, VERSION
         from nginx_qa.temporal_twin_organs import model_projection
         for i, spec in enumerate(STAGES):
             stage=spec[0]; doc=stage_document(i); state=organ_graph(doc,TIME)
-            old=evaluate(state,stage); new=evaluate(state,stage,version=CURRENT_VERSION)
+            old=evaluate(state,stage); new=evaluate(state,stage,version=EDUCATION_VERSION)
             self.assertEqual(challenge(old)["model"],VERSION)
-            self.assertEqual(challenge(new)["model"],CURRENT_VERSION)
+            self.assertEqual(challenge(new)["model"],EDUCATION_VERSION)
             self.assertFalse(new["validated"]); self.assertFalse(new["patient_specific"])
             self.assertEqual(set(new["nodes"]),set(state["nodes"]))
             for node, info in new["nodes"].items():
@@ -161,18 +161,18 @@ class PhysiologyTests(unittest.TestCase):
             if "immune" in new["nodes"]:
                 q=new["nodes"]["immune"]["quantities"]
                 self.assertAlmostEqual(sum(q[k]["value"] for k in ("innate_filter_index","adaptive_filter_index","unfiltered_index")),1)
-        adult=evaluate(organ_graph(stage_document(9),TIME),"adult",version=CURRENT_VERSION)
+        adult=evaluate(organ_graph(stage_document(9),TIME),"adult",version=EDUCATION_VERSION)
         self.assertEqual(adult["nodes"]["heart"]["quantities"]["cardiac_output"]["value"],5.04)
         self.assertEqual(set(adult["nodes"]),MODELS-{"placenta"})
 
     def test_development_corrections_recalculate_without_observations(self):
-        from nginx_qa.temporal_twin_physiology import CURRENT_VERSION
+        from nginx_qa.temporal_twin_physiology import EDUCATION_VERSION
         doc=stage_document(8);state=organ_graph(doc,TIME)
-        old=evaluate(state,"teen",version=CURRENT_VERSION)
+        old=evaluate(state,"teen",version=EDUCATION_VERSION)
         new_doc=copy.deepcopy(doc);next(n for n in new_doc["nodes"] if n["id"]=="heart")["params"]["level"]=.9
         new_state=organ_graph(new_doc,"2026-12-29T00:00:00.000000Z")
         new_state["nodes"]["heart"]["metrics"]={"private-observation":{"value":99,"unit":"private"}}
-        new=evaluate(new_state,"teen",version=CURRENT_VERSION)
+        new=evaluate(new_state,"teen",version=EDUCATION_VERSION)
         self.assertNotEqual(old["nodes"]["heart"]["quantities"],new["nodes"]["heart"]["quantities"])
         self.assertNotIn("private-observation",canonical(new))
         self.assertNotEqual(challenge(old),challenge(new))
@@ -198,9 +198,9 @@ class PhysiologyTests(unittest.TestCase):
                 if path.endswith(result["artifact"]):return artifact
                 if path.endswith(result["proof"]):return proof
                 raise AssertionError(path)
-        qualification=qualify(Fake(),Fake(),"synthetic-person",adult_id,request_id)
+        qualification=qualify(Fake(),Fake(),"synthetic-person",adult_id,request_id,expected_model=report["model"])
         self.assertTrue(qualification["live_native_gate_passed"])
         self.assertFalse(qualification["provider_identity_verified"])
         self.assertEqual([p for m,p in calls if m=="POST"],["/v1/twins/synthetic-person/game/scenarios"])
         proof["reviewers"]=["one","one"];result["proof"]=digest(proof)
-        with self.assertRaises(TwinError):qualify(Fake(),Fake(),"synthetic-person",adult_id,request_id)
+        with self.assertRaises(TwinError):qualify(Fake(),Fake(),"synthetic-person",adult_id,request_id,expected_model=report["model"])
