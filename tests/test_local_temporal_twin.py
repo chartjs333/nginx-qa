@@ -291,12 +291,30 @@ class LocalApplianceTests(unittest.TestCase):
         self.assertEqual(qualify.call_args.args[2:],
                          ("llm",1,{"BUILD":"qwen2.5-coder:3b","REVIEW_A":"qwen2.5-coder:3b","REVIEW_B":"llama3.2:3b"}))
 
+    def test_restore_git_config_accepts_windows_init_and_rejects_execution_settings(self):
+        from tools.local_temporal_twin import valid_local_bare_config
+        base="[core]\n\trepositoryformatversion = 0\n\tfilemode = false\n\tbare = true\n"
+        for extra in ("", "\tignorecase = true\n", "\tsymlinks = false\n\tignorecase = true\n",
+                      "\tlongpaths = true\n\tlogallrefupdates = false\n"):
+            with self.subTest(extra=extra):
+                self.assertTrue(valid_local_bare_config((base+extra).replace("\n","\r\n")))
+        for extra in ("[include]\npath = evil\n", "\thooksPath = evil\n",
+                      "\tbare = true\n", "\tworktree = /tmp\n",
+                      "\tignorecase = true\n\tignorecase = false\n",
+                      "\tignorecase = true\r\tbare = false\n"):
+            with self.subTest(extra=extra):
+                self.assertFalse(valid_local_bare_config(base+extra))
+        self.assertFalse(valid_local_bare_config(base.replace("bare = true","bare = false")))
+        self.assertFalse(valid_local_bare_config(base.replace("filemode = false","")))
+
     def test_private_archive_roundtrip_and_reject_tamper(self):
         from tools.local_temporal_twin import (BACKUP_ROOTS, RESTORE_MARKER, RESTORE_DUMP,
             restore_state, unpack_backup, restored_file_inventory, read_private, model_config,
             private_write, write_json)
         from tools.local_twin_launcher import backup_configuration
         prepare(self.state,self.secret);task_repository(self.state)
+        config=self.state/"tasks.git"/"config"
+        config.write_bytes(b"[core]\r\n\trepositoryformatversion = 0\r\n\tfilemode = false\r\n\tbare = true\r\n\tignorecase = true\r\n\tsymlinks = false\r\n")
         (self.state/"artifacts").mkdir()
         (self.state/"artifacts"/".cluster-authority").write_bytes(read_private(self.state/"config"/"authority-id")+b"\n")
         (self.state/"decisions").mkdir()

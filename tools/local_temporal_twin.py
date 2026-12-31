@@ -866,6 +866,27 @@ def unpack_backup(archive, target, *, allow_legacy=False):
     return manifest
 
 
+def valid_local_bare_config(content):
+    """Allow only inert core settings emitted by Git init across platforms."""
+    lines=[line.strip(" \t") for line in content.replace("\r\n","\n").split("\n")]
+    lines=[line for line in lines if line]
+    if not lines or lines[0].lower()!="[core]":
+        return False
+    required={"repositoryformatversion":{"0"},"filemode":{"true","false"},"bare":{"true"}}
+    optional={key:{"true","false"} for key in ("ignorecase","symlinks","longpaths","logallrefupdates")}
+    allowed={**required,**optional}
+    seen=set()
+    for line in lines[1:]:
+        match=re.fullmatch(r"([A-Za-z]+)[ \t]*=[ \t]*([A-Za-z0-9]+)",line)
+        if not match:
+            return False
+        key,value=(part.lower() for part in match.groups())
+        if key in seen or key not in allowed or value not in allowed[key]:
+            return False
+        seen.add(key)
+    return required.keys()<=seen
+
+
 def validate_restored_files(root):
     from nginx_qa.managed_runtime_v3 import file_digest
     from nginx_qa.managed_git_safety import git
@@ -898,7 +919,7 @@ def validate_restored_files(root):
     need(not (repo/"objects"/"info"/"alternates").exists()
          and not (repo/"objects"/"info"/"http-alternates").exists()
          and not any(p.is_file() for p in (repo/"hooks").glob("*"))
-         and re.fullmatch(r"\[core\]\s*repositoryformatversion\s*=\s*0\s*filemode\s*=\s*(true|false)\s*bare\s*=\s*true\s*",read_private(repo/"config",4096).decode("ascii"),re.I),
+         and valid_local_bare_config(read_private(repo/"config",4096).decode("ascii")),
          "LOCAL_BACKUP_GIT_CONFIG_INVALID")
     task_repository(root)
     git(repo,"fsck","--full","--no-reflogs")
