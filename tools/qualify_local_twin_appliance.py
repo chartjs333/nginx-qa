@@ -198,10 +198,12 @@ def qualify(root, report, mode, stages, models=None):
                     controls=physiology["nodes"]["heart"]["coupled_proof"]["controls"]
                     assert controls["pump"]==controls["fetal_bypass"]+controls["pulmonary_flow"]
                 page.locator("#refresh").click()
+                expect(page.locator("#status")).to_have_text("Состояние обновлено.",timeout=30000)
                 expect(page.locator("#development-status")).to_contain_text("Этап проверен и сохранён",timeout=30000)
                 page.locator("#development-next").click()
                 next_label=nxt["title"]
                 expect(page.locator("#development-current")).to_have_text(next_label,timeout=30000)
+                expect(page.locator("#status")).to_have_text("Открыт проверенный этап.",timeout=30000)
                 results.append({"stage":nxt["id"],"snapshot":current,"proof":result["proof"],"reviewers":proof["reviewers"],
                                 "physiology_model":physiology["model"],"physiology_sha256":report_hash,
                                 "coupled_balances_checked":True})

@@ -563,6 +563,9 @@ class OnlineIntakeTests(unittest.TestCase):
             expect(page.locator("#physiology-models")).to_contain_text("Баланс связанных резервуаров V3")
             expect(page.locator("#physiology-models")).to_contain_text("Объём крови за минуту")
             expect(page.locator("#physiology-models")).to_contain_text("5,04 L/min")
+            page.set_viewport_size({"width":390,"height":844})
+            self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"))
+            page.set_viewport_size({"width":1280,"height":900})
             if os.environ.get("QA_TWIN_BROWSER_SCREENSHOT"):
                 page.set_viewport_size({"width":1280,"height":900})
                 page.screenshot(path=str(screenshot.with_name("game-physiology.png")),full_page=True)
