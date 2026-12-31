@@ -22,3 +22,11 @@ class PostgresTemporalTwinTests(StoreContract, unittest.TestCase):
                 conn.execute("DROP SCHEMA qa_temporal_twin CASCADE")
         self.addCleanup(cleanup)
         return store
+
+
+from tests.test_temporal_twin_game import GameContract
+
+
+@unittest.skipUnless(os.environ.get("NGINX_QA_TEST_POSTGRES_DSN"), "real PostgreSQL service required")
+class PostgresGameTests(GameContract, unittest.TestCase):
+    make_store = PostgresTemporalTwinTests.make_store

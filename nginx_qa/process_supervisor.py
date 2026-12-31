@@ -15,7 +15,7 @@ current service process and its ancestors are always protected.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -73,6 +73,7 @@ _MINIMAL_ENVIRONMENT = (
     "PATHEXT",
 )
 _HEALTH_FAILURE_THRESHOLD = 3
+_WINDOWS_SPAWN_ATTEMPTS = 3
 _MAX_PID_RECEIPT_BYTES = 64 * 1024
 
 
@@ -4247,15 +4248,31 @@ class ManagedProcessSupervisor:
         try:
             if os.name == "nt":
                 assert job is not None
-                process = _spawn_suspended_in_windows_job(
-                    job,
-                    argv,
-                    cwd=str(context.process["cwd"]),
-                    environment=self._child_environment(context),
-                    stdout_stream=stdout_stream,
-                    stderr_stream=stderr_stream,
+                environment = self._child_environment(context)
+                with ExitStack() as rejected:
+                    for _ in range(_WINDOWS_SPAWN_ATTEMPTS):
+                        child = _spawn_suspended_in_windows_job(
+                            job,
+                            argv,
+                            cwd=str(context.process["cwd"]),
+                            environment=environment,
+                            stdout_stream=stdout_stream,
+                            stderr_stream=stderr_stream,
+                        )
+                        if child.pid not in self.protected_pids:
+                            return child, job, job.name, True, None
+                        # Windows can recycle an exited ancestor's PID. Discard
+                        # only the never-resumed object returned by CreateProcessW
+                        # via its original handle, never by PID or Job. Keep the
+                        # handle open across retries to pin the rejected ID.
+                        rejected.callback(child.close)
+                        child.kill()
+                        child.wait(timeout=5)
+                raise ManagedProcessSupervisorError(
+                    PROCESS_LAUNCH_FAILED,
+                    "Windows repeatedly allocated a protected PID",
+                    process_id=str(context.process["process_id"]),
                 )
-                return process, job, job.name, True, None
             process = subprocess.Popen(
                 argv,
                 cwd=str(context.process["cwd"]),

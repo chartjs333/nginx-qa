@@ -28,6 +28,7 @@ COPY nginx_qa/ ./nginx_qa/
 COPY schemas/ ./schemas/
 COPY prompts/ ./prompts/
 COPY tools/migrate_registry_sqlite.py tools/migrate_registry_postgres.py ./tools/
+COPY tools/local_temporal_twin.py tools/evaluate_temporal_twin_task.py ./tools/
 USER 10001:10001
 EXPOSE 8025
 ENTRYPOINT ["python", "-m", "server_admin"]

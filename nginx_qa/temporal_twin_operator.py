@@ -70,11 +70,13 @@ def catalog(document):
 
 
 def validate_spec(spec):
-    exact(spec, ("twinId", "branch"), ("snapshot", "suspend"))
+    exact(spec, ("twinId", "branch"), ("snapshot", "suspend", "followGame"))
     twin, branch = name(spec["twinId"]), name(spec["branch"])
     if "snapshot" in spec:
         sha(spec["snapshot"])
     require(type(spec.get("suspend", False)) is bool, "INVALID_SPEC")
+    require(type(spec.get("followGame", False)) is bool and
+            (not spec.get("followGame") or (branch == "game" and "snapshot" not in spec)), "INVALID_SPEC")
     return twin, branch
 
 
@@ -233,12 +235,14 @@ class Operator:
                     self._retire(old)
                 self._status(cr, "Applying" if remaining else "Suspended", "Suspending" if remaining else "Suspended")
                 return
-            path = f"/v1/twins/{twin}/branches/{branch}/plan"
+            path = (f"/v1/twins/{twin}/game/plan" if cr["spec"].get("followGame")
+                    else f"/v1/twins/{twin}/branches/{branch}/plan")
             if "snapshot" in cr["spec"]:
                 path += "?" + urlencode({"snapshot": cr["spec"]["snapshot"]})
             plan = self.engine.call("GET", path)
             require(plan["twin"] == twin and plan["branch"] == branch
                     and plan["mode"] in ("observed", "simulation", "forecast"), "PLAN_IDENTITY_MISMATCH")
+            require(not cr["spec"].get("followGame") or plan["mode"] == "simulation", "PLAN_IDENTITY_MISMATCH")
             snap = sha(plan["snapshot"])
             require("snapshot" not in cr["spec"] or snap == cr["spec"]["snapshot"], "PLAN_IDENTITY_MISMATCH")
             nodes = plan["nodes"]

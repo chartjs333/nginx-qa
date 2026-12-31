@@ -305,3 +305,318 @@ class OnlineIntakeTests(unittest.TestCase):
         with sqlite3.connect(target/"managed-runtime-v3.sqlite3") as c:
             rows=c.execute("SELECT status FROM v3_intake_requests ORDER BY status").fetchall()
         self.assertEqual(rows,[("activated",),("pending",)])
+
+    def test_game_evolution_real_intake_phone_result_and_review_gate(self):
+        """Actual PG intake, Git, phone discovery, ACK, two review decisions.
+
+        Worker responses are deterministic fixtures, not an LLM provider call.
+        """
+        import secrets
+        from nginx_qa.temporal_twin_game import Game
+        from nginx_qa import temporal_twin_development as life
+        from nginx_qa.temporal_twin_http import Policy, create_app as twin_app
+        from nginx_qa.temporal_twin_native import GitTaskPublisher, NativeBridge, marker, RESULT, TASK, PHYSIOLOGY_RESULT
+        from nginx_qa.temporal_twin import canonical, decode
+        from tools.evaluate_temporal_twin_task import calculate
+        from nginx_qa.managed_v3_agent import stage_agent_result
+        from nginx_qa import managed_v3_workflow as workflow
+        from tests.test_postgres_temporal_twin import PostgresTemporalTwinTests
+        from tests.test_temporal_twin_game import TWIN, TIME, GAME, topology, policy_for
+        from tools.managed_sequence_client import SequentialClient, ProtocolError
+
+        twin_store = PostgresTemporalTwinTests.make_store(self)
+        game = Game(twin_store)
+        game.initialize()
+        initial = twin_store.create(TWIN, "admin", {"request_id":"create","time":TIME,
+                                                     "graph":topology("genome")})["snapshot"]
+        token, source_token, admin_token = (secrets.token_hex(32) for _ in range(3))
+        policy = policy_for({"player": token, "source": source_token, "admin": admin_token})
+        app = twin_app(twin_store, lambda: Policy(policy), game)
+        web = TestClient(app)
+        page = None
+        if os.environ.get("QA_TWIN_BROWSER") == "1":
+            from tools.temporal_twin_game_browser import browser_game
+            context = browser_game(app,TWIN,token,source_token)
+            page = context.__enter__()
+            self.addCleanup(context.__exit__,None,None,None)
+            initial = twin_store.head(TWIN,"actual")["id"]
+            page.locator(".hotspot.heart").click()
+            page.get_by_role("button", name="Добавить эту модель").click()
+            self.assertEqual(page.locator("#node").input_value(),"heart")
+            page.locator("#gain").fill("0.60")
+            page.locator("#input-node").select_option("genome")
+            page.locator("#time").fill("2000-01-02T00:00:00Z")
+            page.get_by_role("button",name="Передать агентам").click()
+            page.get_by_text("Ожидает спринт",exact=False).wait_for()
+            task = game.list(TWIN)[0]
+        else:
+            observation = {"event_id":"original-interaction","observed_at":"2000-01-01T01:00:00Z","node":"genome",
+                           "measurements":{"progress":{"value":0.6,"unit":"synthetic-unit"}}}
+            r=web.post("/v1/twins/"+TWIN+"/observations",json=observation,headers={"Authorization":"Bearer "+source_token})
+            self.assertEqual(r.status_code,200,r.text)
+            initial=r.json()["snapshot"]
+            request = {"request_id":"game-first", "base":initial, "time":"2000-01-02T00:00:00Z",
+                       "graph":topology("genome","heart")}
+            response = web.post(GAME+"/scenarios", json=request, headers={"Authorization":"Bearer "+token})
+            self.assertEqual(response.status_code,200,response.text)
+            task = response.json()
+        publisher = GitTaskPublisher(self.f.canonical_remote, {"url":str(self.f.remote),"allow_create":True},
+                                      "refs/heads/main", self.f.commit, scratch=self.store.scratch, allow_local=True)
+        bridge = NativeBridge(game,self.a_intake,publisher,"9002","main",
+                              lambda t,a: policy["actors"][a]["enabled"])
+        # Same deterministic task commit; no branch overwrite or duplicate sprint.
+        self.assertEqual(publisher.publish(game.get(TWIN,task["id"])),publisher.publish(game.get(TWIN,task["id"])))
+        self.assertEqual(bridge.once(TWIN),1)
+        task = game.get(TWIN,task["id"])
+        sprint = task["binding"]["sprint"]
+        self.assertEqual(self.counts()[0],1)
+        self.assertEqual(bridge.once(TWIN),0)
+        agents = TestClient(agent_app(self.b_protocol))
+        class LocalSequence(SequentialClient):
+            def _request(self,path,credential,payload=None,*,method="POST"):
+                r=agents.request(method,path,json=payload,headers={ROLE_TOKEN_HEADER:credential})
+                if r.status_code!=200:
+                    raise ProtocolError(r.status_code)
+                return r.json()
+        sequence = LocalSequence("http://127.0.0.1",TOKEN,"https://"+self.f.canonical_remote+".git","9002")
+
+        def submit_worker(suffix, data, *, corrupt_physiology=False):
+            identity = sequence.whoami()
+            self.assertEqual(identity["agent"]["phone"],"2864")
+            aid=identity["active_task"]["id"]
+            seq=sequence.acknowledge(aid)
+            self.assertTrue(seq["execution_authorized"])
+            state=self.store.state("9002",sprint)["state"]
+            assignment=next(a for a in state["assignments"] if a["assignment_id"]==aid)
+            workspace=next(w for w in state["workspaces"] if w["workspace_id"]==assignment["workspace_id"])
+            repo=self.root/("game-result-"+suffix)
+            self.f.git("clone",str(self.store.artifacts/(workspace["artifact"]+".bundle")),str(repo))
+            self.f.git("checkout","-B",workspace["native_branch"],workspace["head"],cwd=repo)
+            self.f.git("config","user.name","Synthetic agent",cwd=repo)
+            self.f.git("config","user.email","agent@example.invalid",cwd=repo)
+            (repo/RESULT).write_text(canonical(data),encoding="utf-8")
+            independently_calculated=calculate(decode((repo/TASK).read_bytes()))
+            if corrupt_physiology:
+                independently_calculated["validated"]=True
+            (repo/PHYSIOLOGY_RESULT).write_text(canonical(independently_calculated),encoding="utf-8")
+            self.f.git("add",RESULT,PHYSIOLOGY_RESULT,cwd=repo)
+            self.f.git("commit","-m","Synthetic model result",cwd=repo)
+            bundle=self.root/("game-result-"+suffix+".bundle")
+            self.f.git("bundle","create",str(bundle),"HEAD",cwd=repo)
+            commit=self.f.git("rev-parse","HEAD",cwd=repo)
+            stage_agent_result(self.store,"9002",sprint,aid,bundle)
+            result=sequence.submit({"assignment_id":aid,"status":"DONE","result":"Synthetic model result",
+                "from_commit":assignment["initial_head_commit"],"git_commit":commit,"git_branch":workspace["legacy_branch"]})
+            self.assertEqual(result["status"],"REVIEWS_PENDING")
+            return workflow.status(self.store,"9002",sprint)["active_reviews"]
+
+        def decide(review, decision):
+            phone=review["reviewer_phone"]
+            headers={ROLE_TOKEN_HEADER:"test-only-role-"+phone}
+            path="/api/v1/projects/9002/agents/"+phone+"/whoami"
+            identity=agents.post(path,json={"message":"Who am I?"},headers=headers)
+            self.assertEqual(identity.status_code,200,identity.text)
+            self.assertEqual(identity.json()["assignment_kind"],"review")
+            self.assertEqual(identity.json()["assignment"]["assignment_id"],review["assignment_id"])
+            body={"assignment_id":review["assignment_id"],"status":decision}
+            if decision=="REJECT":
+                body["feedback"]="Correct the synthetic graph result."
+            r=agents.post(path,json=body,headers=headers)
+            self.assertEqual(r.status_code,200,r.text)
+
+        bad={**marker(task),"graph":topology("genome")}
+        reviews=submit_worker("bad",bad,corrupt_physiology=True)
+        decide(reviews[0],"REJECT")
+        self.assertEqual(bridge.once(TWIN),0)
+        self.assertEqual(game.get(TWIN,task["id"])["status"],"submitted")
+        reviews=submit_worker("corrected",marker(task))
+        self.assertEqual(len(reviews),2)
+        self.assertNotEqual(reviews[0]["reviewer_phone"],reviews[1]["reviewer_phone"])
+        decide(reviews[0],"APPROVE")
+        self.assertEqual(bridge.once(TWIN),0)
+        decide(reviews[1],"APPROVE")
+        self.assertTrue(workflow.reconcile_one(self.store,"9002",sprint,{}))
+        # Revocation prevents publication even after a completed native sprint.
+        policy["actors"]["player"]["enabled"]=False
+        self.assertEqual(bridge.once(TWIN),0)
+        policy["actors"]["player"]["enabled"]=True
+        self.assertEqual(bridge.once(TWIN),1)
+        result=game.get(TWIN,task["id"])["result"]
+        self.assertEqual(twin_store.snapshot(TWIN,result["snapshot"])["mode"],"simulation")
+        self.assertEqual(len(twin_store.snapshot(TWIN,result["snapshot"])["graph"]["nodes"]),2)
+        self.assertEqual(twin_store.head(TWIN,"actual")["id"],initial)
+        self.assertEqual(bridge.once(TWIN),0)
+        self.assertEqual(self.counts()[0],1)
+        if page is not None:
+            page.get_by_role("button",name="Обновить").click()
+            page.get_by_text("Проверено и сохранено",exact=False).wait_for()
+            page.get_by_role("button",name="Открыть историю").click()
+            page.locator("#organ-grid").get_by_text("Сердце",exact=True).first.wait_for()
+            page.locator(".hotspot.heart").click()
+            if os.environ.get("QA_TWIN_BROWSER_SCREENSHOT"):
+                screenshot = Path(os.environ["QA_TWIN_BROWSER_SCREENSHOT"])
+                page.screenshot(path=str(screenshot),full_page=True)
+                page.set_viewport_size({"width":390,"height":844})
+                self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"))
+                page.screenshot(path=str(screenshot.with_name(screenshot.stem+"-mobile.png")),full_page=True)
+                page.set_viewport_size({"width":1280,"height":900})
+            page.get_by_role("button",name="Машина времени",exact=True).click()
+            page.locator("#compare-a").select_option(initial)
+            page.locator("#compare-b").select_option(result["snapshot"])
+            page.get_by_role("button",name="Сравнить",exact=True).click()
+            page.get_by_text("Добавлена: Сердце",exact=True).wait_for()
+            page.get_by_role("button",name="Архитектор",exact=True).click()
+            page.locator("#technical-scenario").select_option(task["id"])
+            page.locator("#admin-token").fill(token)
+            page.get_by_role("button",name="Показать технические сведения").click()
+            page.get_by_text("Этому ключу не разрешён",exact=False).wait_for()
+            self.assertEqual(page.locator("#architecture-result").inner_text(),"")
+            page.locator("#admin-token").fill(admin_token)
+            page.get_by_role("button",name="Показать технические сведения").click()
+            page.get_by_text("Подтверждённая Git-квитанция").wait_for()
+            self.assertEqual(page.locator("#admin-token").input_value(),"")
+            page.get_by_text("Желаемый план Kubernetes").wait_for()
+            page.get_by_role("button",name="Сценарии",exact=False).first.click()
+            page.get_by_role("button",name="Запустить сценарий").click()
+            page.get_by_text("Сценарий выбран для оператора.").wait_for()
+        # Continue from the observed single cell, not the separate free-form
+        # heart experiment. Every curriculum milestone uses a new real sprint.
+        # There is no special browser endpoint or synthetic approval shortcut.
+        base = initial
+        life_results=[{"stage":"cell","snapshot":initial,"models":1,"links":0}]
+        if page is not None:
+            from playwright.sync_api import expect
+            page.get_by_role("button",name="Организм",exact=True).click()
+            page.locator("#history").select_option(initial)
+            expect(page.locator("#development-shortcut-title")).to_have_text("Одна клетка")
+            page.get_by_role("button",name="Развитие",exact=True).click()
+            expect(page.locator("#development-current")).to_have_text("Одна клетка")
+            if os.environ.get("QA_TWIN_BROWSER_SCREENSHOT"):
+                screenshot=Path(os.environ["QA_TWIN_BROWSER_SCREENSHOT"])
+                page.screenshot(path=str(screenshot.with_name("game-cell.png")),full_page=True)
+        for index, spec in enumerate(life.STAGES[1:],1):
+            stage,title=spec[:2]
+            if page is not None:
+                page.locator("#development-next").click()
+                expect(page.locator("#development-status")).to_contain_text("Ожидает спринт")
+                candidates=[r for r in game.list(TWIN) if r["status"]=="pending"
+                            and game.get(TWIN,r["id"])["proposal"]["base"]==base]
+                self.assertEqual(len(candidates),1)
+                row=candidates[0]
+            else:
+                response=web.post(GAME+"/development",headers={"Authorization":"Bearer "+token},
+                                  json={"request_id":"life-"+stage,"base":base})
+                self.assertEqual(response.status_code,200,response.text)
+                row=response.json()
+            self.assertEqual(bridge.once(TWIN),1)
+            task=game.get(TWIN,row["id"])
+            sprint=task["binding"]["sprint"]
+            reviews=submit_worker("life-"+stage,marker(task))
+            self.assertEqual(len(reviews),2)
+            self.assertNotEqual(reviews[0]["reviewer_phone"],reviews[1]["reviewer_phone"])
+            decide(reviews[0],"APPROVE")
+            self.assertEqual(bridge.once(TWIN),0)
+            self.assertEqual(game.get(TWIN,row["id"])["status"],"submitted")
+            decide(reviews[1],"APPROVE")
+            self.assertTrue(workflow.reconcile_one(self.store,"9002",sprint,{}))
+            self.assertEqual(bridge.once(TWIN),1)
+            result=game.get(TWIN,row["id"])["result"]
+            snap=twin_store.snapshot(TWIN,result["snapshot"])
+            nodes,links=life.topology(index)
+            self.assertEqual(set(snap["graph"]["nodes"]),nodes)
+            self.assertEqual({(e["from"],e["to"]) for e in snap["graph"]["edges"]},links)
+            self.assertEqual(snap["change"]["development"]["stage"],stage)
+            self.assertEqual(snap["parent"],base)
+            self.assertEqual(twin_store.head(TWIN,"actual")["id"],initial)
+            self.assertEqual(game.plan(TWIN)["snapshot"],snap["id"])
+            physiology_report=game.physiology_for_snapshot(TWIN,snap["id"])
+            self.assertEqual(physiology_report["provenance"],"reviewed-artifact")
+            self.assertEqual(physiology_report["model"],"physiology-coupled-v3")
+            self.assertFalse(physiology_report["validated"])
+            self.assertTrue(all(a+b+c==d+e+f and c==d for a,b,c,d,e,f in
+                                physiology_report["coupled_contract"]["totals"].values()))
+            self.assertEqual(physiology_report["stage"],stage)
+            self.assertEqual(physiology_report["profile"],"rest" if stage=="adult" else None)
+            base=snap["id"]
+            life_results.append({"stage":stage,"snapshot":base,"models":len(nodes),"links":len(links),
+                                 "native_sprint":sprint,"artifact":result["artifact"],"proof":result["proof"]})
+            if page is not None:
+                page.get_by_role("button",name="Обновить").click()
+                expect(page.locator("#development-status")).to_contain_text("Этап проверен и сохранён")
+                page.locator("#development-next").click()
+                expect(page.locator("#development-current")).to_have_text(title)
+                if stage=="birth" and os.environ.get("QA_TWIN_BROWSER_SCREENSHOT"):
+                    page.screenshot(path=str(screenshot.with_name("game-birth.png")),full_page=True)
+        self.assertEqual(self.counts()[0],len(life.STAGES))
+        self.assertIsNone(game.development_info(TWIN,base)["next"])
+        self.assertEqual(len(game.development_info(TWIN,base)["lineage"]),len(life.STAGES))
+        if page is not None:
+            expect(page.locator("#development-next")).to_be_disabled()
+            if os.environ.get("QA_TWIN_BROWSER_SCREENSHOT"):
+                page.screenshot(path=str(screenshot.with_name("game-development.png")),full_page=True)
+                page.set_viewport_size({"width":390,"height":844})
+                self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"))
+                page.screenshot(path=str(screenshot.with_name("game-development-mobile.png")),full_page=True)
+            page.get_by_role("button",name="Физиология",exact=True).click()
+            expect(page.locator("#physiology-scope")).to_contain_text("Учебный эксперимент: Покой")
+            expect(page.locator("#physiology-scope")).to_contain_text("V3: связанная модель")
+            expect(page.locator("#physiology-models")).to_contain_text("Баланс связанных резервуаров V3")
+            expect(page.locator("#physiology-models")).to_contain_text("Объём крови за минуту")
+            expect(page.locator("#physiology-models")).to_contain_text("5,04 L/min")
+            page.set_viewport_size({"width":390,"height":844})
+            self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"))
+            page.set_viewport_size({"width":1280,"height":900})
+            if os.environ.get("QA_TWIN_BROWSER_SCREENSHOT"):
+                page.set_viewport_size({"width":1280,"height":900})
+                page.screenshot(path=str(screenshot.with_name("game-physiology.png")),full_page=True)
+            page.get_by_role("button",name="Развитие",exact=True).click()
+            # Reopen the cell; next points to the prior reviewed division, not
+            # a new sprint. History remains navigable after completing adulthood.
+            page.locator("#development-roadmap button").first.click()
+            expect(page.locator("#development-current")).to_have_text("Одна клетка")
+            expect(page.locator("#development-next")).to_contain_text("Открыть следующий этап")
+            page.get_by_role("button",name="Выйти",exact=True).click()
+            page.locator("#login").wait_for(state="visible")
+            self.assertEqual(page.locator("#technical").inner_text(),"")
+        # A second, reviewed reference experiment uses the adult SNAPSHOT as
+        # parent but never modifies the adult baseline or the observed source.
+        resting=game.physiology_for_snapshot(TWIN,base)
+        self.assertEqual(resting["nodes"]["heart"]["quantities"]["cardiac_output"]["value"],5.04)
+        adult=snap
+        response=web.post(GAME+"/scenarios",headers={"Authorization":"Bearer "+token},json={
+            "request_id":"physiology-activity","base":base,"parent":adult["change"]["scenario"],
+            "time":adult["time"],"graph":life.document(adult["graph"]),"physiology_profile":"activity"})
+        self.assertEqual(response.status_code,200,response.text)
+        experiment=response.json();self.assertEqual(bridge.once(TWIN),1)
+        task=game.get(TWIN,experiment["id"]);sprint=task["binding"]["sprint"]
+        reviews=submit_worker("physiology-activity",marker(task));decide(reviews[0],"APPROVE")
+        self.assertEqual(bridge.once(TWIN),0);decide(reviews[1],"APPROVE")
+        self.assertTrue(workflow.reconcile_one(self.store,"9002",sprint,{}));self.assertEqual(bridge.once(TWIN),1)
+        activity=game.get(TWIN,experiment["id"])["result"]
+        active=game.physiology_for_snapshot(TWIN,activity["snapshot"])
+        self.assertEqual(active["profile"],"activity")
+        self.assertGreater(active["nodes"]["heart"]["quantities"]["cardiac_output"]["value"],5.04)
+        self.assertEqual(game.physiology_for_snapshot(TWIN,base),resting)
+        self.assertEqual(twin_store.head(TWIN,"actual")["id"],initial)
+        # Even two mistaken approvals cannot publish a modified calculation.
+        bad_response=web.post(GAME+"/scenarios",headers={"Authorization":"Bearer "+token},json={
+            "request_id":"physiology-invalid-evidence","base":base,"parent":adult["change"]["scenario"],
+            "time":adult["time"],"graph":life.document(adult["graph"]),"physiology_profile":"warm-room"})
+        self.assertEqual(bad_response.status_code,200,bad_response.text)
+        bad_row=bad_response.json();self.assertEqual(bridge.once(TWIN),1)
+        task=game.get(TWIN,bad_row["id"]);sprint=task["binding"]["sprint"]
+        reviews=submit_worker("physiology-invalid-evidence",marker(task),corrupt_physiology=True)
+        for review in reviews:decide(review,"APPROVE")
+        self.assertTrue(workflow.reconcile_one(self.store,"9002",sprint,{}));self.assertEqual(bridge.once(TWIN),1)
+        rejected=game.get(TWIN,bad_row["id"])
+        self.assertEqual(rejected["status"],"blocked")
+        self.assertEqual(rejected["error"],"NATIVE_PHYSIOLOGY_RESULT_MISMATCH")
+        self.assertEqual(game.plan(TWIN)["snapshot"],activity["snapshot"])
+        if os.environ.get("QA_TWIN_GAME_REPORT"):
+            Path(os.environ["QA_TWIN_GAME_REPORT"]).write_text(json.dumps({
+                "synthetic":True,"browser":page is not None,"original_observation":True,
+                "native_sprint":life_results[-1]["native_sprint"],"native_phones":["2864","2891","2892"],
+                "rejection_and_rework":True,"two_approvals":True,"actual_unchanged_after_correction":True,
+                "final_simulation":result,"organ_components":len(life.topology(len(life.STAGES)-1)[0]),
+                "life_stages":life_results,"all_development_transitions_native_reviewed":True,
+                "physiology_experiment":activity,"physiology_reference":active,"invalid_physiology_blocked":True,"provider_api_calls":0},indent=2),encoding="utf-8")

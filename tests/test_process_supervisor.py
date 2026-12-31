@@ -572,6 +572,80 @@ class ManagedProcessSupervisorTests(ManagedImportFixture):
         self.assertEqual(state["port_leases"][0]["status"], "released")
         self.assertEqual(managed_activation_invariant_issues(state), ())
 
+    def test_recycled_protected_pid_is_replaced_before_resume(self) -> None:
+        importer, result = self.activate_manifest(
+            self.single_process_manifest("--mode", "serve")
+        )
+        supervisor = self.supervisor(importer)
+        sprint = result.response["sprint_id"]
+        spawn = process_supervisor_module._spawn_suspended_in_windows_job
+        children = []
+
+        def collide_once(*args, **kwargs):
+            child = spawn(*args, **kwargs)
+            if not children:
+                # Force a numeric collision on a real suspended child without
+                # changing the process handle or the supervisor's ancestry.
+                supervisor.protected_pids |= {child.pid}
+            children.append(child)
+            return child
+
+        with patch.object(
+            process_supervisor_module, "_spawn_suspended_in_windows_job", collide_once
+        ), patch.object(
+            process_supervisor_module._WindowsJob,
+            "resume",
+            wraps=process_supervisor_module._WindowsJob.resume,
+        ) as resume:
+            outcomes = supervisor.reconcile(project_id=self.project_id, sprint_id=sprint)
+        self.assertEqual([item.state for item in outcomes], ["HEALTHY"])
+        self.assertGreaterEqual(len(children), 2)
+        resume.assert_called_once_with(children[-1])
+        for rejected in children[:-1]:
+            self.assertIn(rejected.pid, supervisor.protected_pids)
+            self.assertIsNotNone(rejected.returncode)
+            self.assertTrue(rejected._handle.closed)
+        state = importer.store.runtime_state(self.project_id, sprint)
+        (process,) = state["processes"]
+        self.assertEqual(process["pid"], children[-1].pid)
+        self.assertNotIn(process["pid"], supervisor.protected_pids)
+        stopped = supervisor.stop(self.project_id, sprint, process["process_id"])
+        self.assertEqual(stopped.state, "STOPPED")
+
+    def test_repeated_protected_pid_collisions_fail_before_resume(self) -> None:
+        importer, result = self.activate_manifest(
+            self.single_process_manifest("--mode", "serve")
+        )
+        supervisor = self.supervisor(importer)
+        context = supervisor._repository.contexts(
+            project_id=self.project_id, sprint_id=result.response["sprint_id"]
+        )[0]
+        spawn = process_supervisor_module._spawn_suspended_in_windows_job
+        children = []
+
+        def collide(*args, **kwargs):
+            child = spawn(*args, **kwargs)
+            supervisor.protected_pids |= {child.pid}
+            children.append(child)
+            return child
+
+        with (
+            patch.object(
+                process_supervisor_module, "_spawn_suspended_in_windows_job", collide
+            ),
+            (self.base / "out.log").open("wb") as stdout,
+            (self.base / "err.log").open("wb") as stderr,
+            self.assertRaises(ManagedProcessSupervisorError) as raised,
+        ):
+            supervisor._spawn(context, stdout, stderr)
+        self.assertEqual(raised.exception.code, PROCESS_LAUNCH_FAILED)
+        self.assertEqual(len(children), process_supervisor_module._WINDOWS_SPAWN_ATTEMPTS)
+        for child in children:
+            self.assertIsNotNone(child.returncode)
+            self.assertTrue(child._handle.closed)
+        marker = Path(context.process["runtime_root"]) / "managed-child-marker.json"
+        self.assertFalse(marker.exists())
+
     def test_normalized_lease_drift_is_rejected_before_spawn(self) -> None:
         importer, result = self.activate_manifest(
             self.single_process_manifest("--mode", "serve")
@@ -1787,9 +1861,12 @@ class ManagedProcessSupervisorTests(ManagedImportFixture):
                     marker = json.loads(marker_path.read_text(encoding="utf-8"))
                 except (OSError, json.JSONDecodeError):
                     marker = {}
-                if isinstance(marker.get("descendant_pid"), int):
+                if marker.get("state") == "listening" and isinstance(
+                    marker.get("descendant_pid"), int
+                ):
                     break
             time.sleep(0.05)
+        self.assertEqual(marker.get("state"), "listening")
         descendant_pid = marker.get("descendant_pid")
         self.assertIsInstance(descendant_pid, int)
         assert isinstance(descendant_pid, int)

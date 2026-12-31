@@ -12,7 +12,10 @@ import time
 import uuid
 
 from nginx_qa.temporal_twin import TwinError
+from nginx_qa import temporal_twin_development as life
+from nginx_qa.temporal_twin_organs import MODELS
 from nginx_qa.temporal_twin_client import Client
+from nginx_qa.temporal_twin_http import Policy
 from nginx_qa.temporal_twin_operator import credential_name, OWNER, tag
 from tools.render_temporal_twin import render
 from tools.sync_temporal_twin import sync_once
@@ -20,6 +23,7 @@ from tools.advance_temporal_twin import advance_once
 
 NS = "temporal-twin-qualification"
 TWIN = "demo-001"
+LIFE_TWIN = "demo-life"
 
 
 def kube(*args, capture=False, data=None, timeout=180, private=False):
@@ -105,10 +109,10 @@ def observe(event_id, i, value):
             "measurements": {"signal": {"value": value, "unit": "units"}}}
 
 
-def cr(name, branch="actual", snapshot=None):
+def cr(name, branch="actual", snapshot=None, *, twin=TWIN):
     return {"apiVersion": "twins.nginxqa.io/v1alpha1", "kind": "TemporalTwin",
             "metadata": {"name": name, "namespace": NS},
-            "spec": {"twinId": TWIN, "branch": branch, **({"snapshot": snapshot} if snapshot else {})}}
+            "spec": {"twinId": twin, "branch": branch, **({"snapshot": snapshot} if snapshot else {})}}
 
 
 def wait_state(name, snapshot=None, phase="Ready"):
@@ -134,34 +138,46 @@ def setup(root):
     cfg = {"namespace": NS, "server_image": "nginxqa-server:local", "pull_policy": "Never",
            "authority_id": str(uuid.uuid4()), "database_cidrs": [os.environ["TWIN_TEST_DB_IP"] + "/32"],
            "kube_api_cidrs": sorted({ip + ("/128" if ":" in ip else "/32") for ip in ips}),
-           "kube_api_ports": sorted(set(ports))}
+           "kube_api_ports": sorted(set(ports)), "game_enabled": True}
     apply(render(cfg, "namespace"))
     actors = {}
     tokens = {}
     for role, ident, extra in (
-        ("admin", "admin", {}), ("operator", "operator", {}),
+        ("admin", "admin", {}), ("operator", "operator", {}), ("player", "player", {}),
+        ("player", "life-player", {}),
         ("source", "source", {"scope": {"a": ["signal"], "b": ["signal"]}}),
-        ("module", "node-a", {"scope": ["a"], "branches": ["actual", "forecast", "sim"]}),
-        ("module", "node-b", {"scope": ["b"], "branches": ["actual", "forecast", "sim"]}),
-    ):
+        ("module", "node-a", {"scope": ["a"], "branches": ["actual", "forecast", "sim"], "game_scenarios": True}),
+        ("module", "node-b", {"scope": ["b"], "branches": ["actual", "forecast", "sim"], "game_scenarios": True}),
+        ("module", "node-heart", {"scope": ["heart"], "branches": [], "game_scenarios": True}),
+        ("module", "node-lung", {"scope": ["lung"], "branches": [], "game_scenarios": True}),
+    ) + tuple(("module", "life-"+node, {"scope":[node], "branches":["actual"] if node=="genome" else [], "game_scenarios":True})
+              for node in sorted(MODELS)):
         token = secrets.token_urlsafe(32)
         path = root / (ident + ".token")
         path.write_text(token); path.chmod(0o600)
         tokens[ident] = path
-        actors[ident] = {"role": role, "enabled": True, "twins": [TWIN],
+        actors[ident] = {"role": role, "enabled": True,
+                         "twins": [LIFE_TWIN] if ident.startswith("life-") else ([TWIN,LIFE_TWIN] if role in ("admin","operator") else [TWIN]),
                          "sha256": hashlib.sha256(token.encode()).hexdigest(), **extra}
+    # Fail fast before publishing the credential policy or starting pods.
+    Policy({"actors": actors})
     password = (root / "password").read_text().strip()
     secret("temporal-twin-db", {"dsn": f"postgresql://postgres:{password}@{os.environ['TWIN_TEST_DB_IP']}:5432/postgres"})
     secret("temporal-twin-policy", {"policy.json": json.dumps({"actors": actors})})
     secret("temporal-twin-operator", {"token": tokens["operator"].read_text()})
-    for node in ("a", "b"):
+    for node in ("a", "b", "heart", "lung"):
         secret(credential_name(TWIN, node), {"token": tokens["node-" + node].read_text()})
+    for node in sorted(MODELS):
+        secret(credential_name(LIFE_TWIN,node), {"token":tokens["life-"+node].read_text()})
     apply({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "temporal-twin-catalog", "namespace": NS},
-           "immutable": True, "data": {"modules.json": json.dumps({"reference": {
+           "immutable": True, "data": {"modules.json": json.dumps({module: {
                 "image": "nginxqa-server:local", "pull_policy": "Never",
-                "command": ["python", "-m", "nginx_qa.temporal_twin_worker"], "health_port": 8080}})}})
+                "command": ["python", "-m", "nginx_qa.temporal_twin_worker"], "health_port": 8080}
+                for module in ("reference", *sorted(MODELS))})}})
     apply(render(cfg, "bootstrap"))
     kube("wait", "--for=condition=complete", "job/temporal-twin-bootstrap", "--timeout=180s", timeout=190)
+    apply(render(cfg, "game"))
+    kube("wait", "--for=condition=complete", "job/temporal-twin-game-migration", "--timeout=180s", timeout=190)
     apply(render(cfg), dry=True)
     apply(render(cfg))
     kube("wait", "--for=condition=Established", "crd/temporaltwins.twins.nginxqa.io", "--timeout=60s")
@@ -169,6 +185,60 @@ def setup(root):
     kube("rollout", "status", "deployment/temporal-twin-operator", "--timeout=180s", timeout=190)
     return tokens
 
+
+def approve_fixture(api, twin, scenario):
+    """Only for this disposable cluster test; no production approval endpoint."""
+    kube("exec", api, "--", "python", "-c",
+         "import sys; from nginx_qa.temporal_twin_http import configured_store; "
+         "from nginx_qa.temporal_twin_game import Game; from nginx_qa.temporal_twin_native import marker; "
+         "g=Game(configured_store()); t,i=sys.argv[1:]; "
+         "b={'project':'fixture','sprint':'fixture','intake':'fixture','source_commit':'a'*40}; "
+         "g.bind(t,i,b); g.apply_verified(t,i,{'binding':b,'result_key':'fixture','commit':'b'*40,"
+         "'bundle':'c'*64,'reviewers':['fixture-a','fixture-b'],'marker':marker(g.get(t,i))})",
+         twin, scenario)
+
+
+def deploy_life(admin, player, api):
+    """Run actual scoped workers at every approved stage (review fixture)."""
+    path="/v1/twins/"+LIFE_TWIN
+    initial=admin.call("POST",path,{"request_id":"life-root","time":timestamp(0),
+        "graph":{"nodes":[{"id":"genome","kind":"organ-model","module":"genome",
+                            "params":{"level":0.5,"gain":0.6}}],"edges":[]}})["snapshot"]
+    base=initial
+    report=[{"stage":"cell","snapshot":base,"models":1,"links":0}]
+    # The observed cell can be deployed directly by the trusted operator.
+    apply(cr("life-cell","actual",initial,twin=LIFE_TWIN))
+    wait_state("life-cell",initial)
+    kube("delete","temporaltwin","life-cell","--wait=true")
+    for index,s in enumerate(life.STAGES[1:],1):
+        stage=s[0]
+        request={"request_id":"life-"+stage,"base":base}
+        scenario=player.call("POST",path+"/game/development",request)
+        assert scenario["status"]=="pending"
+        if index>1:
+            assert admin.call("GET",path+"/game/plan")["snapshot"]==base
+        approve_fixture(api,LIFE_TWIN,scenario["id"])
+        next_stage=player.call("GET",path+"/game/development/"+base)["next"]
+        assert next_stage["status"]=="applied"
+        base=next_stage["result"]["snapshot"]
+        if index==1:
+            obj=cr("life-game","game",twin=LIFE_TWIN)
+            obj["spec"]["followGame"]=True
+            apply(obj)
+        wait_state("life-game",base)
+        uid=get("temporaltwin","life-game")["metadata"]["uid"]
+        deployments=get("deployments","-l",OWNER+"="+tag(uid))["items"]
+        expected,links=life.topology(index)
+        actual={next(v["value"] for v in d["spec"]["template"]["spec"]["containers"][0]["env"]
+                     if v["name"]=="TWIN_NODE") for d in deployments}
+        assert actual==expected
+        snap=admin.call("GET",path+"/snapshots/"+base)
+        assert {(e["from"],e["to"]) for e in snap["graph"]["edges"]}==links
+        assert admin.call("GET",path+"/branches/actual/head")["id"]==initial
+        report.append({"stage":stage,"snapshot":base,"models":len(expected),"links":len(links)})
+        print(json.dumps({"life_reconciliation":report[-1]}),flush=True)
+    assert player.call("GET",path+"/game/development/"+base)["next"] is None
+    return report
 
 def main():
     if os.environ.get("QA_TWIN_DISPOSABLE") != "1" or not os.environ.get("KUBECONFIG"):
@@ -235,6 +305,37 @@ def main():
         wait_state("actual", retired)
         assert admin.call("GET", path + "/snapshots/" + first)["graph"]["nodes"].keys() == {"a"}
         assert admin.call("GET", path + "/branches/forecast/head")["id"] == forecast
+        # The native review path is separately exercised with real Runtime v3
+        # in the PostgreSQL job. Here a disposable trusted fixture isolates
+        # actual Kubernetes reconciliation and model-worker readiness.
+        player = cli(port, tokens["player"])
+        organ_graph = {"nodes": [{"id": "heart", "kind": "organ-model", "module": "heart",
+                                 "params": {"level": 0.4, "gain": 0.5}},
+                                {"id": "lung", "kind": "organ-model", "module": "lung",
+                                 "params": {"level": 0.6, "gain": 0.5}}],
+                       "edges": [{"from": "heart", "to": "lung", "relation": "signal"}]}
+        scenario = player.call("POST", path + "/game/scenarios", {"request_id": "game-organ",
+                               "base": retired, "time": timestamp(27), "graph": organ_graph})
+        api = wait(lambda: pods("api"))[0]["metadata"]["name"]
+        approve_fixture(api, TWIN, scenario["id"])
+        selected = player.call("GET", path + "/game/scenarios")[0]["result"]
+        game_cr = cr("game", "game")
+        game_cr["spec"]["followGame"] = True
+        apply(game_cr)
+        wait_state("game", selected["snapshot"])
+        model_a = admin.call("GET", path + "/snapshots/" + selected["snapshot"] + "/nodes/heart")["organ_model"]
+        model_b = admin.call("GET", path + "/snapshots/" + selected["snapshot"] + "/nodes/lung")["organ_model"]
+        assert model_a["outputs"] != model_b["outputs"] and not model_a["validated"]
+        assert admin.call("GET", path + "/branches/actual/head")["id"] == retired
+        life_player=cli(port,tokens["life-player"])
+        for restricted, other in ((player,LIFE_TWIN),(life_player,TWIN)):
+            try:
+                restricted.call("GET", "/v1/twins/"+other+"/game/scenarios")
+            except TwinError as exc:
+                assert exc.status==403
+            else:
+                raise AssertionError("player crossed twin scope")
+        life_report=deploy_life(admin,life_player,api)
     assert wait(lambda: len(pods("api")) == 2)
     actual_cr = get("temporaltwin", "actual")
     deployments = get("deployments", "-l", OWNER + "=" + tag(actual_cr["metadata"]["uid"]))["items"]
@@ -253,7 +354,9 @@ def main():
                       "operator_replacement": True, "dynamic_module_lifecycle": True, "automatic_time_state_rules": True,
                       "forecast_isolation": True, "unapproved_image_blocked": True,
                       "pinned_projection": True, "source_scope_and_rbac": True,
-                      "actual": retired, "forecast": forecast}), flush=True)
+                      "game_follow_synthetic_review_fixture": True, "real_organ_model_workers": True,
+                      "actual": retired, "forecast": forecast, "life_stages":life_report,
+                      "life_worker_reconciliation":True}), flush=True)
 
 
 if __name__ == "__main__":

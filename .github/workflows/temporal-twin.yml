@@ -1,22 +1,39 @@
 name: Temporal Digital Twin P0 qualification
 on:
   push:
-    branches: [codex/native-registry-read-index]
+    branches: [codex/native-registry-read-index, codex/temporal-digital-twin-integration]
     paths:
       - nginx_qa/**
       - tools/*temporal_twin*
+      - tools/local_twin_launcher.py
+      - tools/qualify_local_twin_appliance.py
+      - compose.twin.local.yaml
+      - '*.bat'
       - tests/*temporal_twin*
       - deploy/temporal-twin/**
       - Dockerfile.server
       - requirements*.txt
       - .github/workflows/temporal-twin.yml
   workflow_dispatch:
+    inputs:
+      real_local_llm:
+        description: Qualify all nine transitions with the default local Ollama model (no API key)
+        type: boolean
+        default: false
+      candidate_model:
+        description: Optional separate one-transition candidate qualification (not the default-model gate)
+        type: choice
+        default: none
+        options:
+          - none
+          - "qwen2.5:3b"
+          - "qwen2.5-coder:3b"
 permissions:
   contents: read
 jobs:
   postgres:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
     services:
       postgres:
         image: postgres:16
@@ -38,10 +55,89 @@ jobs:
           python-version: "3.12"
       - run: python -m pip install -r requirements-dev.txt -r requirements-postgres.txt
       - run: python -m unittest discover -s tests -p "*temporal_twin*.py" -v
+      - name: Install browser for isolated game qualification
+        run: |
+          python -m pip install playwright==1.51.0
+          python -m playwright install --with-deps chromium
+      - name: Play one synthetic life through real native intake and two phone reviewers
+        env:
+          QA_TWIN_BROWSER: "1"
+          QA_TWIN_BROWSER_SCREENSHOT: ${{ runner.temp }}/game-browser.png
+          QA_TWIN_GAME_REPORT: ${{ runner.temp }}/game-report.json
+        run: python -m unittest tests.test_postgres_managed_intake.OnlineIntakeTests.test_game_evolution_real_intake_phone_result_and_review_gate -v
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: synthetic-game-qualification
+          path: |
+            ${{ runner.temp }}/game-browser.png
+            ${{ runner.temp }}/game-browser-mobile.png
+            ${{ runner.temp }}/game-cell.png
+            ${{ runner.temp }}/game-birth.png
+            ${{ runner.temp }}/game-development.png
+            ${{ runner.temp }}/game-development-mobile.png
+            ${{ runner.temp }}/game-physiology.png
+            ${{ runner.temp }}/game-report.json
+          if-no-files-found: ignore
+      - name: Run synthetic organism lifecycle on local authority
+        run: python -m tools.demo_temporal_twin_organism --directory "${{ runner.temp }}/synthetic-person"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-organism-report
+          path: |
+            ${{ runner.temp }}/synthetic-person/report.json
+            ${{ runner.temp }}/synthetic-person/deployments.json
+
+  local-appliance:
+    name: Local installer and real game through native Runtime (${{ matrix.variant.label }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ matrix.variant.stages == 9 && matrix.variant.mode == 'llm' && 250 || 50 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: ${{ fromJSON(
+          (github.event_name == 'workflow_dispatch' && inputs.candidate_model == 'qwen2.5:3b') && '[{"label":"candidate-qwen","mode":"llm","model":"qwen2.5:3b","stages":1}]' ||
+          (github.event_name == 'workflow_dispatch' && inputs.candidate_model == 'qwen2.5-coder:3b') && '[{"label":"candidate-qwen-coder","mode":"llm","model":"qwen2.5-coder:3b","stages":1}]' ||
+          (github.event_name == 'push' || inputs.real_local_llm) && '[{"label":"reference","mode":"reference","model":"","stages":9},{"label":"llm-default","mode":"llm","model":"","stages":9}]' ||
+          '[{"label":"reference","mode":"reference","model":"","stages":9}]') }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements-dev.txt playwright==1.51.0
+      - run: python -m playwright install --with-deps chromium
+      - run: docker compose -f compose.twin.local.yaml --profile ai --profile setup config --quiet
+      - name: Exercise installer, browser, Git, phone reviews, abrupt restart, backup and fresh restore
+        env:
+          QA_MODE: ${{ matrix.variant.mode }}
+          QA_MODEL: ${{ matrix.variant.model }}
+          QA_STAGES: ${{ matrix.variant.stages }}
+        run: |
+          args=()
+          if [ -n "$QA_MODEL" ]; then args+=(--model "$QA_MODEL"); fi
+          python -m tools.qualify_local_twin_appliance --confirm-disposable --mode "$QA_MODE" --stages "$QA_STAGES" --report "$RUNNER_TEMP/local-twin-report" "${args[@]}"
+      - name: Show non-secret service state
+        if: failure()
+        run: docker compose -p nginxqa-twin-local -f compose.twin.local.yaml --profile ai --profile setup ps -a
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: local-appliance-${{ matrix.variant.label }}
+          path: ${{ runner.temp }}/local-twin-report/
+          if-no-files-found: ignore
+      - name: Remove only this disposable CI project
+        if: always()
+        run: |
+          docker compose -p nginxqa-twin-local-ci-restore -f compose.twin.local.yaml --profile setup --profile ai down --volumes --remove-orphans
+          docker compose -p nginxqa-twin-local -f compose.twin.local.yaml --profile setup --profile ai down --volumes --remove-orphans
+
   cluster:
     name: ${{ matrix.cluster }} temporal reconciliation and failover
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -53,6 +149,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Install host dependencies for policy preflight
+        run: python -m pip install -r requirements.txt
       - name: Prepare disposable database
         run: |
           set -euo pipefail

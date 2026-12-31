@@ -1,7 +1,7 @@
 name: Managed v3 Kubernetes and K3s qualification
 on:
   push:
-    branches: [codex/native-registry-read-index]
+    branches: [codex/native-registry-read-index, codex/temporal-digital-twin-integration]
     paths:
       - nginx_qa/**
       - native/**

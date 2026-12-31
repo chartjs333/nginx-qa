@@ -1,0 +1,12 @@
+{
+  "twin": "synthetic-person",
+  "project": "9002",
+  "repository_id": "evolution",
+  "template_ref": "refs/heads/evolution-template",
+  "template_commit": "0000000000000000000000000000000000000000",
+  "publication": {
+    "url": "https://example.invalid/private/evolution.git",
+    "allow_create": true,
+    "token_file": "/private/evolution-write-token"
+  }
+}

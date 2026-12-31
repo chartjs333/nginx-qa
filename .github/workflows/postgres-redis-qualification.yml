@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - codex/native-registry-read-index
+      - codex/temporal-digital-twin-integration
     paths:
       - "nginx_qa/**"
       - "tools/**"
