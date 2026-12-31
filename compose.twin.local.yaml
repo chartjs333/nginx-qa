@@ -61,7 +61,7 @@ services:
         condition: service_healthy
     cap_drop: [ALL]
     restart: unless-stopped
-    stop_grace_period: 220s
+    stop_grace_period: 340s
     cpus: 2
     mem_limit: 1536m
     pids_limit: 128

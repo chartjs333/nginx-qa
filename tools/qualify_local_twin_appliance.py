@@ -13,6 +13,7 @@ import urllib.request
 
 from nginx_qa.temporal_twin import digest, TwinError
 from nginx_qa.temporal_twin_client import Client
+from nginx_qa.temporal_twin_llm_limits import REVIEW_CALL_SECONDS, REVIEW_STAGE_SECONDS, safe_transport_failure
 from nginx_qa.temporal_twin_game import Game
 from tools.local_temporal_twin import init_game, game_store, TWIN, MODELS, MODEL_REASONS, MODEL_REVIEW_CONTRACT
 from tools.local_twin_launcher import Launcher, DEFAULT, ROOT, ROLES
@@ -28,7 +29,8 @@ def runtime_details(base):
     elapsed=status.get("model_call_seconds")
     return {"last_error":code if isinstance(code,str) and re.fullmatch(r"[A-Z0-9_]{3,100}",code) else None,
             "active_model_role":role if role in ("build","review-a","review-b") else None,
-            "model_call_seconds":elapsed if type(elapsed) is int and 0<=elapsed<=86400 else None}
+            "model_call_seconds":elapsed if type(elapsed) is int and 0<=elapsed<=86400 else None,
+            "last_transport_failure":safe_transport_failure(status.get("last_transport_failure"))}
 
 
 def runtime_status(base):
@@ -37,7 +39,7 @@ def runtime_status(base):
 
 def review_timeout_extension(mode, status, extended):
     """At most one bounded grace interval for an actual in-flight model call."""
-    return 180 if mode=="llm" and not extended and status.get("active_model_role") in ("build","review-a","review-b") else 0
+    return REVIEW_CALL_SECONDS if mode=="llm" and not extended and status.get("active_model_role") in ("build","review-a","review-b") else 0
 
 
 def safe_receipt_summary(rows):
@@ -157,7 +159,7 @@ def qualify(root, report, mode, stages, models=None):
                         if time.monotonic()>submitted_deadline:raise RuntimeError("Proposal not persisted before crash")
                         time.sleep(.2)
                     crash_checked=crash_runtime_and_wait(launcher,base)
-                deadline=time.monotonic()+(600 if mode=="llm" else 150)
+                deadline=time.monotonic()+(REVIEW_STAGE_SECONDS if mode=="llm" else 150)
                 extended=False
                 while True:
                     info=player.call("GET",prefix+"/game/development/"+current)
@@ -211,14 +213,23 @@ def qualify(root, report, mode, stages, models=None):
                 assert answer["node"]==node and len(answer["patch"])==1
                 prop,value=next(iter(answer["patch"].items()))
                 assert prop in ("level","gain") and 0<abs(value-original["graph"]["nodes"][node]["params"][prop])<=.10000001
-                deadline=time.monotonic()+600
+                deadline=time.monotonic()+REVIEW_STAGE_SECONDS
+                extended=False
                 while True:
                     rows=player.call("GET",prefix+"/game/scenarios")
                     row=next(r for r in rows if r["id"]==answer["scenario"])
                     if row["status"]=="applied":break
                     if row["status"]=="blocked":raise RuntimeError("Authored scenario blocked")
-                    if runtime_status(base)=="LOCAL_BUILDER_DECLINED" or time.monotonic()>=deadline:
-                        raise RuntimeError("Authored scenario not applied")
+                    last_status=runtime_details(base)
+                    last_error=last_status["last_error"]
+                    if last_error=="LOCAL_BUILDER_DECLINED":
+                        raise RuntimeError("Authored scenario builder declined")
+                    if time.monotonic()>=deadline:
+                        grace=review_timeout_extension(mode,last_status,extended)
+                        if not grace:
+                            raise RuntimeError("Authored scenario not applied: "+str(last_status))
+                        deadline+=grace
+                        extended=True
                     time.sleep(1)
                 result=row["result"];proof=admin.call("GET",prefix+"/game/artifacts/"+result["proof"])
                 assert digest(proof)==result["proof"] and proof["reviewers"]==["reviewer-a","reviewer-b"]

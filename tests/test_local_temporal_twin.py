@@ -113,6 +113,9 @@ class LocalApplianceTests(unittest.TestCase):
         self.assertEqual(decision["contract"],MODEL_REVIEW_CONTRACT)
         self.assertEqual(decision["response_sha256"],hashlib.sha256(mock.reply).hexdigest())
         self.assertEqual(mock.calls[0][0],"http://llm:11434/api/chat")
+        from nginx_qa.temporal_twin_llm_limits import REVIEW_CALL_SECONDS
+        self.assertEqual(mock.calls[0][2],REVIEW_CALL_SECONDS)
+        self.assertEqual(mock.calls[0][1]["options"]["num_ctx"],8192)
         self.assertNotIn("token",canonical(mock.calls[0][1]))
         reference=DecisionEngine("reference",opener=mock)
         self.assertEqual(reference.decide("review-b",{}, {})["mode"],"reference")
@@ -122,6 +125,9 @@ class LocalApplianceTests(unittest.TestCase):
         self.assertEqual(len(mock.calls),1)
         mock.reply=OSError("private error")
         with self.assertRaisesRegex(LocalError,"LOCAL_LLM_UNAVAILABLE"):engine.decide("build",{}, {})
+        self.assertEqual(engine.last_transport_failure["kind"],"NETWORK")
+        self.assertNotIn("private error",repr(engine.last_transport_failure))
+        self.assertIsNone(engine.active_review)
         mock.reply=canonical({**valid,"model":"unknown"}).encode()
         with self.assertRaisesRegex(LocalError,"LOCAL_LLM_MODEL_MISMATCH"):engine.decide("build",{}, {})
         mock.reply=canonical({**valid,"message":{"content":'{"decision":"APPROVE","command":"run"}'}}).encode()
@@ -239,7 +245,10 @@ class LocalApplianceTests(unittest.TestCase):
                             "done":True,"model":DEFAULT_MODEL,"message":{"content":
                             '{"decision":"APPROVE","reason":"CONSISTENT"}'}}).encode())) as call:
                             engine.decide(role,task,report)
-                        self.assertLessEqual(len(call.call_args.args[0].data),MAX_MODEL_REQUEST)
+                        wire=call.call_args.args[0].data
+                        self.assertLessEqual(len(wire),MAX_MODEL_REQUEST)
+                        from nginx_qa.temporal_twin_llm_limits import REVIEW_CONTEXT_RESERVE
+                        self.assertGreaterEqual(json.loads(wire)["options"]["num_ctx"],len(wire)+REVIEW_CONTEXT_RESERVE)
 
     def test_model_refusal_receipt_is_not_retried_or_overridden(self):
         runtime=object.__new__(LocalRuntime);runtime.audit=self.root;runtime.engine=DecisionEngine("llm")
@@ -294,7 +303,8 @@ class LocalApplianceTests(unittest.TestCase):
     def test_review_timeout_grace_is_bounded_and_requires_active_role(self):
         from tools.qualify_local_twin_appliance import review_timeout_extension
         active={"active_model_role":"review-b"}
-        self.assertEqual(review_timeout_extension("llm",active,False),180)
+        from nginx_qa.temporal_twin_llm_limits import REVIEW_CALL_SECONDS
+        self.assertEqual(review_timeout_extension("llm",active,False),REVIEW_CALL_SECONDS)
         self.assertEqual(review_timeout_extension("llm",active,True),0)
         self.assertEqual(review_timeout_extension("llm",{},False),0)
         self.assertEqual(review_timeout_extension("reference",active,False),0)

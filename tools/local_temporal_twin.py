@@ -30,6 +30,7 @@ from nginx_qa.temporal_twin import Store, TwinError, canonical, decode, digest, 
 from nginx_qa.temporal_twin_game import Game
 from nginx_qa.temporal_twin_http import Policy, create_app, policy_loader
 from nginx_qa.temporal_twin_native import TASK, RESULT, PHYSIOLOGY_RESULT, MANIFEST
+from nginx_qa.temporal_twin_llm_limits import REVIEW_CALL_SECONDS, review_context, transport_failure
 from tools.evaluate_temporal_twin_task import calculate
 
 TWIN = "synthetic-person"
@@ -368,6 +369,7 @@ class DecisionEngine:
              "LOCAL_UNAPPROVED_MODEL")
         self.opener=opener or urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
         self.active_review=None
+        self.last_transport_failure=None
 
     def decide(self, role, task, report):
         need(role in self.models,"LOCAL_INVALID_ROLE")
@@ -417,11 +419,16 @@ class DecisionEngine:
                  "messages":[{"role":"system","content":system},{"role":"user","content":prompt}]}
         body=json.dumps(payload,ensure_ascii=False,sort_keys=True,separators=(",",":"),allow_nan=False).encode("utf-8")
         require(len(body)<=MAX_MODEL_REQUEST,"PAYLOAD_LIMIT",413)
+        payload["options"]["num_ctx"]=review_context(len(body))
+        body=json.dumps(payload,ensure_ascii=False,sort_keys=True,separators=(",",":"),allow_nan=False).encode("utf-8")
+        require(len(body)<=MAX_MODEL_REQUEST,"PAYLOAD_LIMIT",413)
         request=urllib.request.Request("http://llm:11434/api/chat",data=body,method="POST",headers={"Content-Type":"application/json"})
-        self.active_review=(role,time.monotonic())
+        started=time.monotonic()
+        self.active_review=(role,started)
         try:
-            with self.opener.open(request,timeout=180) as f:
+            with self.opener.open(request,timeout=REVIEW_CALL_SECONDS) as f:
                 raw=f.read(MAX_MODEL_RESPONSE+1)
+            self.last_transport_failure=None
             need(len(raw)<=MAX_MODEL_RESPONSE,"LOCAL_LLM_RESPONSE_LIMIT")
             reply=decode(raw,MAX_MODEL_RESPONSE)
             need(isinstance(reply,dict) and reply.get("done") is True and reply.get("model")==self.models[role],
@@ -431,7 +438,9 @@ class DecisionEngine:
                  and decision["decision"] in ("APPROVE","REJECT") and decision["reason"] in MODEL_REASONS
                  and (decision["decision"]=="APPROVE")==(decision["reason"]=="CONSISTENT"),
                  "LOCAL_LLM_INVALID_DECISION")
-        except (urllib.error.URLError,OSError,TimeoutError):
+        except (urllib.error.URLError,OSError,TimeoutError) as exc:
+            self.last_transport_failure=transport_failure(
+                exc,time.monotonic()-started,len(body),payload["options"]["num_ctx"])
             raise LocalError("LOCAL_LLM_UNAVAILABLE") from None
         except (TwinError,KeyError,TypeError,ValueError):
             raise LocalError("LOCAL_LLM_INVALID_RESPONSE") from None
@@ -761,7 +770,8 @@ def serve(state,mode):
     async def runtime_status():
         active=engine.active_review
         return {**status,"active_model_role":active[0] if active else None,
-                "model_call_seconds":max(0,int(time.monotonic()-active[1])) if active else None}
+                "model_call_seconds":max(0,int(time.monotonic()-active[1])) if active else None,
+                "last_transport_failure":engine.last_transport_failure}
     from fastapi import Request
     from nginx_qa.temporal_twin_http import request_body
     import asyncio
@@ -787,7 +797,7 @@ def serve(state,mode):
         try:
             uvicorn.run(app,host="0.0.0.0",port=8085,access_log=False,log_level="warning")
         finally:
-            stop.set(); thread.join(200)
+            stop.set(); thread.join(REVIEW_CALL_SECONDS+20)
 
 
 # Local backup archive is a trusted, private, offline authority snapshot.

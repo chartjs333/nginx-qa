@@ -4,6 +4,7 @@ on:
   push:
     paths:
       - "nginx_qa/managed_*"
+      - nginx_qa/temporal_twin_llm_limits.py
       - nginx_qa/native_managed_pool.py
       - "native/**"
       - "tests/test_managed_v3*.py"

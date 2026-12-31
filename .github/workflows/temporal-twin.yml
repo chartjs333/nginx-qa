@@ -91,7 +91,7 @@ jobs:
   local-appliance:
     name: Local installer and real game through native Runtime (${{ matrix.variant.label }})
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ matrix.variant.stages == 9 && matrix.variant.mode == 'llm' && 150 || 50 }}
+    timeout-minutes: ${{ matrix.variant.stages == 9 && matrix.variant.mode == 'llm' && 250 || 50 }}
     strategy:
       fail-fast: false
       matrix:
