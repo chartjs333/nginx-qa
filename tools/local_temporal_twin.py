@@ -367,6 +367,7 @@ class DecisionEngine:
         need(set(self.models)=={"build","review-a","review-b"} and all(v in MODELS for v in self.models.values()),
              "LOCAL_UNAPPROVED_MODEL")
         self.opener=opener or urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+        self.active_review=None
 
     def decide(self, role, task, report):
         need(role in self.models,"LOCAL_INVALID_ROLE")
@@ -417,6 +418,7 @@ class DecisionEngine:
         body=json.dumps(payload,ensure_ascii=False,sort_keys=True,separators=(",",":"),allow_nan=False).encode("utf-8")
         require(len(body)<=MAX_MODEL_REQUEST,"PAYLOAD_LIMIT",413)
         request=urllib.request.Request("http://llm:11434/api/chat",data=body,method="POST",headers={"Content-Type":"application/json"})
+        self.active_review=(role,time.monotonic())
         try:
             with self.opener.open(request,timeout=180) as f:
                 raw=f.read(MAX_MODEL_RESPONSE+1)
@@ -433,6 +435,8 @@ class DecisionEngine:
             raise LocalError("LOCAL_LLM_UNAVAILABLE") from None
         except (TwinError,KeyError,TypeError,ValueError):
             raise LocalError("LOCAL_LLM_INVALID_RESPONSE") from None
+        finally:
+            self.active_review=None
         return {"decision":decision["decision"],"mode":"llm","model":self.models[role],
                 "response_sha256":hashlib.sha256(raw).hexdigest(),"reason":decision["reason"],
                 "request_sha256":hashlib.sha256(body).hexdigest(),"contract":MODEL_REVIEW_CONTRACT}
@@ -755,7 +759,9 @@ def serve(state,mode):
     app=create_app(runtime.game.store,runtime.policy,runtime.game)
     @app.get("/local-runtime/status")
     async def runtime_status():
-        return dict(status)
+        active=engine.active_review
+        return {**status,"active_model_role":active[0] if active else None,
+                "model_call_seconds":max(0,int(time.monotonic()-active[1])) if active else None}
     from fastapi import Request
     from nginx_qa.temporal_twin_http import request_body
     import asyncio
@@ -866,30 +872,9 @@ def unpack_backup(archive, target, *, allow_legacy=False):
     return manifest
 
 
-def valid_local_bare_config(content):
-    """Allow only inert core settings emitted by Git init across platforms."""
-    lines=[line.strip(" \t") for line in content.replace("\r\n","\n").split("\n")]
-    lines=[line for line in lines if line]
-    if not lines or lines[0].lower()!="[core]":
-        return False
-    required={"repositoryformatversion":{"0"},"filemode":{"true","false"},"bare":{"true"}}
-    optional={key:{"true","false"} for key in ("ignorecase","symlinks","longpaths","logallrefupdates")}
-    allowed={**required,**optional}
-    seen=set()
-    for line in lines[1:]:
-        match=re.fullmatch(r"([A-Za-z]+)[ \t]*=[ \t]*([A-Za-z0-9]+)",line)
-        if not match:
-            return False
-        key,value=(part.lower() for part in match.groups())
-        if key in seen or key not in allowed or value not in allowed[key]:
-            return False
-        seen.add(key)
-    return required.keys()<=seen
-
-
 def validate_restored_files(root):
     from nginx_qa.managed_runtime_v3 import file_digest
-    from nginx_qa.managed_git_safety import git
+    from nginx_qa.managed_git_safety import git, valid_local_bare_config
     game=root/"game"
     with closing(sqlite3.connect((game/"authority.sqlite").absolute().as_uri()+"?mode=ro",uri=True)) as c:
         need(c.execute("PRAGMA integrity_check").fetchall()==[("ok",)]

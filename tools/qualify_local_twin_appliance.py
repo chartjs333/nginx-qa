@@ -20,11 +20,24 @@ from tools.local_twin_launcher import Launcher, DEFAULT, ROOT, ROLES
 def file_hashes(root):
     return {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in root.iterdir() if p.is_file()}
 
-def runtime_status(base):
+def runtime_details(base):
     with urllib.request.urlopen(base+"/local-runtime/status",timeout=5) as response:
         status=json.load(response)
     code=status.get("last_error")
-    return code if isinstance(code,str) and re.fullmatch(r"[A-Z0-9_]{3,100}",code) else None
+    role=status.get("active_model_role")
+    elapsed=status.get("model_call_seconds")
+    return {"last_error":code if isinstance(code,str) and re.fullmatch(r"[A-Z0-9_]{3,100}",code) else None,
+            "active_model_role":role if role in ("build","review-a","review-b") else None,
+            "model_call_seconds":elapsed if type(elapsed) is int and 0<=elapsed<=86400 else None}
+
+
+def runtime_status(base):
+    return runtime_details(base)["last_error"]
+
+
+def review_timeout_extension(mode, status, extended):
+    """At most one bounded grace interval for an actual in-flight model call."""
+    return 180 if mode=="llm" and not extended and status.get("active_model_role") in ("build","review-a","review-b") else 0
 
 
 def safe_receipt_summary(rows):
@@ -112,6 +125,7 @@ def qualify(root, report, mode, stages, models=None):
     player=Client(base,home/"player.token",allow_plaintext=True)
     admin=Client(base,source/"admin.token",allow_plaintext=True)
     last_error=None
+    last_status={}
     crash_checked=False
     restore_checked=False
     author_result=None
@@ -144,18 +158,24 @@ def qualify(root, report, mode, stages, models=None):
                         time.sleep(.2)
                     crash_checked=crash_runtime_and_wait(launcher,base)
                 deadline=time.monotonic()+(600 if mode=="llm" else 150)
+                extended=False
                 while True:
                     info=player.call("GET",prefix+"/game/development/"+current)
                     nxt=info["next"]
                     if nxt["status"]=="applied":break
                     if nxt["status"]=="blocked":raise RuntimeError("Native scenario blocked: "+str(nxt["error"]))
-                    last_error=runtime_status(base)
+                    last_status=runtime_details(base)
+                    last_error=last_status["last_error"]
                     # Builder refusal is a durable decision; waiting cannot
                     # turn it into an approval. Preserve the failure evidence.
                     if last_error=="LOCAL_BUILDER_DECLINED":
                         raise RuntimeError("Model declined the builder task")
                     if time.monotonic()>=deadline:
-                        raise RuntimeError("Stage timed out: "+str(nxt["status"])+" "+str(last_error))
+                        grace=review_timeout_extension(mode,last_status,extended)
+                        if not grace:
+                            raise RuntimeError("Stage timed out: "+str(nxt["status"])+" "+str(last_status))
+                        deadline+=grace
+                        extended=True
                     time.sleep(1)
                 result=nxt["result"]
                 proof=admin.call("GET",prefix+"/game/artifacts/"+result["proof"])
@@ -260,7 +280,8 @@ def qualify(root, report, mode, stages, models=None):
         # A red CI gate still needs proof (only enums, hashes, and completed
         # transition count, never raw model output, tokens, source DB or backup).
         failure={"mode":mode,"configured_models":models if mode=="llm" else {},
-                 "completed_stages":len(results),"last_error":last_error,"crash_checked":crash_checked,"restore_checked":restore_checked}
+                 "completed_stages":len(results),"last_error":last_error,"runtime_status":last_status,
+                 "crash_checked":crash_checked,"restore_checked":restore_checked}
         try:
             failure["decisions"]=receipts if "receipts" in locals() else collect_receipts(launcher)
         except Exception:

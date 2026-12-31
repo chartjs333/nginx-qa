@@ -291,8 +291,16 @@ class LocalApplianceTests(unittest.TestCase):
         self.assertEqual(qualify.call_args.args[2:],
                          ("llm",1,{"BUILD":"qwen2.5-coder:3b","REVIEW_A":"qwen2.5-coder:3b","REVIEW_B":"llama3.2:3b"}))
 
+    def test_review_timeout_grace_is_bounded_and_requires_active_role(self):
+        from tools.qualify_local_twin_appliance import review_timeout_extension
+        active={"active_model_role":"review-b"}
+        self.assertEqual(review_timeout_extension("llm",active,False),180)
+        self.assertEqual(review_timeout_extension("llm",active,True),0)
+        self.assertEqual(review_timeout_extension("llm",{},False),0)
+        self.assertEqual(review_timeout_extension("reference",active,False),0)
+
     def test_restore_git_config_accepts_windows_init_and_rejects_execution_settings(self):
-        from tools.local_temporal_twin import valid_local_bare_config
+        from nginx_qa.managed_git_safety import valid_local_bare_config
         base="[core]\n\trepositoryformatversion = 0\n\tfilemode = false\n\tbare = true\n"
         for extra in ("", "\tignorecase = true\n", "\tsymlinks = false\n\tignorecase = true\n",
                       "\tlongpaths = true\n\tlogallrefupdates = false\n"):

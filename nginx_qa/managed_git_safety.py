@@ -49,6 +49,27 @@ _PLACEHOLDER = re.compile(rb"(?i)(?:\$\{[^}]+\}|\$[a-z_][a-z0-9_]*|<[^>]+>|(?:ch
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 
 
+def valid_local_bare_config(content):
+    """Allow only inert core settings emitted by Git init across platforms."""
+    lines=[line.strip(" \t") for line in content.replace("\r\n","\n").split("\n")]
+    lines=[line for line in lines if line]
+    if not lines or lines[0].lower()!="[core]":
+        return False
+    required={"repositoryformatversion":{"0"},"filemode":{"true","false"},"bare":{"true"}}
+    optional={key:{"true","false"} for key in ("ignorecase","symlinks","longpaths","logallrefupdates")}
+    allowed={**required,**optional}
+    seen=set()
+    for line in lines[1:]:
+        match=re.fullmatch(r"([A-Za-z]+)[ \t]*=[ \t]*([A-Za-z0-9]+)",line)
+        if not match:
+            return False
+        key,value=(part.lower() for part in match.groups())
+        if key in seen or key not in allowed or value not in allowed[key]:
+            return False
+        seen.add(key)
+    return required.keys()<=seen
+
+
 class SecretPolicy:
     """Trusted local policy; exact match hashes are the only suppressions.
 
